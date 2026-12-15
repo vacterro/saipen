@@ -978,3 +978,79 @@ fn an_old_session_is_never_handed_the_replacement_goal() {
     p.write("work.txt", "step 6\n");
     assert!(p.hook_as("Stop", "B", "").contains("is still open"));
 }
+
+fn inbox_names(p: &Proj, dir: &str) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(p.root.join(dir))
+        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| !n.starts_with('.')).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_handoff_waits_across_sessions_and_leaves_only_with_its_result() {
+    let from = Proj::new(false);
+    from.ok(&["init"]);
+    // the receiver has no SAIPEN yet: the inbox is plain files
+    let to = Proj::new(false);
+    let target = to.root.display().to_string();
+    let text = "# SAIHANDOFF T1 — port the parser\n\n## DO\n1. lexer\n2. parser\n\nACCEPT: fixtures 1-30 green\n";
+    let mut child = from.cmd(&["handoff", "send", &target, "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success() && out(&o).contains("delivered:"), "{}", out(&o));
+    // same title, same second: a second file, never an overwrite
+    from.ok(&["handoff", "send", &target, "a short note", "--title", "SAIHANDOFF T1 — port the parser"]);
+    let names = inbox_names(&to, "audit/ingest");
+    assert_eq!(names.len(), 2, "{:?}", names);
+    assert!(names.iter().all(|n| n.contains("saihandoff-t1-port-the-parser")), "{:?}", names);
+    let first = names.iter().find(|n| to.read(&format!("audit/ingest/{}", n)) == text).expect("delivered verbatim").clone();
+    let stem = first.trim_end_matches(".md").to_string();
+    let other = names.iter().find(|n| **n != first).unwrap().trim_end_matches(".md").to_string();
+    assert!(to.ok(&["handoff"]).matches("waiting").count() == 2);
+
+    // SAIPEN arrives later; an empty session sees names, not content
+    to.ok(&["init"]);
+    let brief = to.ok(&[]);
+    assert!(brief.contains("## Incoming handoffs") && brief.contains(&stem), "{}", brief);
+    assert!(!brief.contains("fixtures 1-30"), "handoff content stays on demand");
+    // bare cc with no goal: pointed at the inbox, no goal invented
+    let cc = to.hook_as("UserPromptSubmit", "s1", "cc");
+    assert!(cc.contains("no open goal") && cc.contains("handoff take") && cc.contains(&stem), "{}", cc);
+    assert!(to.ok(&["goal"]).contains("no goal set"));
+
+    // taken on as the goal: verbatim, with where it came from
+    to.ok(&["handoff", "take", &stem, "--as-goal"]);
+    let g = to.ok(&["goal"]);
+    assert!(g.contains("ACCEPT: fixtures 1-30 green") && g.contains(&format!("audit/ingest/{}.taken.md", stem)), "{}", g);
+    assert_eq!(inbox_names(&to, "audit/ingest"), vec![format!("{}.md", other), format!("{}.taken.md", stem)]);
+    assert_ne!(code(&to.run(&["handoff", "take", &stem])), 0, "a second agent cannot take it again");
+    // a new file never replaces the open goal on its own
+    let o = to.run(&["handoff", "take", &other, "--as-goal"]);
+    assert_eq!(code(&o), 3, "{}", out(&o));
+    assert!(to.ok(&["handoff"]).contains(&format!("waiting  audit/ingest/{}.md", other)));
+
+    // the session dies; an empty one sends only `cc`
+    to.ok(&["checkpoint", "--next", "the parser", "--done", "lexer ported"]);
+    let start = to.hook_as("SessionStart", "s2", "");
+    for want in ["port the parser", "Next: the parser", "lexer ported", &format!("Waiting: {}", other), &format!("Taken, in progress: {}", stem)] {
+        assert!(start.contains(want), "{} missing from {}", want, start);
+    }
+    let cc2 = to.hook_as("UserPromptSubmit", "s2", "cc");
+    assert!(cc2.contains("reconcile") && cc2.contains("Incoming: 1 handoff(s) waiting and 1 taken"), "{}", cc2);
+    to.write("work.txt", "parser\n");
+    assert!(to.hook_as("Stop", "s2", "").contains("Incoming: 1 handoff(s)"));
+    assert!(to.ok(&["json"]).contains(&format!("\"inbox\":{{\"pending\":[\"{}\"],\"taken\":[\"{}\"]}}", other, stem)));
+
+    // handled: the original unchanged, the result after it, out of the inbox
+    assert_eq!(code(&to.run(&["handoff", "done", &stem])), 2, "a result is required");
+    to.ok(&["handoff", "done", &stem, "--result", "lexer and parser ported; fixtures 1-30 green"]);
+    let archived = to.read(&format!("audit/archive/{}.md", stem));
+    assert!(archived.starts_with(text.trim_end()) && archived.contains("## Result (") && archived.ends_with("fixtures 1-30 green\n"), "{}", archived);
+    assert_eq!(inbox_names(&to, "audit/ingest"), vec![format!("{}.md", other)]);
+    // given back, and nothing outside the inbox can be named
+    to.ok(&["handoff", "take", &other]);
+    to.ok(&["handoff", "release", &other]);
+    assert_eq!(inbox_names(&to, "audit/ingest"), vec![format!("{}.md", other)]);
+    assert_ne!(code(&to.run(&["handoff", "take", "../x"])), 0);
+}

@@ -60,9 +60,14 @@ path you call; never by comparing version numbers across generations.
     {"ts": "...", "cmd": "cargo test", "exit": 0, "ms": 5230, "fingerprint": "9f2c... | moved | unknown",
      "current": true}
   ],
-  "evidence": {"proof": ["cargo test PASS"], "problems": []}
+  "evidence": {"proof": ["cargo test PASS"], "problems": []},
+  "inbox": {"pending": ["20261215-201500-saihandoff-xxiv"], "taken": []}
 }
 ```
+
+`inbox` lists the SAIHANDOFF files in `audit/ingest/` by name only (without
+`.md`; `taken` ones are `<name>.taken.md`). The convention and the commands are
+in [HANDOFF.md](HANDOFF.md); the content is read from the file when acted on.
 
 The snapshot is taken under the store lock, so it never shows half of a
 concurrent write; `checkpoint` is always the checkpoint of the `goal` in the
@@ -86,6 +91,8 @@ saipen checkpoint [--next N] [--done D]... [--note N]...
 saipen remember "<title>" --body "<text>" [--kind K] [--tags a,b] [--hypothesis]
 saipen check [-- <command>]
 saipen goal done [--evidence E] | block "<why>" | pause | resume
+saipen handoff take <name> [--as-goal [--replace]] | done <name> --result R | release <name>
+saipen handoff send <project-dir> <text|-> [--title T]
 ```
 
 Every write about a goal (`checkpoint`, `goal done|block|pause|resume`)

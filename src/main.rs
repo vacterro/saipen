@@ -5,6 +5,7 @@ mod brief;
 mod check;
 mod goal;
 mod hook;
+mod inbox;
 mod json;
 mod legacy;
 mod memory;
@@ -30,6 +31,11 @@ saipen 0.0.1 - memory, goal, recovery and evidence for coding agents
   saipen stale <id> [--note WHY]      mark a memory entry obsolete
   saipen check [-- <command>]         run .saipen0/checks (or one command), record evidence
   saipen import-legacy [--from DIR]   copy 8.x knowledge in as candidates (read-only)
+  saipen handoff [list]               incoming work waiting in audit/ingest/ (names only)
+  saipen handoff take <name> [--as-goal [--replace]]   claim it; --as-goal: it becomes the goal, verbatim
+  saipen handoff done <name> --result R   handled: into audit/archive/ with the result appended
+  saipen handoff release <name>       give a taken handoff back
+  saipen handoff send <dir> <text|-> [--title T]   deliver a handoff into <dir>/audit/ingest/
   saipen json                         machine-readable snapshot (schema saipen.v1)
   saipen hook claude                  Claude Code hook adapter (stdin JSON)
   saipen version
@@ -38,7 +44,7 @@ exit: 0 ok, 1 error, 2 usage, 3 refused (e.g. done without evidence)";
 
 const VALUED: &[&str] = &[
     "--accept", "--constraint", "--body", "--kind", "--tags", "--next", "--done", "--note", "--evidence",
-    "--override", "--from", "-n", "--id", "--goal",
+    "--override", "--from", "-n", "--id", "--goal", "--result", "--title",
 ];
 
 #[derive(Default)]
@@ -244,6 +250,7 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
             println!("next: read {}/INDEX.md and promote what is still true with `saipen remember`", rep.dest.display());
             Ok(0)
         }
+        "handoff" => handoff(&cli),
         "json" => {
             match Store::find(&cwd()) {
                 None => println!("{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":false}}", json::esc(env!("CARGO_PKG_VERSION"))),
@@ -320,6 +327,13 @@ fn goal_cmd(cli: &Cli) -> Result<i32, Fail> {
         "done" => match goal::done(&st, cli.opt("--evidence"), cli.opt("--override"))? {
             goal::DoneVerdict::Accepted(e) => {
                 println!("goal done. evidence: {}", e);
+                let ib = inbox::scan(&st.root);
+                if !ib.taken.is_empty() {
+                    println!("note: taken handoffs not archived yet: {}. Archive each that this work handled: saipen handoff done <name> --result \"...\"", ib.taken.join(", "));
+                }
+                if !ib.pending.is_empty() {
+                    println!("note: {} handoff(s) wait in {}/: {}", ib.pending.len(), inbox::INGEST, ib.pending.join(", "));
+                }
                 Ok(0)
             }
             goal::DoneVerdict::Refused(p) => {
@@ -352,6 +366,89 @@ fn goal_cmd(cli: &Cli) -> Result<i32, Fail> {
             Ok(0)
         }
         other => Err(Fail::Usage(format!("unknown goal action '{}'", other))),
+    }
+}
+
+/// The inbox lives at the project root: the store's root, or here when the
+/// project has no `.saipen0/` (the convention works without SAIPEN).
+fn handoff(cli: &Cli) -> Result<i32, Fail> {
+    let root = Store::find(&cwd()).map(|s| s.root).unwrap_or_else(cwd);
+    let name = || cli.pos.get(1).map(|s| s.as_str()).ok_or_else(|| Fail::Usage("handoff take|done|release needs a name".into()));
+    match cli.pos.first().map(|s| s.as_str()).unwrap_or("list") {
+        "list" => {
+            let ib = inbox::scan(&root);
+            if ib.is_empty() {
+                println!("no handoffs in {}/", inbox::INGEST);
+            }
+            for n in &ib.pending {
+                println!("waiting  {}/{}.md", inbox::INGEST, n);
+            }
+            for n in &ib.taken {
+                println!("taken    {}/{}.taken.md", inbox::INGEST, n);
+            }
+            Ok(0)
+        }
+        "take" if cli.flag("--as-goal") => {
+            let st = need_store()?;
+            let _lock = st.lock()?;
+            if let Some(g) = goal::load_goal(&st).filter(|g| goal::is_open(g) || g.get("status") == Some("blocked")) {
+                if !cli.flag("--replace") {
+                    println!(
+                        "REFUSED: goal {} is open; a handoff does not replace it on its own. Finish or close it first, fold the handoff in without --as-goal, or add --replace if the operator said so.",
+                        goal::id(&g)
+                    );
+                    return Ok(3);
+                }
+            }
+            let (s, path) = inbox::take(&root, name()?)?;
+            let text = match store::read_text(&path) {
+                Some(t) if !t.trim().is_empty() => t,
+                _ => {
+                    let _ = inbox::release(&root, &s);
+                    return Err(Fail::Error(format!("{} is empty or unreadable; given back", path.display())));
+                }
+            };
+            let origin = format!(
+                "From handoff {}/{}.taken.md. When it is handled, archive it: saipen handoff done {} --result \"...\"",
+                inbox::INGEST, s, s
+            );
+            if let Err(e) = goal::set(&st, &text, &[origin], &[], false) {
+                let _ = inbox::release(&root, &s);
+                return Err(Fail::Error(format!("could not record the goal ({}); handoff given back", e)));
+            }
+            know_this_session(&st);
+            let gid = goal::load_goal(&st).map(|g| goal::id(&g)).unwrap_or_default();
+            println!("handoff {} taken; it is now goal {} (verbatim, autonomous)", s, gid);
+            Ok(0)
+        }
+        "take" => {
+            let (s, path) = inbox::take(&root, name()?)?;
+            println!("handoff {} taken: read {} and fold it into the current work", s, path.display());
+            Ok(0)
+        }
+        "release" => {
+            let s = inbox::release(&root, name()?)?;
+            println!("handoff {} waits again in {}/", s, inbox::INGEST);
+            Ok(0)
+        }
+        "done" => {
+            let result = cli.opt("--result").ok_or_else(|| Fail::Usage("handoff done needs --result \"what was done, or why not\"".into()))?;
+            let dest = inbox::done(&root, name()?, result)?;
+            println!("archived: {}", dest.display());
+            Ok(0)
+        }
+        "send" => {
+            let target = cli.pos.get(1).ok_or_else(|| Fail::Usage("handoff send needs the target project directory".into()))?;
+            let mut text = cli.text(2);
+            if text == "-" {
+                text.clear();
+                std::io::stdin().read_to_string(&mut text).map_err(|e| e.to_string())?;
+            }
+            let dest = inbox::send(std::path::Path::new(target), &text, cli.opt("--title"))?;
+            println!("delivered: {}", dest.display());
+            Ok(0)
+        }
+        other => Err(Fail::Usage(format!("unknown handoff action '{}'", other))),
     }
 }
 
@@ -499,8 +596,9 @@ fn snapshot_json(st: &Store) -> String {
         })
         .collect();
     let ev = goal::evidence_at(st, &fp);
+    let ib = inbox::scan(&st.root);
     format!(
-        "{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":true,\"root\":{},\"goal\":{},\"checkpoint\":{},\"memory\":[{}],\"tree\":{},\"checks_configured\":[{}],\"checks_recent\":[{}],\"evidence\":{{\"proof\":[{}],\"problems\":[{}]}}}}",
+        "{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":true,\"root\":{},\"goal\":{},\"checkpoint\":{},\"memory\":[{}],\"tree\":{},\"checks_configured\":[{}],\"checks_recent\":[{}],\"evidence\":{{\"proof\":[{}],\"problems\":[{}]}},\"inbox\":{{\"pending\":[{}],\"taken\":[{}]}}}}",
         json::esc(env!("CARGO_PKG_VERSION")),
         json::esc(&st.root.display().to_string()),
         goal,
@@ -510,6 +608,8 @@ fn snapshot_json(st: &Store) -> String {
         jlist(&check::configured(st)),
         checks.join(","),
         jlist(&ev.proof),
-        jlist(&ev.problems)
+        jlist(&ev.problems),
+        jlist(&ib.pending),
+        jlist(&ib.taken)
     )
 }

@@ -12,7 +12,7 @@
 [![dependencies](https://img.shields.io/badge/dependencies-0-D4B86A?style=flat-square)](Cargo.lock)
 [![license](https://img.shields.io/badge/license-MIT-D4B86A?style=flat-square)](LICENSE)
 
-[Use](#use) · [Hosts](#hosts) · [Interface](docs/INTERFACE.md) · [Benchmark](docs/BENCHMARK.md) · [Coming from 8.x](#coming-from-8x) · [Turning it off](#turning-it-off)
+[Use](#use) · [Hosts](#hosts) · [Handoffs](#handoffs) · [Interface](docs/INTERFACE.md) · [Benchmark](docs/BENCHMARK.md) · [Coming from 8.x](#coming-from-8x) · [Turning it off](#turning-it-off)
 
 </div>
 
@@ -113,8 +113,13 @@ three hooks, all silent in projects without `.saipen0/`:
   replaced the goal, the old session is let go with a note to the user. It
   is never handed the new goal's id. A goal set from a plain terminal, which
   no session has met yet, is carried by whichever session stops, as before.
-- UserPromptSubmit: the chat shortcut `cc` (or `сс`). `cc` resumes the goal
-  and carries it to the end, until it is done and clean; `cc <text>` records
+- UserPromptSubmit: the chat shortcut `cc` (or `сс`). In an empty session,
+  after `/clear`, a restart or another model, `cc` alone is enough: the
+  brief brings the goal, checkpoint, memory titles, checks and waiting
+  handoffs, and `cc` tells the model to reconcile them with the working tree
+  before going on. `cc` resumes the goal and carries it to the end, until it
+  is done and clean; with no open goal it points at the waiting handoffs,
+  and with none it says so instead of inventing work; `cc <text>` records
   `<text>` verbatim as the goal and carries it to the end. `cc all`,
   `goal cc`, `/goal cc`, `goal cc all` and the host's `Goal set: cc` are the
   same `cc`. Every other message passes through untouched.
@@ -128,6 +133,17 @@ Any other host (Codex, opencode, Gemini, scripts): run `saipen` at session
 start and put its output in front of the model, for example from `AGENTS.md`:
 "At session start run `saipen` and follow it." Programs integrate through
 `saipen json` (schema `saipen.v1`, see [docs/INTERFACE.md](docs/INTERFACE.md)).
+
+## Handoffs
+
+Work for a project arrives as Markdown files in its `audit/ingest/`, from the
+operator, a script or another project's agent (`saipen handoff send <dir>
+<text|->`). The brief and `cc` list them by name; an agent claims one
+(`saipen handoff take <name>`, or `--as-goal` to make it the goal), and when
+it is handled, `saipen handoff done <name> --result "..."` moves the original,
+with the result appended, to `audit/archive/`. Incoming work is not memory,
+and a new file never replaces the open goal on its own. The convention is
+plain files and works without SAIPEN: [docs/HANDOFF.md](docs/HANDOFF.md).
 
 ## Coming from 8.x
 

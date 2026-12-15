@@ -3,6 +3,7 @@
 
 use crate::check;
 use crate::goal;
+use crate::inbox;
 use crate::memory;
 use crate::store::{self, Store};
 use std::path::PathBuf;
@@ -158,6 +159,8 @@ pub fn render(st: &Store) -> String {
             }
         }
     }
+
+    o.push_str(&inbox::brief_section(&st.root, with_exe));
 
     let (lines, total) = memory::index_lines(st, MEMORY_CAP);
     if total > 0 {

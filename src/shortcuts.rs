@@ -60,8 +60,11 @@ fn split(s: &str) -> (&str, &str) {
 pub fn resume(gid: &str) -> String {
     format!(
         "SAIPEN cc: resume the goal {} from the checkpoint and carry it to the end, until it is done and clean. \
+First reconcile the saved state with the project as it is: compare the checkpoint with the working tree (`git status`, recent changes) \
+and the latest checks; work done after the last checkpoint counts, so do not redo it. \
 Work autonomously through every actionable step, checkpoint as you go (`saipen checkpoint`), verify honestly, \
-close with `saipen goal done` only on evidence; stop early only for a genuine external dependency (`saipen goal block`).",
+close with `saipen goal done` only on evidence. If one part is genuinely blocked, carry on with the other actionable parts; \
+stop early only when everything left waits on an external dependency (`saipen goal block`).",
         gid
     )
 }
