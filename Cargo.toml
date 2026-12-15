@@ -5,7 +5,7 @@ edition = "2021"
 description = "Minimal harness for autonomous coding agents: project memory, goal, recoverable state, honest verification."
 license = "MIT"
 repository = "https://github.com/vacterro/saipen"
-rust-version = "1.75"
+rust-version = "1.89"
 
 [[bin]]
 name = "saipen"

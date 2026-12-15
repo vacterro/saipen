@@ -10,8 +10,8 @@ model.
 
 Version 0.0.1 is a new generation, not a downgrade. SAIPEN 8.x (a large
 procedural protocol: phases, receipts, crews, ten thousand tests) is archived
-on the `archive/saipen-8.1.3` branch and the `archive/saipen-8.1.3-final`
-tag. Nothing here depends on it.
+on the `archive/saipen-8.1.3-public` branch and the
+`archive/saipen-8.1.3-public-final` tag. Nothing here depends on it.
 
 ## What it keeps
 
@@ -70,8 +70,14 @@ three hooks, all silent in projects without `.saipen0/`:
   inside the host session only: when the session ends nothing continues, and
   the next session resumes from the checkpoint (`cc`).
 - UserPromptSubmit: the chat shortcut `cc` (or `сс`). `cc` resumes the goal
-  and carries it to the end; `cc <text>` records `<text>` verbatim as the goal
-  and carries it to the end. Every other message passes through untouched.
+  and carries it to the end, until it is done and clean; `cc <text>` records
+  `<text>` verbatim as the goal and carries it to the end. `cc all`,
+  `goal cc`, `/goal cc`, `goal cc all` and the host's `Goal set: cc` are the
+  same `cc`. Every other message passes through untouched.
+
+The hooks name the binary that wrote them, so run `init --claude` from a
+stable copy (e.g. `~/.saipen0/bin/saipen.exe`), not from `target/`: a rebuild
+replaces that file, and on Windows a running hook blocks the rebuild.
 
 Any other host (Codex, opencode, Gemini, scripts): run `saipen` at session
 start and put its output in front of the model, for example from `AGENTS.md`:

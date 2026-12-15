@@ -38,7 +38,7 @@ exit: 0 ok, 1 error, 2 usage, 3 refused (e.g. done without evidence)";
 
 const VALUED: &[&str] = &[
     "--accept", "--constraint", "--body", "--kind", "--tags", "--next", "--done", "--note", "--evidence",
-    "--override", "--from", "-n", "--id",
+    "--override", "--from", "-n", "--id", "--goal",
 ];
 
 #[derive(Default)]
@@ -143,6 +143,9 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
                 return Err(Fail::Usage("checkpoint needs --next, --done or --note".into()));
             }
             let _lock = st.lock()?;
+            if let Some(refused) = not_this_goal(&st, &cli) {
+                return Ok(refused);
+            }
             let s = goal::checkpoint(&st, goal::Checkpoint { next: cli.opt("--next"), done: cli.all("--done"), notes: cli.all("--note") })?;
             println!("checkpoint saved {} | next: {}", s.get("updated").unwrap_or(""), store::one_line(&store::section(&s.body, "Next")));
             Ok(0)
@@ -268,6 +271,11 @@ fn goal_cmd(cli: &Cli) -> Result<i32, Fail> {
     let st = need_store()?;
     let action = cli.pos.first().map(|s| s.as_str()).unwrap_or("show");
     let _lock = if action == "show" { None } else { Some(st.lock()?) };
+    if action != "show" && action != "set" {
+        if let Some(refused) = not_this_goal(&st, cli) {
+            return Ok(refused);
+        }
+    }
     match action {
         "show" => {
             match goal::load_goal(&st) {
@@ -338,6 +346,22 @@ fn goal_cmd(cli: &Cli) -> Result<i32, Fail> {
     }
 }
 
+/// `--goal ID` on a write: refused (exit 3, nothing written) when another
+/// goal has replaced that one, so a late writer cannot touch its successor.
+fn not_this_goal(st: &store::Store, cli: &Cli) -> Option<i32> {
+    let want = cli.opt("--goal")?;
+    let have = goal::load_goal(st).map(|g| goal::id(&g)).unwrap_or_default();
+    if have == want {
+        return None;
+    }
+    println!(
+        "REFUSED: goal {} is no longer current (current: {}); nothing written. Read the brief before going on.",
+        want,
+        if have.is_empty() { "none" } else { &have }
+    );
+    Some(3)
+}
+
 const GITIGNORE: &str = "# machine-local SAIPEN files\n.lock\n.stop-guard\nchecks.log\nlast-check.log\nimport/\n.*.tmp\n";
 const CHECKS_TEMPLATE: &str = "# One verification command per line, run from the project root by `saipen check`.\n\
 # `saipen goal done` requires each to pass on the current tree. Examples:\n\
@@ -361,6 +385,9 @@ fn init(cli: &Cli) -> Result<i32, Fail> {
     }
     if cli.flag("--claude") {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        if exe.components().any(|c| c.as_os_str() == "target") {
+            println!("warning: the hooks will name a cargo build output ({}); a rebuild replaces it, and on Windows a running hook blocks the rebuild. Copy the binary to a stable place (e.g. ~/.saipen0/bin/) and run init --claude from there.", exe.display());
+        }
         let cmd = format!("\\\"{}\\\" hook claude", exe.display().to_string().replace('\\', "/"));
         let snippet = format!(
             "{{\n  \"hooks\": {{\n    \"SessionStart\": [{{\"hooks\": [{{\"type\": \"command\", \"command\": \"{c}\"}}]}}],\n    \"Stop\": [{{\"hooks\": [{{\"type\": \"command\", \"command\": \"{c}\"}}]}}],\n    \"UserPromptSubmit\": [{{\"hooks\": [{{\"type\": \"command\", \"command\": \"{c}\"}}]}}]\n  }}\n}}\n",

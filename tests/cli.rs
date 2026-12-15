@@ -294,6 +294,13 @@ fn cc_is_the_only_shortcut_and_carries_the_goal_to_the_end() {
     assert!(p.ok(&["goal"]).contains("auto: on"));
     p.ok(&["checkpoint", "--next", "next step"]);
     assert!(p.hook("Stop").contains("block"));
+    // `/goal cc` and `goal cc all` are the same cc
+    for alias in ["/goal cc", "goal cc all"] {
+        p.ok(&["goal", "pause"]);
+        assert!(p.hook_prompt("UserPromptSubmit", alias).contains("resume the goal"), "{}", alias);
+        assert!(p.ok(&["goal"]).contains("auto: on"), "{}", alias);
+    }
+    assert_eq!(p.hook_prompt("UserPromptSubmit", "/goal clear"), "", "other /goal text is the host's");
     // no store: silent
     let bare = Proj::new(false);
     assert_eq!(bare.hook_prompt("UserPromptSubmit", "cc"), "");
@@ -719,6 +726,95 @@ fn an_unreadable_file_makes_evidence_unavailable_not_valid() {
     assert_eq!(code(&o), 3, "{}", out(&o));
     assert!(out(&o).contains("cannot fingerprint"), "{}", out(&o));
     drop(held);
+    p.ok(&["check", "--", PASS]);
+    p.ok(&["goal", "done"]);
+}
+
+fn goal_id(p: &Proj) -> String {
+    p.ok(&["goal"]).lines().find_map(|l| l.strip_prefix("id: ")).unwrap().trim().to_string()
+}
+
+#[test]
+fn a_late_writer_from_a_replaced_goal_is_refused() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "goal A"]);
+    let a = goal_id(&p);
+    p.ok(&["checkpoint", "--goal", &a, "--next", "A-step"]);
+    p.ok(&["goal", "set", "goal B"]);
+    let b = goal_id(&p);
+    assert_ne!(a, b);
+    assert!(p.ok(&["brief"]).contains(&format!("checkpoint --goal {}", b)));
+    let o = p.run(&["checkpoint", "--goal", &a, "--next", "A-late", "--done", "A-done"]);
+    assert_eq!(code(&o), 3, "{}", out(&o));
+    let o = p.run(&["goal", "done", "--goal", &a, "--override", "agent A thinks it is done"]);
+    assert_eq!(code(&o), 3, "{}", out(&o));
+    let j = p.ok(&["json"]);
+    assert!(!j.contains("A-late") && !j.contains("A-done") && !j.contains("agent A"), "{}", j);
+    assert!(p.ok(&["goal"]).contains("status: open"));
+    p.ok(&["checkpoint", "--goal", &b, "--next", "B-step"]);
+    assert!(p.ok(&["brief"]).contains("B-step"));
+}
+
+#[test]
+fn a_replaced_goal_is_kept_whole_in_history() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    let objective = "Port the parser.\n\n## Rules\n- keep ```fences``` intact\n- Eesti: õun, Русский: ёж";
+    p.ok(&["goal", "set", objective, "--constraint", "no new deps\nnot even dev ones", "--accept", "cargo test passes"]);
+    p.ok(&["checkpoint", "--next", "wire the lexer", "--done", "read the old parser", "--note", "the grammar is LL(1)"]);
+    p.ok(&["goal", "set", "something else entirely"]);
+    let h = p.read(".saipen0/history.md");
+    for want in [objective, "no new deps\n  not even dev ones", "cargo test passes", "wire the lexer", "read the old parser", "the grammar is LL(1)"] {
+        assert!(h.contains(want), "history lost {:?}:\n{}", want, h);
+    }
+}
+
+#[test]
+fn changes_inside_nested_repositories_invalidate_evidence() {
+    let p = Proj::new(true);
+    p.write("top.txt", "top\n");
+    p.git(&["add", "top.txt"]);
+    p.git(&["commit", "-q", "-m", "top"]);
+    // an untracked nested repository: git lists it as `nested/` only
+    p.write("nested/lib.txt", "v1\n");
+    for args in [&["init", "-q"][..], &["config", "user.email", "t@example.invalid"], &["config", "user.name", "t"], &["add", "lib.txt"], &["commit", "-q", "-m", "n"]] {
+        assert!(Command::new("git").arg("-C").arg(p.root.join("nested")).args(args).output().unwrap().status.success());
+    }
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "g"]);
+    p.ok(&["check", "--", PASS]);
+    p.write("nested/lib.txt", "v2\n");
+    assert_eq!(code(&p.run(&["goal", "done"])), 3, "a change inside nested/ went unseen");
+    p.ok(&["check", "--", PASS]);
+    p.write("nested/lib.txt", "v3\n");
+    assert_eq!(code(&p.run(&["goal", "done"])), 3, "a second change inside nested/ went unseen");
+    p.write("nested/new.txt", "x\n");
+    p.ok(&["check", "--", PASS]);
+    p.write("nested/new.txt", "y\n");
+    assert_eq!(code(&p.run(&["goal", "done"])), 3, "an untracked file inside nested/ went unseen");
+    p.ok(&["check", "--", PASS]);
+    p.ok(&["goal", "done"]);
+}
+
+#[test]
+fn a_second_change_inside_a_dirty_submodule_invalidates_evidence() {
+    let p = Proj::new(true);
+    p.write("sub/lib.txt", "v1\n");
+    let sub = p.root.join("sub");
+    for args in [&["init", "-q"][..], &["config", "user.email", "t@example.invalid"], &["config", "user.name", "t"], &["add", "lib.txt"], &["commit", "-q", "-m", "s"]] {
+        assert!(Command::new("git").arg("-C").arg(&sub).args(args).output().unwrap().status.success());
+    }
+    p.write(".gitmodules", "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n");
+    p.git(&["add", ".gitmodules", "sub"]);
+    p.git(&["commit", "-q", "-m", "with submodule"]);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "g"]);
+    p.write("sub/lib.txt", "v2\n");
+    p.ok(&["check", "--", PASS]);
+    // git itself only says "sub is dirty", the same text both times
+    p.write("sub/lib.txt", "v3\n");
+    assert_eq!(code(&p.run(&["goal", "done"])), 3, "a second change inside the submodule went unseen");
     p.ok(&["check", "--", PASS]);
     p.ok(&["goal", "done"]);
 }

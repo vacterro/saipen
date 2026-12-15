@@ -20,7 +20,7 @@ SAIPEN commands (use when they help, never as ritual):
   saipen remember \"<title>\" --body \"...\" [--kind K] [--hypothesis]  keep knowledge worth having next session
   saipen recall <words>          read memory bodies      saipen check [-- <cmd>]   run checks, record evidence
   saipen goal done [--evidence \"...\"]   saipen goal block \"<why>\"   saipen goal pause
-User message \"cc\" (or \"сс\"): resume the goal and carry it to the end. \"cc <text>\": <text> is the new goal, carry it to the end.
+User message \"cc\" (or \"сс\", \"/goal cc\", \"cc all\"): resume the goal and carry it to the end, until done and clean. \"cc <text>\": <text> is the new goal, carry it to the end.
 Continuation lasts while this host session runs; after a restart, \"cc\" resumes from the checkpoint.";
 
 const MEMORY_CAP: usize = 40;
@@ -107,7 +107,7 @@ pub fn render(st: &Store) -> String {
         Some(g) => {
             let status = g.get("status").unwrap_or("?");
             let auto = if g.get("auto") == Some("off") { ", manual" } else { "" };
-            o.push_str(&format!("## Goal ({}{}, set {})\n", status, auto, store::age(g.get("created").unwrap_or(""))));
+            o.push_str(&format!("## Goal ({}{}, set {}, id {})\n", status, auto, store::age(g.get("created").unwrap_or("")), goal::id(&g)));
             if let Some(b) = g.get("blocked") {
                 o.push_str(&format!("BLOCKED: {}\n", b));
             }
@@ -197,7 +197,18 @@ pub fn render(st: &Store) -> String {
         }
         o.push('\n');
     }
-    o.push_str(&with_exe(TOOLS));
+    // Writes name the goal they belong to, so a late one is refused once
+    // another goal has replaced it.
+    let tools = match goal::load_goal(st).filter(goal::is_open) {
+        Some(g) => {
+            let gid = goal::id(&g);
+            TOOLS
+                .replace("checkpoint --next", &format!("checkpoint --goal {} --next", gid))
+                .replace("goal done [", &format!("goal done --goal {} [", gid))
+        }
+        None => TOOLS.to_string(),
+    };
+    o.push_str(&with_exe(&tools));
     o.push('\n');
     o
 }

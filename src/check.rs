@@ -81,41 +81,20 @@ const SKIP_DIRS: &[&str] = &[
 ];
 
 /// Content fingerprint of the working tree, `.saipen0/` excluded so that
-/// bookkeeping never invalidates evidence. Git trees: the base commit (the
-/// empty tree while HEAD is unborn), the diff of the working tree against it
-/// and the contents of untracked files. Otherwise a walk of file contents.
-/// Any input that cannot be read makes the whole fingerprint an error: an
-/// incomplete fingerprint would let evidence outlive a change it never saw.
+/// bookkeeping never invalidates evidence. Git trees: see `git_tree`.
+/// Otherwise a walk of file contents. Any input that cannot be read makes the
+/// whole fingerprint an error: an incomplete fingerprint would let evidence
+/// outlive a change it never saw.
+///
+/// Scope: what git does not ignore, plus every nested repository it finds
+/// (untracked ones and initialized submodules), up to `MAX_NESTING` levels
+/// deep; deeper nesting is an error, never a silent gap. Ignored files are
+/// outside the project by its own definition.
 pub fn fingerprint(root: &Path) -> Result<String, String> {
     let mut h = Fnv::new();
     let in_git = git(root, &["rev-parse", "--is-inside-work-tree"]).map(|o| o.starts_with(b"true")).unwrap_or(false);
     if in_git {
-        h.update(b"git\0");
-        let base = match git(root, &["rev-parse", "--verify", "-q", "HEAD^{commit}"]) {
-            Some(b) => b,
-            None => git(root, &["hash-object", "-t", "tree", "--stdin"]).ok_or("git cannot name the empty tree")?,
-        };
-        let base = String::from_utf8_lossy(&base).trim().to_string();
-        if base.is_empty() {
-            return Err("git returned no base commit".into());
-        }
-        h.update(base.as_bytes());
-        h.update(b"\0");
-        let diff = git(root, &["diff", &base, "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--", ".", EXCLUDE])
-            .ok_or("git diff failed")?;
-        h.update(&diff);
-        let others = git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", ".", EXCLUDE]).ok_or("git ls-files failed")?;
-        for name in others.split(|b| *b == 0).filter(|n| !n.is_empty()) {
-            h.update(b"\0");
-            h.update(name);
-            h.update(b"\0");
-            if name.ends_with(b"/") {
-                continue; // a nested repository: git reports the directory only
-            }
-            let rel = String::from_utf8_lossy(name).to_string();
-            let bytes = store::patient(|| std::fs::read(root.join(&rel))).map_err(|e| format!("cannot read {}: {}", rel, e))?;
-            h.update(&bytes);
-        }
+        git_tree(root, &mut h, 0)?;
         return Ok(h.hex());
     }
     h.update(b"walk\0");
@@ -129,6 +108,71 @@ pub fn fingerprint(root: &Path) -> Result<String, String> {
         h.update(&bytes);
     }
     Ok(h.hex())
+}
+
+const MAX_NESTING: usize = 4;
+
+/// One git work tree: the base commit (the empty tree while HEAD is unborn),
+/// the diff of the working tree against it and the contents of untracked
+/// files. Git lists an untracked nested repository as `dir/` and a submodule
+/// as a commit pointer, so both are fingerprinted the same way, recursively.
+fn git_tree(root: &Path, h: &mut Fnv, depth: usize) -> Result<(), String> {
+    if depth > MAX_NESTING {
+        return Err(format!("repositories nested more than {} deep at {}", MAX_NESTING, root.display()));
+    }
+    h.update(b"git\0");
+    let base = match git(root, &["rev-parse", "--verify", "-q", "HEAD^{commit}"]) {
+        Some(b) => b,
+        None => git(root, &["hash-object", "-t", "tree", "--stdin"]).ok_or("git cannot name the empty tree")?,
+    };
+    let base = String::from_utf8_lossy(&base).trim().to_string();
+    if base.is_empty() {
+        return Err(format!("git returned no base commit in {}", root.display()));
+    }
+    h.update(base.as_bytes());
+    h.update(b"\0");
+    let diff = git(root, &["diff", &base, "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--", ".", EXCLUDE])
+        .ok_or_else(|| format!("git diff failed in {}", root.display()))?;
+    h.update(&diff);
+    let others = git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", ".", EXCLUDE])
+        .ok_or_else(|| format!("git ls-files failed in {}", root.display()))?;
+    let mut nested = submodules(root);
+    for name in others.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        let rel = String::from_utf8_lossy(name).to_string();
+        if let Some(dir) = rel.strip_suffix('/') {
+            nested.push(dir.to_string());
+            continue;
+        }
+        h.update(b"\0");
+        h.update(name);
+        h.update(b"\0");
+        let bytes = store::patient(|| std::fs::read(root.join(&rel))).map_err(|e| format!("cannot read {}: {}", rel, e))?;
+        h.update(&bytes);
+    }
+    nested.sort();
+    nested.dedup();
+    for rel in nested {
+        h.update(b"\0nested\0");
+        h.update(rel.as_bytes());
+        h.update(b"\0");
+        git_tree(&root.join(&rel), h, depth + 1)?;
+    }
+    Ok(())
+}
+
+/// Initialized submodules named in `.gitmodules` (an uninitialized one has
+/// no content to fingerprint).
+fn submodules(root: &Path) -> Vec<String> {
+    let text = match store::read_text(&root.join(".gitmodules")) {
+        Some(t) => t,
+        None => return Vec::new(),
+    };
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("path"))
+        .filter_map(|rest| rest.trim_start().strip_prefix('='))
+        .map(|p| p.trim().trim_end_matches('/').to_string())
+        .filter(|p| !p.is_empty() && root.join(p).join(".git").exists())
+        .collect()
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) -> Result<(), String> {

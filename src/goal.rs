@@ -143,22 +143,42 @@ pub fn set_flag(st: &Store, status: Option<&str>, auto: Option<&str>, reason: Op
     st.write(GOAL, &g.render()).map_err(|e| e.to_string())
 }
 
+/// Append the whole goal to history.md: objective, constraints, acceptance
+/// criteria and the checkpoint as it stood, so a replaced goal loses nothing
+/// the user asked for.
 fn archive(st: &Store, g: &Doc, outcome: &str, evidence: &str) -> Result<(), String> {
-    let mut block = format!("\n## {} {}: {}\n", store::now_utc(), outcome, headline(g));
-    block.push_str(&format!("id: {}\ncreated: {}\n", id(g), g.get("created").unwrap_or("?")));
+    let mut b = format!("\n## {} {}: {}\n", store::now_utc(), outcome, headline(g));
+    b.push_str(&format!("id: {}\ncreated: {}\n", id(g), g.get("created").unwrap_or("?")));
     if !evidence.is_empty() {
-        block.push_str(&format!("evidence: {}\n", evidence));
+        b.push_str(&format!("evidence: {}\n", evidence));
     }
-    let done = store::bullets(&store::section(&load_state(st).body, "Done"));
-    if !done.is_empty() {
-        block.push_str("done:\n");
-        block.push_str(&list(&done));
-        block.push('\n');
+    b.push_str("\nObjective:\n");
+    b.push_str(&fenced(&objective(g)));
+    for (label, items) in [("Constraints", constraints(g)), ("Acceptance", acceptance(g))] {
+        if !items.is_empty() {
+            b.push_str(&format!("{}:\n", label));
+            for i in items {
+                b.push_str(&format!("- {}\n", i.replace('\n', "\n  ")));
+            }
+        }
+    }
+    let checkpoint = load_state(st).body;
+    if !checkpoint.trim().is_empty() {
+        b.push_str("Checkpoint at close:\n");
+        b.push_str(&fenced(checkpoint.trim()));
     }
     if st.read(HISTORY).is_none() {
         st.append(HISTORY, "# Goal history\n").map_err(|e| e.to_string())?;
     }
-    st.append(HISTORY, &block).map_err(|e| e.to_string())
+    st.append(HISTORY, &b).map_err(|e| e.to_string())
+}
+
+/// Text inside a code fence longer than any backtick run in it, so headings
+/// and fences in a pasted handoff stay inert.
+fn fenced(text: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{}\n{}\n{}\n", fence, text.trim_end(), fence)
 }
 
 pub struct Checkpoint<'a> {
