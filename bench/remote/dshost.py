@@ -125,6 +125,7 @@ def main():
     a.add_argument("--label", default="s")
     a.add_argument("--max-steps", type=int, default=40)
     a.add_argument("--kill-after", type=int, default=0)
+    a.add_argument("--kill-at-start", action="store_true", help="killed right after the prompt reached the hooks, before any model call")
     a.add_argument("--stop-rounds", type=int, default=4)
     a.add_argument("--fail-provider-after", type=int, default=0, help="simulate the provider dying after N calls")
     a.add_argument("--log", default=str(HERE / "sessions.jsonl"))
@@ -159,7 +160,11 @@ def main():
     user = o.prompt + (f"\n\n<system-reminder>\nUserPromptSubmit hook additional context:\n{extra}\n</system-reminder>" if extra else "")
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     note("start", prompt=o.prompt, context_chars=len(context), submit_chars=len(extra))
-    steps = calls = stops = 0
+    if o.kill_at_start:
+        note("killed", why="process killed before the first model call", steps=0)
+        note("done", outcome="killed", steps=0, calls=0, stops=0, secs=round(time.time() - t0))
+        print(f"{o.label}: killed before the first model call")
+        return
     outcome = "max-steps"
     while steps < o.max_steps:
         if o.fail_provider_after and calls >= o.fail_provider_after:

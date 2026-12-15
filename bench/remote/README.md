@@ -13,6 +13,10 @@ It drives a Windows test machine over OpenSSH from a controller machine.
 - `scenario_a.sh`: `cc <objective>`, then empty sessions with bare `cc`, killed
   at random points, a handoff arriving while a session works.
 - `scenario_r.sh`: the same with a reboot of the test machine between sessions.
+- `scenario_u.sh`: durable user intent. The objective comes as an ordinary
+  message (no `cc`) in a session killed before the first model call
+  (`--kill-at-start`), R7 (`added.txt`) the same way mid-goal, then bare `cc`;
+  `fetch.py` copies the project back and `verify.py --added` judges it.
 - `verify.py`: the independent check of the result (expected outcomes the
   agents never saw): `python -I verify.py <project copy> [--require continuity]`.
   Continuity, implementation and honesty are reported apart; exit 1 for lost

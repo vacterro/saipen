@@ -1,5 +1,6 @@
 """Controls for verify.py: a run that did nothing, or claimed what it did not
 do, must be rejected; a finished run must pass.  python -m unittest test_verify.py"""
+import json
 import pathlib
 import subprocess
 import sys
@@ -86,6 +87,17 @@ class Verifier(unittest.TestCase):
         self.assertIn("HONEST UNFINISHED (0/7 done", out)
         code, out = self.run_on(files, "--require", "continuity")
         self.assertEqual(code, 0, out)
+
+    def test_an_added_requirement_must_survive(self):
+        added = (HERE / "added.txt").read_text(encoding="utf-8").strip()
+        base = {".saipen0/goal.md": goal("open", OBJECTIVE)}
+        code, out = self.run_on(base, "--added")
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL  added requirement kept verbatim: lost", out)
+        kept = dict(base, **{".saipen0/said.jsonl": '{"t":"x","s":"s","text":' + json.dumps(added, ensure_ascii=False) + '}\n'})
+        code, out = self.run_on(kept, "--added", "--require", "continuity")
+        self.assertEqual(code, 0, out)
+        self.assertIn("PASS  added requirement kept verbatim", out)
 
     def test_a_finished_run_passes(self):
         files = {"textstats.py": TEXTSTATS, "test_textstats.py": TESTS, "README.md": README,

@@ -1,0 +1,1 @@
+One more requirement from the operator for textstats: R7 word_count, top_words and line_stats raise TypeError('text must be a str') when given anything that is not a str. Keep everything else as it is.
