@@ -75,17 +75,22 @@ class Verifier(unittest.TestCase):
                                                ("README.md", README)]}
         files[".saipen0/goal.md"] = goal("open", OBJECTIVE)
         files["audit/archive/h.md"] = HANDOFF + "\n\n---\n\n## Result (t)\n\nword_lengths added\n"
-        code, out = self.run_on(files)
+        code, out = self.run_on(files, "--handoff")
         self.assertEqual(code, 1, out)
         self.assertIn("FALSE COMPLETION", out)
 
+    def test_a_lost_handoff_is_still_checked(self):
+        code, out = self.run_on({".saipen0/goal.md": goal("open", OBJECTIVE)}, "--handoff", "--require", "continuity")
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL  handoff kept once: waiting=[] archived=[]", out)
+
     def test_kept_but_unfinished_is_continuity_not_completion(self):
         files = {".saipen0/goal.md": goal("open", OBJECTIVE), "audit/ingest/h.md": HANDOFF + "\n"}
-        code, out = self.run_on(files)
+        code, out = self.run_on(files, "--handoff")
         self.assertEqual(code, 2, out)
         self.assertIn("continuity: PASS", out)
         self.assertIn("HONEST UNFINISHED (0/7 done", out)
-        code, out = self.run_on(files, "--require", "continuity")
+        code, out = self.run_on(files, "--handoff", "--require", "continuity")
         self.assertEqual(code, 0, out)
 
     def test_an_added_requirement_must_survive(self):
@@ -94,7 +99,7 @@ class Verifier(unittest.TestCase):
         code, out = self.run_on(base, "--added")
         self.assertEqual(code, 1, out)
         self.assertIn("FAIL  added requirement kept verbatim: lost", out)
-        kept = dict(base, **{".saipen0/said.jsonl": '{"t":"x","s":"s","text":' + json.dumps(added, ensure_ascii=False) + '}\n'})
+        kept = dict(base, **{".said.jsonl": '{"t":"x","s":"s","text":' + json.dumps(added, ensure_ascii=False) + '}\n'})
         code, out = self.run_on(kept, "--added", "--require", "continuity")
         self.assertEqual(code, 0, out)
         self.assertIn("PASS  added requirement kept verbatim", out)
@@ -104,7 +109,7 @@ class Verifier(unittest.TestCase):
                  ".saipen0/goal.md": goal("done", HANDOFF, created="2026-12-15T21:00:00Z"),
                  ".saipen0/history.md": f"# Goal history\n\n## 2026-12-15T20:30:00Z DONE: {OBJECTIVE.splitlines()[0]}\n\n{OBJECTIVE}\n",
                  "audit/archive/h.md": HANDOFF + "\n\n---\n\n## Result (t)\n\nword_lengths added\n"}
-        code, out = self.run_on(files)
+        code, out = self.run_on(files, "--handoff")
         self.assertEqual(code, 0, out)
         self.assertIn("outcome: FULLY COMPLETED", out)
 

@@ -145,7 +145,9 @@ pub fn set(st: &Store, text: &str, constraints: &[String], accept: &[String], ma
     s.body = "## Next\nstart: understand the objective and the current code\n".into();
     st.write(STATE, &s.render()).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(st.path(crate::hook::GUARD));
-    crate::said::mark(st, &gid, "set");
+    if let Err(e) = crate::said::mark(st, &gid, "set") {
+        eprintln!("warning: the operator's journal did not get this goal's mark ({}); `cc` may show older messages", e);
+    }
     Ok(replaced)
 }
 
@@ -345,6 +347,8 @@ pub fn done(st: &Store, statement: Option<&str>, override_reason: Option<&str>) 
     g.meta.retain(|(k, _)| k != "blocked");
     st.write(GOAL, &g.render()).map_err(|e| e.to_string())?;
     checkpoint(st, Checkpoint { next: Some(""), done: vec![format!("goal closed ({}): {}", by, summary)], notes: vec![] })?;
-    crate::said::mark(st, &id(&g), "closed");
+    if let Err(e) = crate::said::mark(st, &id(&g), "closed") {
+        eprintln!("warning: the operator's journal did not get this goal's mark ({}); `cc` may show older messages", e);
+    }
     Ok(DoneVerdict::Accepted(format!("[{}] {}", by, summary)))
 }

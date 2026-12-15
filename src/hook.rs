@@ -83,8 +83,19 @@ pub fn claude() -> i32 {
             // records an instruction loses nothing.
             let prompt = payload.str_of("prompt").unwrap_or("");
             if shortcuts::parse(prompt).is_none() {
-                let _lock = st.lock();
-                let _ = said::record(&st, session, prompt);
+                let lock = st.lock();
+                if let Err(e) = said::record(&st, session, prompt, lock.is_ok()) {
+                    // Never claim a capture that did not happen.
+                    println!(
+                        "{{\"systemMessage\":{},\"hookSpecificOutput\":{{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":{}}}}}",
+                        esc(&format!("SAIPEN: this message was not saved for a later `cc` ({}).", e)),
+                        esc(&format!(
+                            "SAIPEN could not save the operator's message above ({}): a later bare `cc` will not show it. \
+If it holds a lasting instruction, record it now (the goal: `saipen goal set -`; knowledge: `saipen remember`).",
+                            e
+                        ))
+                    );
+                }
                 return 0;
             }
             let _lock = match st.lock() {
@@ -124,17 +135,17 @@ pub fn prompt_shortcut(st: &Store, prompt: &str, session: &str) -> Option<String
         }
         shortcuts::Cc::Resume => {
             let last = goal::load_goal(st);
-            let said = said::for_cc(st, last.as_ref());
+            let (said, dropped) = said::for_cc(st, last.as_ref());
             let current = last.filter(|g| g.get("status") != Some("done"));
             let Some(g) = current else {
                 let mut parts = Vec::new();
-                if !said.is_empty() {
+                if !said.is_empty() || dropped > 0 {
                     parts.push(format!(
                         "The operator's messages since the last goal ended (verbatim, oldest first, kept on this machine; \
 a session may have ended before it recorded them):\n{}\n\
 If they ask for work that is not done yet, record it as the goal with every requirement verbatim (`saipen goal set -` reads stdin) \
 and carry it to the end; reconcile with the project first and never redo finished work. Questions, and requests that are already done, need no goal.",
-                        said::render(&said)
+                        said::render(&said, dropped)
                     ));
                 }
                 let ib = inbox::scan(&st.root);
@@ -174,12 +185,12 @@ otherwise say that nothing authorized remains.",
             guard.save(st);
             know(st, &gid, session);
             let mut text = goal::bind(&shortcuts::resume(&gid), &gid);
-            if !said.is_empty() {
+            if !said.is_empty() || dropped > 0 {
                 text = format!(
                     "{}\nThe operator's messages around this goal (verbatim, oldest first, kept on this machine; a session may have ended before it recorded them). \
 A requirement or constraint in them binds this goal as if it were written in it; a question needs an answer, not a new goal:\n{}",
                     text,
-                    said::render(&said)
+                    said::render(&said, dropped)
                 );
             }
             let incoming = inbox::reminder(&st.root);

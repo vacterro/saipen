@@ -19,4 +19,11 @@ with zipfile.ZipFile(local / "p.zip") as z:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(z.read(i))
 (local / "p.zip").unlink()
+# The operator's journal lives in the test user's SAIPEN home, not in the project.
+leaf = remote.rstrip("\\/").replace("/", "\\").split("\\")[-1]
+code, out = dshost.remote(dshost.HOST, f"""Get-ChildItem (Join-Path $env:USERPROFILE '.saipen0\\said') -Filter *.jsonl -ErrorAction SilentlyContinue |
+  Where-Object {{ (Get-Content -LiteralPath $_.FullName -TotalCount 1 -Encoding UTF8) -like '*{leaf}*' }} |
+  ForEach-Object {{ Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 }}""")
+if '"project"' in out:
+    (local / ".said.jsonl").write_text(out[out.index('{"project"'):], encoding="utf-8")
 print("fetched", sum(1 for _ in local.rglob("*")), "entries")

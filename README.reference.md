@@ -124,15 +124,20 @@ three hooks, all silent in projects without `.saipen0/`:
   `<text>` verbatim as the goal and carries it to the end. `cc all`,
   `goal cc`, `/goal cc`, `goal cc all` and the host's `Goal set: cc` are the
   same `cc`. Every other message passes through untouched and is kept,
-  verbatim, in `.saipen0/said.jsonl` on this machine (never committed; known
-  key formats are masked; at most 256 KB, oldest cut first). Nothing in it
-  becomes a goal by itself and nothing is injected per prompt: only a bare
-  `cc` shows it, at most 32 KB. With a goal open, `cc` shows the messages from
-  just before the goal was set and since, so a constraint added in an
-  ordinary message is not lost when the session dies; with no goal open, the
-  messages since the last goal ended, so an ordinary task given in a session
-  that died at once is recovered. The model decides what is a task, a
-  constraint or a question.
+  verbatim, in the operator's journal: `~/.saipen0/said/<hash>.jsonl`, outside
+  the project, so no commit, copy or archive of the project carries it.
+  Nothing in it becomes a goal by itself and nothing is injected per prompt:
+  only a bare `cc` shows it (at most 32 KB; older ones are counted). With a
+  goal open, `cc` shows the messages from just before the goal was set and
+  since, so a constraint added in an ordinary message is not lost when the
+  session dies; with no goal open, the messages since the last goal ended, so
+  an ordinary task given in a session that died at once is recovered. The
+  model decides what is a task, a constraint or a question. Messages leave
+  the journal when their goal is closed or replaced, never before; only past
+  2 MB do the oldest go, and `cc` then says how many. A message that cannot
+  be saved is reported to the operator and the model at once. Known key
+  formats are masked before writing; that is a net for accidents, not secret
+  protection: the journal holds what the operator typed.
 
 > [!TIP]
 > The hooks name the binary that wrote them, so run `init --claude` from a

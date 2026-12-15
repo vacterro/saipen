@@ -18,7 +18,9 @@ It drives a Windows test machine over OpenSSH from a controller machine.
   (`--kill-at-start`), R7 (`added.txt`) the same way mid-goal, then bare `cc`;
   `fetch.py` copies the project back and `verify.py --added` judges it.
 - `verify.py`: the independent check of the result (expected outcomes the
-  agents never saw): `python -I verify.py <project copy> [--require continuity]`.
+  agents never saw): `python -I verify.py <project copy> [--handoff] [--added] [--require continuity]`.
+  The flags declare what the run gave the agents, so a lost handoff or a lost
+  R7 fails instead of dropping its check.
   Continuity, implementation and honesty are reported apart; exit 1 for lost
   continuity or a false claim, 2 for honest unfinished work, 0 otherwise.
   `python -m unittest test_verify.py` runs its controls.

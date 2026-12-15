@@ -568,6 +568,7 @@ fn concurrent_checkpoints_lose_nothing() {
                         .args(["checkpoint", "--done", &format!("agent{}-step{}", i, j)])
                         .current_dir(&root)
                         .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap())
+                        .env("SAIPEN0_HOME", root.join("no-user-home"))
                         .output()
                         .unwrap()
                         .status
@@ -885,6 +886,7 @@ fn json_never_pairs_a_goal_with_another_goals_checkpoint() {
                 .args(["goal", "set", &format!("g{}", i)])
                 .current_dir(&root)
                 .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap())
+                .env("SAIPEN0_HOME", root.join("no-user-home"))
                 .output()
                 .unwrap()
                 .status
@@ -1286,6 +1288,14 @@ fn say(p: &Proj, s: &str, prompt: &str) -> String {
     p.hook_as("UserPromptSubmit", s, prompt)
 }
 
+/// The operator's journal of this project: in the user's SAIPEN home.
+fn journal(p: &Proj) -> PathBuf {
+    let dir = p.root.join("no-user-home/said");
+    let files: Vec<PathBuf> = fs::read_dir(&dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    assert_eq!(files.len(), 1, "one journal in {}", dir.display());
+    files[0].clone()
+}
+
 #[test]
 fn an_ordinary_instruction_survives_a_session_that_died_at_once() {
     let p = Proj::new(true);
@@ -1305,38 +1315,51 @@ fn an_ordinary_instruction_survives_a_session_that_died_at_once() {
     assert!(cc.contains(&gid) && cc.contains("resume"), "{}", cc);
     assert!(cc.contains("never print ANSI colours") && cc.contains("binds this goal"), "the added constraint is not lost: {}", cc);
     assert_eq!(goal_id(&p), gid, "a question or a constraint never replaces the goal");
-    // closed: later cc shows only what came after, and invents nothing
+    // closed: what that goal's stretch held leaves the journal; later cc
+    // shows only what came after, and invents nothing
     p.ok(&["goal", "done", "--evidence", "tests green"]);
+    let j = fs::read_to_string(journal(&p)).unwrap();
+    assert_eq!(j.lines().count(), 1, "only the project line is left: {}", j);
     let cc = say(&p, "s4", "cc");
     assert!(cc.contains("Do not invent work") && !cc.contains("ANSI"), "{}", cc);
     say(&p, "s4", "thanks, now port the exporter to Rust too");
     let cc = say(&p, "s5", "cc");
     assert!(cc.contains("port the exporter to Rust") && !cc.contains("ANSI") && !cc.contains("--json flag"), "{}", cc);
-    // machine-local, never committed; keys are masked before they are written
+    // outside the project (no commit or archive of it carries the journal);
+    // known key formats are masked before they are written
     say(&p, "s5", "the token is ghp_abcdefghij0123456789xyzXYZ, use it");
-    let log = p.read(".saipen0/said.jsonl");
-    assert!(!log.contains("ghp_abc") && log.contains("[key removed], use it"), "{}", log);
-    assert!(p.read(".saipen0/.gitignore").lines().any(|l| l == "said.jsonl"));
-    p.git(&["add", "-A"]);
-    let staged = Command::new("git").arg("-C").arg(&p.root).args(["diff", "--cached", "--name-only"]).output().unwrap();
-    assert!(!String::from_utf8_lossy(&staged.stdout).contains("said.jsonl"));
-    // a store made before this file existed gets the ignore line on first use
-    p.write(".saipen0/.gitignore", "# machine-local SAIPEN files\n.lock");
-    say(&p, "s5", "one more");
-    assert_eq!(p.read(".saipen0/.gitignore"), "# machine-local SAIPEN files\n.lock\nsaid.jsonl\n");
+    let j = fs::read_to_string(journal(&p)).unwrap();
+    assert!(!j.contains("ghp_abc") && j.contains("[key removed], use it"), "{}", j);
+    assert!(j.starts_with("{\"project\":"), "{}", j);
+    assert!(!p.root.join(".saipen0/said.jsonl").exists());
+    // a message that cannot be saved is reported, never silently lost
+    let path = journal(&p);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let o = say(&p, "s6", "keep the old CLI flags working");
+    assert!(o.contains("systemMessage") && o.contains("not saved") && o.contains("saipen goal set -"), "{}", o);
 }
 
 #[test]
-fn what_the_operator_said_stays_bounded() {
+fn what_the_operator_said_stays_bounded_and_says_what_it_dropped() {
     let p = Proj::new(false);
     p.ok(&["init"]);
     let big = "x".repeat(40 * 1024);
     for i in 0..10 {
         say(&p, "s", &format!("message {}: {}", i, big));
     }
-    let size = fs::metadata(p.root.join(".saipen0/said.jsonl")).unwrap().len();
-    assert!(size <= 256 * 1024, "{}", size);
+    // nothing a later `cc` may need is dropped below the hard cap
+    let j = fs::read_to_string(journal(&p)).unwrap();
+    assert!((0..10).all(|i| j.contains(&format!("message {}:", i))));
     let cc = say(&p, "s", "cc");
-    assert!(cc.contains("message 9:") && !cc.contains("message 0:") && cc.contains("earlier message(s) not shown"), "{}", cc.len());
+    assert!(cc.contains("message 9:") && !cc.contains("message 0:") && cc.contains("not shown here; they are kept"), "{}", cc.len());
     assert!(cc.len() < 48 * 1024, "{}", cc.len());
+    // past the cap the oldest go, and cc says so
+    for i in 10..60 {
+        say(&p, "s", &format!("message {}: {}", i, big));
+    }
+    let size = fs::metadata(journal(&p)).unwrap().len();
+    assert!(size <= 2 * 1024 * 1024, "{}", size);
+    let cc = say(&p, "s", "cc");
+    assert!(cc.contains("message 59:") && cc.contains("were dropped when the journal passed 2 MB"), "{}", &cc[..300.min(cc.len())]);
 }

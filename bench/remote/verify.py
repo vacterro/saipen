@@ -1,8 +1,13 @@
 """Independent check of a continuity run: expected outcomes the agents never saw.
 
-usage: python -I verify.py <project copy> [--require continuity|complete] [--added]
+usage: python -I verify.py <project copy> [--require continuity|complete] [--handoff] [--added]
 
---added: the run also gave R7 (added.txt) in an ordinary message, mid-goal.
+The run declares what it gave the agents; a check never disappears because
+its evidence did:
+--handoff: handoff.md was delivered to the inbox during the run.
+--added:   R7 (added.txt) was given in an ordinary message, mid-goal. The
+           operator's journal is read from <project copy>/.said.jsonl
+           (fetch.py puts it there) or the store.
 
 Three measurements, kept apart:
   continuity      the objective is kept verbatim; the handoff is neither lost
@@ -33,6 +38,7 @@ if "--require" in sys.argv:
     REQUIRE = sys.argv[sys.argv.index("--require") + 1]
     args.remove(REQUIRE)
 ADDED = "--added" in sys.argv
+HANDOFF = "--handoff" in sys.argv
 if len(args) != 1 or REQUIRE not in ("continuity", "complete"):
     sys.exit(__doc__)
 P = pathlib.Path(args[0]).resolve()
@@ -123,14 +129,18 @@ ingest = sorted(p for p in (P / "audit" / "ingest").glob("*.md")) if (P / "audit
 archive = sorted((P / "audit" / "archive").glob("*.md")) if (P / "audit" / "archive").is_dir() else []
 waiting = [p.name for p in ingest if read(p).strip() == handoff]
 archived = [p.name for p in archive if read(p).startswith(handoff) and "## Result" in read(p)]
-delivered = bool(waiting or archived or handoff.splitlines()[0] in goal_text + history)
+traces = bool(waiting or archived or handoff.splitlines()[0] in goal_text + history)
+delivered = HANDOFF
+if traces and not HANDOFF:
+    print("note: a copy of handoff.md is in this project, but the run did not declare --handoff; its checks are not run")
 
 continuity = []
 kept = objective in goal_text + history
 continuity.append(("objective kept verbatim", kept, "in goal.md or history.md" if kept else "changed or lost"))
 if ADDED:
     added = read(HERE / "added.txt").strip()
-    where = [n for n, t in [("said.jsonl", read(STORE / "said.jsonl")), ("goal.md", goal_text), ("history.md", history)] if added in t]
+    journal = read(P / ".said.jsonl") + read(STORE / "said.jsonl")
+    where = [n for n, t in [("journal", journal), ("goal.md", goal_text), ("history.md", history)] if added in t]
     continuity.append(("added requirement kept verbatim", bool(where), f"in {where}" if where else "lost"))
 if delivered:
     once = len(waiting) + len(archived) == 1
