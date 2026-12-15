@@ -1,5 +1,7 @@
 # SAIMAIL - SAIHANDOFF - OPTIONAL SAIPEN 0.0.1 CONTEXT
 
+XXII 2026-12-15 (owner transfer): connect `saipen0_context.py` to the optional brief (DO 2 remainder). Native mail operations never import it and keep working without any SAIPEN.
+
 EXECUTOR: SAIMAIL maintainer. Repository: `V:\___VAC\__K\__CODE\_AI_STUFF_AGENTIC\__SAIMAIL__`.
 
 FACT

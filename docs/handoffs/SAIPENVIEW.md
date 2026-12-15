@@ -1,5 +1,7 @@
 # SAIPENVIEW - SAIHANDOFF - READ MODEL ON saipen.v1
 
+XXII 2026-12-15 (owner transfer): the pin is on `main` (owner push) and its validator step is green; the 6 failing tests predate it. Next: the `saipen.v1` read model (DO 2). Legacy 8.x viewing stays optional, never required for a new project.
+
 EXECUTOR: SAIPENVIEW maintainer. Repository: `V:\___VAC\__K\__CODE\_PY\_SAIPENVIEW`.
 
 FACT

@@ -1,10 +1,10 @@
 ---
-title: Remote main must not be reset before the consumer pins ship
-kind: constraint
+title: Remote main is SAIPEN 0.0.1 since 2026-12-15
+kind: reference
 status: fact
 tags: migration,zaicode,saipenview,release
 created: 2026-12-15T16:13:56Z
-updated: 2026-12-15T16:13:56Z
+updated: 2026-12-15T17:59:09Z
 ---
 
-ZAICODE installs and updates SAIPEN from github main (ff-only). Its pin to archive/pre-rebirth-main-2026-12-15 lives on ZAICODE branch rebirth/saipen-8x-pin (31c8bd9f, install tests 59 ok, red control 5 FAIL); SAIPENVIEW CI pin on its branch rebirth/saipen-8x-pin (d70ac5b). Both must be merged, pushed and in a ZAICODE release (setup exe embeds the scripts) before main is replaced, and the replacement itself needs explicit owner authorization. Clones still on main move to the pin through the installer update; an unpinned clone sees "diverged", never a silent switch.
+GitHub vacterro/saipen main = 0.0.1 (a4998e306 by a leased single-ref push from 5ad7c931e, then fast-forwards). Consumer pins shipped first: ZAICODE GitLab master 004a5eb0 (installer + setup exe), SAIPENVIEW main f0f3903. An 8.x clone is refused a fast-forward (unrelated histories), never switched silently. Rollback: git push --force-with-lease=refs/heads/main:<current main> github-backup 5ad7c931e2fed4913aac8e8969d5d7850c60d156:refs/heads/main. The SAI website's canonical:sync defaults to main and fails until its SAIPEN section is rebuilt (docs/handoffs/SAI_WEBSITE.md).

@@ -1,5 +1,7 @@
 # SAITULS - SAIHANDOFF - GENERATION-AWARE SAIPEN READINESS
 
+XXII 2026-12-15 (owner transfer): implement generation-aware readiness and hook projection (DO 1-2). Accounts, models and providers must work with no SAIPEN installed. No global 0.x hooks: 0.x hooks are per project.
+
 EXECUTOR: SAITULS maintainer. Repository: `V:\___VAC\__K\__CODE\__SAITULS`.
 
 FACT

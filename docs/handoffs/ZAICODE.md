@@ -7,6 +7,8 @@ the pin embedded). Earlier: install/update/repair pin on branch
 embeds the install scripts; until then the first update after install applies
 the pin).
 
+XXII 2026-12-15 (owner transfer): `main` of SAIPEN is 0.0.1 now; the published pin (004a5eb0) is what keeps installs on 8.x. The owning session rebases its 7 local commits (local `master` 7 ahead, 2 behind `origin/master`) without dropping the pin. `saipen.v1` integration stays optional.
+
 EXECUTOR: ZAICODE maintainer. Repository: `V:\___VAC\__K\__CODE\_AI_STUFF_AGENTIC\_ZAICODE`.
 PRIORITY: blocks replacing `vacterro/saipen` `main` with SAIPEN 0.0.1.
 

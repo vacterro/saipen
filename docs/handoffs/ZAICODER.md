@@ -1,5 +1,7 @@
 # ZAICODER - SAIHANDOFF - DIRECTOR READS saipen.v1
 
+XXII 2026-12-15 (owner transfer): finalize `zaicoder_saipen::v1` and its tests and commit them with this tree. The Director stays in ZAICODER; SAIPEN only reports `saipen json`.
+
 EXECUTOR: ZAICODER maintainer. Repository: `V:\___VAC\__K\__CODE\_AI_STUFF_AGENTIC\_ZAICODER`.
 
 FACT

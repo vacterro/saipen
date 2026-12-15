@@ -10,6 +10,8 @@ reproduce with the library pack path (plain repo, linked worktree, nested repo
 in an ignored dir): root cause UNVERIFIED; the 0.x tests no longer write
 fixtures under `target/`.
 
+XXII 2026-12-15 (owner transfer): `main` is 0.0.1 now, so the 8.x CLI is no longer a given. Merging f174eeb is this maintainer's: after the session editing `packing.py` (again at 19:41) and `saipen_evidence.py` commits, keep every unrelated change and accept on a real standalone archive of a project with `.saipen/` and no 8.x CLI.
+
 EXECUTOR: AUDAPACK maintainer. Repository: `V:\___VAC\__K\__CODE\_PY\_AUDAPACK`.
 
 FACT
