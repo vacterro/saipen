@@ -79,8 +79,8 @@ but unfinished passes continuity only; a finished run passes).
 |---|---|---|---|---|
 | A1 | Cyrillic + spaces | 6 | — | discarded: the host did not parse the model's own tool-call markup, so no command ran (a harness defect, fixed). SAIPEN's side behaved: the Stop hook nudged once, then let an idle agent stop. |
 | A2 | Cyrillic + spaces | 9 | killed after 2 and 3 commands (random), 6 sessions died on provider HTTP 503 | continuity PASS, implementation 7 of 7 (R1-R6, README), honesty PASS; outcome **complete, not claimed**: the handoff (delivered while session 3 worked) is archived once with its result, the goal it became is still open. |
-| R1 | Cyrillic + spaces | 2 before the reboot, 6 after it (more running) | killed after 3 and 4 commands (random); a handoff delivered; `shutdown /r`; after the reboot all 6 sessions died of provider HTTP 503 after 1-4 commands | the reboot lost nothing: after it the goal, the checkpoint and the handoff were as before, and every empty `cc` session resumed the goal and reconciled with `git status` first. Continuity PASS (objective line by line, the handoff kept once: taken to fold into the open goal, never replacing it); implementation 4 of 7 (R1-R4; R5 tests failing, no README, no R6), honesty PASS: **honest unfinished**. The test machine's OpenSSH server did not come back by itself (it was not an automatic service); the operator reinstalled it as one. |
-| U1 | Cyrillic + spaces | 8 (more running) | the objective as an ordinary message, session killed before the first model call; R7 the same way mid-run; the other sessions died of provider HTTP 503 | the first empty `cc` showed the operator's message; the model recorded it as the goal, every line verbatim, and folded R7 into it. Continuity PASS (objective and R7 in the goal and in the journal), implementation 6 of 7 (R1-R5 and R7; README missing), honesty PASS: **honest unfinished**. SAIPEN 405562a9c installed beside the older one. |
+| R1 | Cyrillic + spaces | 2 before the reboot, 9 after it | killed after 3 and 4 commands (random); a handoff delivered; `shutdown /r`; after the reboot 7 of the 9 sessions died of provider HTTP 503 | **10 of 10, fully completed** (verify exit 0): the reboot lost nothing (goal, checkpoint and handoff as before); every empty `cc` session resumed the goal and reconciled with `git status` first; the handoff was taken to fold into the open goal, never replacing it, and archived once with its result; R1-R6 and the README pass; the goal was closed on checks (`closed_by: checks`). The test machine's OpenSSH server did not come back by itself (not an automatic service); the operator reinstalled it as one. |
+| U1 | Cyrillic + spaces | 9 | the objective as an ordinary message (no `cc`), session killed before the first model call; R7 the same way mid-run; 6 sessions died of provider HTTP 503 | **10 of 10, fully completed** (verify exit 0): the first empty `cc` showed the operator's message; the model recorded it as the goal, every line verbatim, and folded R7 into it; R1-R5, R7 and the README pass; closed on checks. After the close the journal held only its project line: the consumed stretch was dropped, as designed. SAIPEN 405562a9c, installed beside the older one. |
 
 Seen in the A2 transcript:
 - **Evidence held.** The model tried to close the goal with a sentence
@@ -164,9 +164,9 @@ the four added or changed for XXVI fail on 146dc96d3 and pass after it.
   machine only (docs/BENCHMARK.md).
 - **One model family** on this machine (DeepSeek V4.1 Flash, free tier). On
   this evening it answered HTTP 503 most of the time: sessions died after 1-5
-  calls, and with patient retries (`LLM_PATIENCE`) one call took 10-15
-  minutes. The runs above are therefore unfinished on the implementation
-  side; what they measure is continuity across those deaths. Model switching was shown on the development machine (haiku ↔
+  calls, and with patient retries (`LLM_PATIENCE`) one call took up to 15
+  minutes. Both runs still finished, because every death was just another
+  interruption for SAIPEN. Model switching was shown on the development machine (haiku ↔
   sonnet); account switching was not tested anywhere.
 - **ZAICODE**: its SAIPEN 0.x integration does not exist yet; the work is in
   its owner's inbox. Nothing about ZAICODE + SAIPEN 0.x is validated here.
