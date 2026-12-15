@@ -17,7 +17,9 @@ impl Proj {
     /// A fresh project dir. `git` = make it its own repository; otherwise
     /// git discovery is fenced off so the outer checkout cannot leak in.
     fn new(git: bool) -> Proj {
-        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli");
+        // Outside this repository: its own .saipen0/ must not be discovered
+        // by walking up from a test project.
+        let base = std::env::temp_dir().join("saipen-cli-tests");
         let root = base.join(format!("p{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
@@ -287,6 +289,30 @@ fn cc_is_the_only_shortcut_and_carries_the_goal_to_the_end() {
     // no store: silent
     let bare = Proj::new(false);
     assert_eq!(bare.hook_prompt("UserPromptSubmit", "cc"), "");
+}
+
+#[test]
+fn brief_names_this_binary_when_path_saipen_is_another_generation() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    // a foreign `saipen` first on PATH, like the 8.x launcher in ~/bin
+    let fake = p.root.join("fakebin");
+    fs::create_dir_all(&fake).unwrap();
+    fs::write(fake.join(if cfg!(windows) { "saipen.cmd" } else { "saipen" }), "echo legacy\n").unwrap();
+    let o = p.cmd(&["brief"]).env("PATH", &fake).output().unwrap();
+    let b = out(&o);
+    let me = PathBuf::from(env!("CARGO_BIN_EXE_saipen")).display().to_string().replace('\\', "/");
+    assert!(b.contains(&format!("Run SAIPEN as {}", me)) || b.contains(&format!("Run SAIPEN as \"{}\"", me)), "{}", b);
+    assert!(b.contains(&format!("{} checkpoint --next", me)), "commands must use the exact binary: {}", b);
+    // this binary first on PATH: plain `saipen`
+    let mine = PathBuf::from(env!("CARGO_BIN_EXE_saipen")).parent().unwrap().to_path_buf();
+    let o = p.cmd(&["brief"]).env("PATH", &mine).output().unwrap();
+    let b = out(&o);
+    assert!(!b.contains("Run SAIPEN as") && b.contains("  saipen checkpoint --next"), "{}", b);
+    // user text is never rewritten
+    p.ok(&["goal", "set", "rename the saipen binary docs"]);
+    let o = p.cmd(&["brief"]).env("PATH", &fake).output().unwrap();
+    assert!(out(&o).contains("rename the saipen binary docs"));
 }
 
 #[test]

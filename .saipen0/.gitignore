@@ -1,5 +1,6 @@
 # machine-local SAIPEN files
 .stop-guard
+checks.log
 last-check.log
 import/
 .*.tmp

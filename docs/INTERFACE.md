@@ -89,4 +89,4 @@ prefer `saipen json`; the file layout may change between schemas.
 | `history.md` | closed and replaced goals with their evidence |
 | `style.md` | optional project voice (else `~/.saipen0/style.md`) |
 
-Machine-local, git-ignored: `.stop-guard`, `last-check.log`, `import/`.
+Machine-local, git-ignored: `.stop-guard`, `checks.log`, `last-check.log`, `import/`. Check evidence is bound to a tree fingerprint, so a fresh clone re-earns it.

@@ -24,6 +24,37 @@ User message \"cc\" (or \"сс\"): resume the goal and carry it to the end. \"cc
 
 const MEMORY_CAP: usize = 40;
 
+/// How a model should invoke *this* binary. Plain `saipen` only when the
+/// first `saipen` on PATH is this very file: on a machine that still runs
+/// 8.x, `saipen` on PATH is the old generation and must not be called.
+pub fn exe() -> String {
+    let Ok(me) = std::env::current_exe() else { return "saipen".into() };
+    let me_c = std::fs::canonicalize(&me).unwrap_or(me.clone());
+    let names: &[&str] = if cfg!(windows) { &["saipen.exe", "saipen.cmd", "saipen.bat", "saipen"] } else { &["saipen"] };
+    if let Some(path) = std::env::var_os("PATH") {
+        'dirs: for dir in std::env::split_paths(&path) {
+            for n in names {
+                let cand = dir.join(n);
+                if cand.is_file() {
+                    if std::fs::canonicalize(&cand).map(|c| c == me_c).unwrap_or(false) {
+                        return "saipen".into();
+                    }
+                    break 'dirs;
+                }
+            }
+        }
+    }
+    let p = me.display().to_string().replace('\\', "/");
+    if p.contains(' ') { format!("\"{}\"", p) } else { p }
+}
+
+/// Put the right executable into a static command template. Only for
+/// SAIPEN's own text, never for user content.
+pub fn with_exe(template: &str) -> String {
+    let e = exe();
+    if e == "saipen" { template.to_string() } else { template.replace("saipen ", &format!("{} ", e)) }
+}
+
 pub fn user_home() -> Option<PathBuf> {
     std::env::var_os("SAIPEN_HOME")
         .map(PathBuf::from)
@@ -42,7 +73,12 @@ pub fn style(st: &Store) -> Option<(String, String)> {
 pub fn render(st: &Store) -> String {
     let mut o = String::new();
     let name = st.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    o.push_str(&format!("# SAIPEN {} | project {}\n\n", env!("CARGO_PKG_VERSION"), name));
+    o.push_str(&format!("# SAIPEN {} | project {}\n", env!("CARGO_PKG_VERSION"), name));
+    let e = exe();
+    if e != "saipen" {
+        o.push_str(&format!("Run SAIPEN as {} (a `saipen` on PATH may be another generation; do not use it).\n", e));
+    }
+    o.push('\n');
     o.push_str(INSTRUCTION);
     o.push_str("\n\n");
 
@@ -54,7 +90,7 @@ pub fn render(st: &Store) -> String {
     }
 
     match goal::load_goal(st) {
-        None => o.push_str("## Goal\nnone. For work that spans sessions, record it: saipen goal set \"<objective>\" [--accept \"...\"]\n\n"),
+        None => o.push_str(&with_exe("## Goal\nnone. For work that spans sessions, record it: saipen goal set \"<objective>\" [--accept \"...\"]\n\n")),
         Some(g) => {
             let status = g.get("status").unwrap_or("?");
             let auto = if g.get("auto") == Some("off") { ", manual" } else { "" };
@@ -85,7 +121,7 @@ pub fn render(st: &Store) -> String {
 
     let (lines, total) = memory::index_lines(st, MEMORY_CAP);
     if total > 0 {
-        o.push_str(&format!("## Memory ({} entries; bodies via `saipen recall <words>` or .saipen0/memory/<id>.md)\n", total));
+        o.push_str(&format!("## Memory ({} entries; bodies via `{}` or .saipen0/memory/<id>.md)\n", total, with_exe("saipen recall <words>")));
         for l in &lines {
             o.push_str(l);
             o.push('\n');
@@ -114,7 +150,7 @@ pub fn render(st: &Store) -> String {
         }
         o.push('\n');
     }
-    o.push_str(TOOLS);
+    o.push_str(&with_exe(TOOLS));
     o.push('\n');
     o
 }

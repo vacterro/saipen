@@ -22,7 +22,7 @@ DO
    present-but-malformed contract the user can repair (`MANIFEST_MALFORMED`).
 2. Recognise `.saipen0/` (SAIPEN 0.0.1): if `saipen json` is available, embed its snapshot
    (`schema: saipen.v1`) as the project-memory record; include `.saipen0/` files except
-   `.stop-guard`, `last-check.log`, `import/`. Without the binary, pack the files as-is.
+   `.stop-guard`, `checks.log`, `last-check.log`, `import/`. Without the binary, pack the files as-is.
 3. Keep read compatibility for 8.x archives; do not require 8.x evidence to create one.
 
 ACCEPT

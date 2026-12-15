@@ -69,15 +69,15 @@ pub fn prompt_shortcut(st: &Store, prompt: &str) -> Option<String> {
             if let Err(e) = goal::set(st, &text, &[], &[], false) {
                 return Some(format!("SAIPEN cc: could not record the goal ({}). Treat the text after `cc` as the goal anyway.", e));
             }
-            Some(shortcuts::NEW_GOAL.to_string())
+            Some(brief::with_exe(shortcuts::NEW_GOAL))
         }
         shortcuts::Cc::Resume => {
             let resumable = goal::load_goal(st).map(|g| g.get("status") != Some("done")).unwrap_or(false);
             if !resumable {
-                return Some("SAIPEN cc: there is no open goal. Continue the work in progress from this conversation; if it spans sessions, record it with `saipen goal set`.".into());
+                return Some(brief::with_exe("SAIPEN cc: there is no open goal. Continue the work in progress from this conversation; if it spans sessions, record it with `saipen goal set \"...\"`."));
             }
             let _ = goal::set_flag(st, Some("open"), Some("on"), None);
-            Some(shortcuts::RESUME.to_string())
+            Some(brief::with_exe(shortcuts::RESUME))
         }
     }
 }
@@ -111,12 +111,11 @@ pub fn stop_decision(st: &Store) -> Option<String> {
         return None;
     }
     let _ = st.write(GUARD, &format!("{}\t{}\t{}\n", goal_id, key, count + 1));
-    Some(format!(
-        "SAIPEN: the goal is still open. Checkpointed next step: {}\n\
-         Keep working toward the goal. Record progress with `saipen checkpoint`. \
+    let how = brief::with_exe(
+        "Keep working toward the goal. Record progress with `saipen checkpoint`. \
          When it is achieved and verified, run `saipen goal done`. If only a genuine external \
          dependency blocks you, run `saipen goal block \"<what and who>\"`. If the user asked \
          you to stop or pause, run `saipen goal pause`.",
-        store::one_line(&next)
-    ))
+    );
+    Some(format!("SAIPEN: the goal is still open. Checkpointed next step: {}\n{}", store::one_line(&next), how))
 }

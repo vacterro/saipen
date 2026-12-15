@@ -306,7 +306,7 @@ fn goal_cmd(cli: &Cli) -> Result<i32, Fail> {
     }
 }
 
-const GITIGNORE: &str = "# machine-local SAIPEN files\n.stop-guard\nlast-check.log\nimport/\n.*.tmp\n";
+const GITIGNORE: &str = "# machine-local SAIPEN files\n.stop-guard\nchecks.log\nlast-check.log\nimport/\n.*.tmp\n";
 const CHECKS_TEMPLATE: &str = "# One verification command per line, run from the project root by `saipen check`.\n\
 # `saipen goal done` requires each to pass on the current tree. Examples:\n\
 # cargo test\n# python -m pytest -q\n# npm test\n";
