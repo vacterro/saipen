@@ -1,7 +1,8 @@
 # ZAICODE - SAIHANDOFF - PIN SAIPEN GENERATION BEFORE MAIN RESET
 
-STATUS 2026-12-15: install/update/repair pin DONE on ZAICODE branch
-`rebirth/saipen-8x-pin` (31c8bd9f), not pushed. Remaining here: the optional
+STATUS 2026-12-15 evening: pin pushed to GitLab `master` (004a5eb0, setup exe rebuilt with
+the pin embedded). Earlier: install/update/repair pin on branch
+`rebirth/saipen-8x-pin` (31c8bd9f). Remaining here: the optional
 0.x provider. Rebuild `install/ZAICODE-Setup.exe` with the next release (it
 embeds the install scripts; until then the first update after install applies
 the pin).

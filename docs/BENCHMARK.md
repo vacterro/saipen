@@ -35,6 +35,30 @@ checkpoint. The fingerprint now runs only when there is a check result to judge,
 at most once per snapshot. Before that change an idle `brief` took 194 ms and the
 mid-size snapshot took 815 ms.
 
+### Rerun after SAIHANDOFF XXI (same day, evening)
+
+Same harness and machine, 603,648-byte binary. The fingerprint now also hashes
+tracked files flagged `assume-unchanged`/`skip-worktree` (one more `git ls-files`
+call), and `cc`/Stop texts carry `--goal <id>`.
+
+| Operation | before | after |
+|---|---|---|
+| Stop hook, this repo (39 then, 51 now) / 2,119 (SAIMAIL) / 17,682 (ZAICODE) tracked files | 159 / 346 / 542 ms | 172 / 234 / 535 ms |
+| `json` snapshot (now under the store lock), same three trees | 163-520 ms | 154 / 224 / 466 ms |
+| SessionStart hook, 0 / 310 / 5,000 memories | 5.4 / 19.2 / 196 ms | 4.4 / 14.6 / 178 ms |
+| UserPromptSubmit `cc` | 10 ms, 489 B | 7.9 ms, 738 B |
+| Stop hook text | - | 1,098 B |
+
+Within run-to-run noise except the `cc` text, which grew by the goal-bound
+commands.
+
+SAIMAIL, 8.x against 0.x at session start, measured with the refreshed 8.x
+machine runtime (legacy `main` f21905a00) and the owner's guard: the 8.x guard
+injects 30,006-30,090 B into SAIMAIL (an 8.x project) and 0 B into LIMISAW (a
+`.saipen0/` project); the 0.x hook injects 5.4-6.7 KB. A model-in-the-loop
+comparison inside SAIMAIL was not run: the 8.x hooks write live session state
+into that project.
+
 ## 2. Several agents on one store
 
 `bench/stress.py`: 8 processes, each running checkpoint, remember, recall, brief

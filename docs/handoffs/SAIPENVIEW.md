@@ -7,6 +7,9 @@ FACT
 - `saipenview/saio.py:5,130-178` resolves an 8.x home and writes through
   `tools/saipen_engine` OperationPlan/APPLY.
 
+STATUS 2026-12-15 evening: CI pin rebased as `rebirth/saipen-8x-pin-on-main` f0f3903; push
+needs a GitHub token with `workflow` scope. Read model not started.
+
 PROBLEM
 The viewer reproduces the 8.x protocol to display it. 0.0.1 exposes everything a viewer
 needs in `saipen json`.

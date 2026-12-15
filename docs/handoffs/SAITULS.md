@@ -16,6 +16,10 @@ FACT
   have the stand-down. An account profile that gets its guard from the runtime therefore
   injects the 8.x protocol into a `.saipen0/` project as well.
 
+STATUS 2026-12-15 evening: machine runtime refreshed to generation 3e89a209 (guards stand
+down in `.saipen0/` projects, verified 0 B). DO 1-3 (generation-aware readiness, projection)
+remain SAITULS code work.
+
 PROBLEM
 Readiness and hook projection know only 8.x. Account/provider management itself does not
 need SAIPEN and must stay independent.

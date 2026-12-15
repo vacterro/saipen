@@ -7,6 +7,10 @@ FACT
   `continue-plan --project 'KEY|NAME|DISABLED|SAIPEN|STATE|MAIN'`,
   `saipen-project --state FILE --board FILE --log FILE`; parsing at `:708-761`.
 
+STATUS 2026-12-15 evening: DO 1 DONE in the working tree: `zaicoder_saipen::v1` and the
+`saipen-v1` subcommand, unit tests for open/blocked/paused/done/absent. Not yet used by
+`continue-plan`; the 8.x adapter is untouched.
+
 PROBLEM
 Autonomous continuation decides from 8.x STATE/BOARD/LOG files. 0.0.1 keeps the same
 decision inputs in one versioned document.

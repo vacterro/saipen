@@ -8,6 +8,10 @@ FACT
 - Imported lazily: `saimail_local.py:106-109` `_saipen_engine()`; native mail commands do
   not import it. `saimail/workspace.py:1605-1609` renders the 8.x seat line when present.
 
+STATUS 2026-12-15 evening: DO 2 source DONE as `saimail/saipen0_context.py` (+5 tests).
+Remaining: show `brief_line(project_context(root))` in the work brief for a `.saipen0/`
+project.
+
 PROBLEM
 0.0.1 has no seat, no LOG and no event ids. The bridge's concepts exist only in 8.x.
 
