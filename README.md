@@ -17,13 +17,16 @@ tag. Nothing here depends on it.
 
 | | where | how it is used |
 |---|---|---|
-| goal | `.saipen0/goal.md` | the user's objective, verbatim, with constraints and acceptance criteria |
-| checkpoint | `.saipen0/state.md` | next step, recent done items, notes; written atomically |
+| goal | `.saipen0/goal.md` | the user's objective byte for byte (a pasted handoff with its own headings included), constraints, acceptance criteria |
+| checkpoint | `.saipen0/state.md` | next step, recent done items, notes; bound to the goal it belongs to |
 | memory | `.saipen0/memory/*.md` | one fact per file: `fact`, `hypothesis` or `stale`; the session sees titles only and recalls bodies on demand |
 | evidence | `.saipen0/checks.log` | your project's own test commands, exit codes, and a fingerprint of the tree they ran on |
-| voice | `~/.saipen0/style.md` | optional personality, kept apart from everything else |
+| voice | `.saipen0/style.md` or `~/.saipen0/style.md` | optional personality; `reply_language` and `max_lines` in its frontmatter; never touches code, commands, JSON or evidence |
 
-All of it is plain markdown a human can read and fix by hand.
+All of it is plain markdown a human can read and fix by hand. Every
+read-modify-write takes an OS file lock on `.saipen0/.lock` (released by the
+OS if the process dies), so parallel agents and hooks never lose each other's
+updates.
 
 ## Use
 
@@ -40,10 +43,17 @@ saipen goal done                 # refused unless every check passed on the curr
 saipen                           # the brief: what a model sees at session start
 ```
 
-`goal done` closes only when every command in `.saipen0/checks` passed on the
-tree as it is now; with no checks configured it wants a passing
-`saipen check -- <cmd>` or an explicit `--evidence "..."`. `--override "why"`
-closes anyway and writes the override into `history.md` where it is seen.
+`goal done` closes only when the latest run of every command in
+`.saipen0/checks` passed on the tree as it is now. With no checks configured,
+the latest run of each ad-hoc `saipen check -- <cmd>` on the current tree must
+pass (an earlier pass never hides a later failure), or, when nothing was ever
+run, an explicit `--evidence "..."` statement. A check during which the tree
+changed, or a tree that cannot be fingerprinted (an unreadable file, a failing
+git), is never evidence. `--override "why"` closes anyway; the goal then says
+`closed_by: override` and `history.md` records `DONE-OVERRIDE`.
+
+Long objectives: `saipen goal set - < handoff.md` reads the objective from
+stdin; the brief shows the first 6000 characters and points at the rest.
 
 ## Hosts
 
@@ -52,9 +62,13 @@ three hooks, all silent in projects without `.saipen0/`:
 
 - SessionStart: injects the brief (about 1-2 KB) at startup, resume, clear and
   after compaction.
-- Stop: while the goal is open and autonomous, asks the model to keep going,
-  but only if something actually changed since the last nudge (tree, goal or
-  checkpoint) and at most 40 times per goal, so a stuck model cannot loop.
+- Stop: while the goal is open and autonomous, asks the model to keep going
+  as long as the work moves: a tree, memory or goal state not seen before
+  continues without any fixed limit; a state seen before (a loop), nothing
+  changed, or more than two nudges in a row where only the checkpoint wording
+  changed lets the model stop. Timestamps never count as progress. This runs
+  inside the host session only: when the session ends nothing continues, and
+  the next session resumes from the checkpoint (`cc`).
 - UserPromptSubmit: the chat shortcut `cc` (or `сс`). `cc` resumes the goal
   and carries it to the end; `cc <text>` records `<text>` verbatim as the goal
   and carries it to the end. Every other message passes through untouched.
@@ -69,9 +83,14 @@ start and put its output in front of the model, for example from `AGENTS.md`:
 `saipen import-legacy` copies the old `.saipen/KNOWLEDGE`, user notes and open
 board items into `.saipen0/import/legacy/` as candidates, read-only. The model
 promotes what is still true with `saipen remember`; receipts, logs and
-protocol bookkeeping stay in the archive. Both generations can live in one
-project: 8.x uses `.saipen/` and `tools/saipen.py`, 0.0.1 uses `.saipen0/` and
-its own binary. Call the generation you want by its executable path.
+protocol bookkeeping stay in the archive. Active user requests
+(`intake/active`) come along verbatim, so unfinished goals are not lost. Each
+run replaces the previous candidates (kept once as `legacy.prev`) and lists
+every skipped file with the reason. Both generations can live in one project:
+8.x uses `.saipen/`, `SAIPEN_HOME` and `tools/saipen.py`; 0.0.1 uses
+`.saipen0/`, `SAIPEN0_HOME` (default `~/.saipen0`) and its own binary. Call
+the generation you want by its executable path; the brief names the exact
+binary when the `saipen` on PATH is the old one.
 
 ## What was deliberately left out
 

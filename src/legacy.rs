@@ -4,13 +4,19 @@
 //! legacy directory is never written. Deciding what is still true and worth
 //! keeping is judgement, so it belongs to the model: promote the good parts
 //! with `saipen remember`, then delete the import folder.
+//!
+//! Each run builds a fresh folder and keeps the previous one as
+//! `legacy.prev`, so candidates never mix with files from an older run.
+//! Every file that is not copied is listed with the reason.
 
 use crate::store::{self, Store};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_FILE: u64 = 256 * 1024;
 const MAX_TOTAL: u64 = 8 * 1024 * 1024;
+const MAX_DEPTH: usize = 8;
 
 pub struct Report {
     pub dest: PathBuf,
@@ -18,41 +24,117 @@ pub struct Report {
     pub skipped: Vec<String>,
 }
 
+struct Out {
+    dir: PathBuf,
+    names: HashSet<String>,
+    total: u64,
+    rep: Report,
+}
+
+impl Out {
+    /// A file name inside the import folder that no earlier file took.
+    fn claim(&mut self, wanted: &str) -> String {
+        let (stem, ext) = match wanted.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{}", e)),
+            _ => (wanted.to_string(), String::new()),
+        };
+        let mut name = wanted.to_string();
+        let mut n = 2;
+        while !self.names.insert(name.to_lowercase()) {
+            name = format!("{}-{}{}", stem, n, ext);
+            n += 1;
+        }
+        name
+    }
+
+    fn copy(&mut self, src: &Path, rel: &str, target: &str) -> Result<(), String> {
+        let size = match fs::metadata(src) {
+            Ok(m) => m.len(),
+            Err(e) => {
+                self.rep.skipped.push(format!("{} (cannot stat: {})", rel, e));
+                return Ok(());
+            }
+        };
+        if size > MAX_FILE {
+            self.rep.skipped.push(format!("{} ({} bytes, over the {} per-file limit)", rel, size, MAX_FILE));
+            return Ok(());
+        }
+        if self.total + size > MAX_TOTAL {
+            self.rep.skipped.push(format!("{} ({} bytes, import total limit reached)", rel, size));
+            return Ok(());
+        }
+        let Some(text) = store::read_text(src) else {
+            self.rep.skipped.push(format!("{} (unreadable)", rel));
+            return Ok(());
+        };
+        let name = self.claim(target);
+        store::write_atomic(&self.dir.join(&name), &text).map_err(|e| e.to_string())?;
+        self.total += size;
+        self.rep.files.push((if name == target { rel.to_string() } else { format!("{} -> {}", rel, name) }, size));
+        Ok(())
+    }
+}
+
 pub fn import(st: &Store, from: &Path) -> Result<Report, String> {
     if !from.join("STATE.md").is_file() && !from.join("KNOWLEDGE").is_dir() {
         return Err(format!("{} does not look like a SAIPEN 8.x .saipen directory", from.display()));
     }
-    let dest = st.path("import/legacy");
-    fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-    let mut rep = Report { dest: dest.clone(), files: Vec::new(), skipped: Vec::new() };
-    let mut total = 0u64;
+    let base = st.path("import");
+    let fresh = base.join("legacy.new");
+    let _ = fs::remove_dir_all(&fresh);
+    fs::create_dir_all(&fresh).map_err(|e| e.to_string())?;
+    let mut out = Out {
+        dir: fresh.clone(),
+        names: ["index.md", "open-work.md", "last-state.md"].iter().map(|s| s.to_string()).collect(),
+        total: 0,
+        rep: Report { dest: base.join("legacy"), files: Vec::new(), skipped: Vec::new() },
+    };
 
-    // Durable knowledge: KNOWLEDGE/**/*.md, user/persona notes, decisions.
+    // Durable knowledge: KNOWLEDGE/**/*.md, identity, user/persona notes, decisions.
     let mut sources: Vec<PathBuf> = Vec::new();
-    collect_md(&from.join("KNOWLEDGE"), &mut sources, 0);
-    for name in ["USERPERSON.md", "DECISIONS.md", "decisions.md", "ARCHITECTURE.md", "CONVENTIONS.md"] {
+    collect_md(&from.join("KNOWLEDGE"), &mut sources, 0, &mut out.rep.skipped, from);
+    for name in ["IDENTITY.md", "USERPERSON.md", "DECISIONS.md", "decisions.md", "ARCHITECTURE.md", "CONVENTIONS.md"] {
         let p = from.join(name);
         if p.is_file() {
             sources.push(p);
         }
     }
-    for src in sources {
-        let rel = src.strip_prefix(from).unwrap_or(&src).to_string_lossy().replace('\\', "/");
-        let size = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
-        if size > MAX_FILE || total + size > MAX_TOTAL {
-            rep.skipped.push(format!("{} ({} bytes, over limit)", rel, size));
-            continue;
+    for src in &sources {
+        let rel = src.strip_prefix(from).unwrap_or(src).to_string_lossy().replace('\\', "/");
+        let target = rel.replace('/', "__");
+        out.copy(src, &rel, &target)?;
+    }
+
+    // Unfinished user requests: the verbatim text of every active intake
+    // source. These are the goals 8.x had not finished.
+    let mut requests: Vec<PathBuf> = fs::read_dir(from.join("intake").join("active"))
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|x| x.to_str()) == Some("md")).collect())
+        .unwrap_or_default();
+    requests.sort();
+    let mut req_index = String::new();
+    for src in &requests {
+        let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let rel = format!("intake/active/{}", name);
+        let before = out.rep.files.len();
+        out.copy(src, &rel, &format!("request__{}", name))?;
+        if out.rep.files.len() > before {
+            let first = store::read_text(src)
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.trim().trim_start_matches('#').trim().to_string())
+                .find(|l| !l.is_empty())
+                .unwrap_or_default();
+            let received = store::read_text(&src.with_extension("meta.json"))
+                .and_then(|t| crate::json::parse(&t).ok())
+                .and_then(|j| j.str_of("received_at").map(|s| s.chars().take(10).collect::<String>()))
+                .unwrap_or_else(|| "?".into());
+            req_index.push_str(&format!("- {} ({}): {}\n", name, received, first.chars().take(160).collect::<String>()));
         }
-        let Some(text) = store::read_text(&src) else { continue };
-        let target = dest.join(rel.replace('/', "__"));
-        store::write_atomic(&target, &text).map_err(|e| e.to_string())?;
-        total += size;
-        rep.files.push((rel, size));
     }
 
     // Unfinished work: open rows of BOARD.md, titles only.
+    let mut open = String::new();
     if let Some(board) = store::read_text(&from.join("BOARD.md")) {
-        let mut open = String::new();
         let mut section = String::new();
         for line in board.lines() {
             if let Some(h) = line.strip_prefix("## ") {
@@ -66,42 +148,60 @@ pub fn import(st: &Store, from: &Path) -> Result<Report, String> {
                 open.push_str(&format!("[{}] {}\n", section, short));
             }
         }
+    }
+    if !open.is_empty() || !req_index.is_empty() {
+        let mut text = String::from("# Open legacy work\n\n");
         if !open.is_empty() {
-            store::write_atomic(&dest.join("open-work.md"), &format!("# Open legacy work (BOARD.md TODO/DOING/BLOCKED)\n\n{}", open))
-                .map_err(|e| e.to_string())?;
-            rep.files.push(("BOARD.md -> open-work.md".into(), open.len() as u64));
+            text.push_str(&format!("## BOARD.md TODO/DOING/BLOCKED\n\n{}\n", open));
         }
+        if !req_index.is_empty() {
+            text.push_str(&format!("## Active user requests (full text in request__*.md)\n\n{}", req_index));
+        }
+        store::write_atomic(&fresh.join("open-work.md"), &text).map_err(|e| e.to_string())?;
+        out.rep.files.push(("BOARD.md + intake/active -> open-work.md".into(), text.len() as u64));
     }
 
     // Last checkpoint, for orientation only.
     if let Some(state) = store::read_text(&from.join("STATE.md")) {
-        let head: String = state.lines().take(60).collect::<Vec<_>>().join("\n");
-        store::write_atomic(&dest.join("last-state.md"), &format!("# Legacy STATE.md (first 60 lines)\n\n{}\n", head))
+        let head: String = state.lines().take(80).collect::<Vec<_>>().join("\n");
+        store::write_atomic(&fresh.join("last-state.md"), &format!("# Legacy STATE.md (first 80 lines)\n\n{}\n", head))
             .map_err(|e| e.to_string())?;
-        rep.files.push(("STATE.md -> last-state.md".into(), head.len() as u64));
+        out.rep.files.push(("STATE.md -> last-state.md".into(), head.len() as u64));
     }
 
     let mut idx = format!(
         "# Legacy import candidates\n\nSource: {}\nImported: {}\n\n\
          These are copies, not memory. Read them, keep what is still true and useful:\n\
          `saipen remember \"<title>\" --body \"...\" --kind <decision|convention|defect|preference|architecture>`\n\
-         (add --hypothesis when you could not re-verify it). Skip protocol procedure,\n\
-         receipts and historical bookkeeping. Delete this folder when done.\n\n",
+         (add --hypothesis when you could not re-verify it). Unfinished requests that still\n\
+         matter can become the goal: `saipen goal set - < request__SRC-NNN.md`.\n\
+         Skip protocol procedure, receipts and historical bookkeeping. Delete this folder when done.\n\n",
         from.display(),
         store::now_utc()
     );
-    for (f, n) in &rep.files {
+    for (f, n) in &out.rep.files {
         idx.push_str(&format!("- {} ({} bytes)\n", f, n));
     }
-    for s in &rep.skipped {
+    for s in &out.rep.skipped {
         idx.push_str(&format!("- SKIPPED {}\n", s));
     }
-    store::write_atomic(&dest.join("INDEX.md"), &idx).map_err(|e| e.to_string())?;
-    Ok(rep)
+    store::write_atomic(&fresh.join("INDEX.md"), &idx).map_err(|e| e.to_string())?;
+
+    // Swap in: the previous import (if any) becomes legacy.prev.
+    let dest = base.join("legacy");
+    let prev = base.join("legacy.prev");
+    if dest.exists() {
+        let _ = fs::remove_dir_all(&prev);
+        store::patient(|| fs::rename(&dest, &prev)).map_err(|e| format!("cannot move the previous import aside: {}", e))?;
+    }
+    store::patient(|| fs::rename(&fresh, &dest)).map_err(|e| format!("cannot publish the import: {}", e))?;
+    Ok(out.rep)
 }
 
-fn collect_md(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-    if depth > 4 {
+fn collect_md(dir: &Path, out: &mut Vec<PathBuf>, depth: usize, skipped: &mut Vec<String>, from: &Path) {
+    let rel = |p: &Path| p.strip_prefix(from).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    if depth > MAX_DEPTH {
+        skipped.push(format!("{}/ (nested deeper than {} levels)", rel(dir), MAX_DEPTH));
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else { return };
@@ -110,7 +210,7 @@ fn collect_md(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     for e in entries {
         let p = e.path();
         if p.is_dir() {
-            collect_md(&p, out, depth + 1);
+            collect_md(&p, out, depth + 1, skipped, from);
         } else if p.extension().and_then(|x| x.to_str()) == Some("md") {
             out.push(p);
         }

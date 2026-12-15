@@ -21,7 +21,7 @@ saipen 0.0.1 - memory, goal, recovery and evidence for coding agents
   saipen [brief]                      session brief (what a model should see first)
   saipen init [--claude]              create .saipen0/ here (and Claude Code hooks)
   saipen goal                         show the goal
-  saipen goal set <text> [--accept A]... [--constraint C]... [--manual]
+  saipen goal set <text|-> [--accept A]... [--constraint C]... [--manual]   (- reads stdin)
   saipen goal done [--evidence E] [--override WHY]
   saipen goal block <why> | pause | resume
   saipen checkpoint [--next N] [--done D]... [--note N]...
@@ -142,6 +142,7 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
             if cli.opt("--next").is_none() && cli.all("--done").is_empty() && cli.all("--note").is_empty() {
                 return Err(Fail::Usage("checkpoint needs --next, --done or --note".into()));
             }
+            let _lock = st.lock()?;
             let s = goal::checkpoint(&st, goal::Checkpoint { next: cli.opt("--next"), done: cli.all("--done"), notes: cli.all("--note") })?;
             println!("checkpoint saved {} | next: {}", s.get("updated").unwrap_or(""), store::one_line(&store::section(&s.body, "Next")));
             Ok(0)
@@ -158,6 +159,7 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
                 Some(b) => b.to_string(),
                 None => String::new(),
             };
+            let _lock = st.lock()?;
             let status = if cli.flag("--hypothesis") { Some("hypothesis") } else if cli.flag("--fact") { Some("fact") } else { None };
             let (id, created) = memory::remember(
                 &st,
@@ -191,6 +193,10 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
         "stale" => {
             let st = need_store()?;
             let id = cli.pos.first().ok_or_else(|| Fail::Usage("stale needs an id".into()))?;
+            if !memory::valid_id(id) {
+                return Err(Fail::Usage(format!("'{}' is not a memory id", id)));
+            }
+            let _lock = st.lock()?;
             memory::set_status(&st, id, "stale", cli.opt("--note"))?;
             println!("memory `{}` marked stale", id);
             Ok(0)
@@ -210,8 +216,12 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
             println!("{}", check::tail(&st, 30));
             let mut code = 0;
             for r in &runs {
-                let moved = r.fingerprint.starts_with("moved:");
-                println!("{} {} ({} ms){}", if r.exit == 0 { "PASS" } else { "FAIL" }, r.cmd, r.ms, if moved { " [tree moved: stale]" } else { "" });
+                let note = match r.fingerprint.as_str() {
+                    "moved" => " [tree changed while it ran: not evidence]",
+                    "unknown" => " [tree not fingerprinted: not evidence]",
+                    _ => "",
+                };
+                println!("{} {} ({} ms){}", if r.exit == 0 { "PASS" } else { "FAIL" }, r.cmd, r.ms, note);
                 if r.exit != 0 {
                     code = 1;
                 }
@@ -222,8 +232,12 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
         "import-legacy" => {
             let st = need_store()?;
             let from = cli.opt("--from").map(PathBuf::from).unwrap_or_else(|| st.root.join(".saipen"));
+            let _lock = st.lock()?;
             let rep = legacy::import(&st, &from)?;
             println!("imported {} candidate files into {} (skipped {})", rep.files.len(), rep.dest.display(), rep.skipped.len());
+            for sk in &rep.skipped {
+                println!("  skipped {}", sk);
+            }
             println!("next: read {}/INDEX.md and promote what is still true with `saipen remember`", rep.dest.display());
             Ok(0)
         }
@@ -252,16 +266,34 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
 
 fn goal_cmd(cli: &Cli) -> Result<i32, Fail> {
     let st = need_store()?;
-    match cli.pos.first().map(|s| s.as_str()).unwrap_or("show") {
+    let action = cli.pos.first().map(|s| s.as_str()).unwrap_or("show");
+    let _lock = if action == "show" { None } else { Some(st.lock()?) };
+    match action {
         "show" => {
             match goal::load_goal(&st) {
                 None => println!("no goal set"),
-                Some(g) => print!("{}", g.render()),
+                Some(g) => {
+                    for k in ["id", "status", "auto", "created", "updated", "blocked", "closed", "closed_by", "evidence"] {
+                        if let Some(v) = g.get(k) {
+                            println!("{}: {}", k, v);
+                        }
+                    }
+                    for (label, items) in [("constraint", goal::constraints(&g)), ("accept", goal::acceptance(&g))] {
+                        for i in items {
+                            println!("{}: {}", label, i);
+                        }
+                    }
+                    println!("\n{}", goal::objective(&g));
+                }
             }
             Ok(0)
         }
         "set" => {
-            let text = cli.text(1);
+            let mut text = cli.text(1);
+            if text == "-" {
+                text.clear();
+                std::io::stdin().read_to_string(&mut text).map_err(|e| e.to_string())?;
+            }
             let replaced = goal::set(&st, &text, &cli.all("--constraint"), &cli.all("--accept"), cli.flag("--manual"))?;
             if let Some(r) = replaced {
                 println!("previous goal moved to history: {}", r);
@@ -306,7 +338,7 @@ fn goal_cmd(cli: &Cli) -> Result<i32, Fail> {
     }
 }
 
-const GITIGNORE: &str = "# machine-local SAIPEN files\n.stop-guard\nchecks.log\nlast-check.log\nimport/\n.*.tmp\n";
+const GITIGNORE: &str = "# machine-local SAIPEN files\n.lock\n.stop-guard\nchecks.log\nlast-check.log\nimport/\n.*.tmp\n";
 const CHECKS_TEMPLATE: &str = "# One verification command per line, run from the project root by `saipen check`.\n\
 # `saipen goal done` requires each to pass on the current tree. Examples:\n\
 # cargo test\n# python -m pytest -q\n# npm test\n";
@@ -366,45 +398,72 @@ fn entry_json(e: &memory::Entry, score: Option<u32>, body: bool) -> String {
 }
 
 fn snapshot_json(st: &Store) -> String {
+    let jlist = |v: &[String]| v.iter().map(|x| json::esc(x)).collect::<Vec<_>>().join(",");
+    let opt = |v: Option<&str>| v.map(json::esc).unwrap_or_else(|| "null".into());
     let goal = match goal::load_goal(st) {
         None => "null".to_string(),
         Some(g) => format!(
-            "{{\"status\":{},\"auto\":{},\"created\":{},\"objective\":{},\"blocked\":{},\"evidence\":{}}}",
+            "{{\"id\":{},\"status\":{},\"auto\":{},\"created\":{},\"updated\":{},\"objective\":{},\"constraints\":[{}],\"acceptance\":[{}],\"blocked\":{},\"closed\":{},\"closed_by\":{},\"evidence\":{}}}",
+            json::esc(&goal::id(&g)),
             json::esc(g.get("status").unwrap_or("")),
             g.get("auto") != Some("off"),
             json::esc(g.get("created").unwrap_or("")),
+            json::esc(g.get("updated").unwrap_or("")),
             json::esc(&goal::objective(&g)),
-            g.get("blocked").map(json::esc).unwrap_or_else(|| "null".into()),
-            g.get("evidence").map(json::esc).unwrap_or_else(|| "null".into()),
+            jlist(&goal::constraints(&g)),
+            jlist(&goal::acceptance(&g)),
+            opt(g.get("blocked")),
+            opt(g.get("closed")),
+            opt(goal::closed_by(&g)),
+            opt(g.get("evidence")),
         ),
     };
     let s = goal::load_state(st);
-    let list = |name: &str| store::bullets(&store::section(&s.body, name)).iter().map(|b| json::esc(b)).collect::<Vec<_>>().join(",");
+    let list = |name: &str| jlist(&store::bullets(&store::section(&s.body, name)));
     let state = format!(
-        "{{\"updated\":{},\"head\":{},\"next\":{},\"done\":[{}],\"notes\":[{}]}}",
+        "{{\"goal\":{},\"updated\":{},\"head\":{},\"next\":{},\"done\":[{}],\"notes\":[{}]}}",
+        opt(s.get("goal")),
         json::esc(s.get("updated").unwrap_or("")),
         json::esc(s.get("head").unwrap_or("")),
-        json::esc(&store::section(&s.body, "Next")),
+        json::esc(&goal::next(&s)),
         list("Done"),
         list("Notes")
     );
     let mem: Vec<String> = memory::load_all(st).iter().map(|e| entry_json(e, None, false)).collect();
+    let fp = check::fingerprint(&st.root);
+    let tree = match &fp {
+        Ok(f) => format!("{{\"fingerprint\":{},\"error\":null}}", json::esc(f)),
+        Err(e) => format!("{{\"fingerprint\":null,\"error\":{}}}", json::esc(e)),
+    };
     let runs = check::runs(st);
     let checks: Vec<String> = runs
         .iter()
         .rev()
         .take(20)
-        .map(|r| format!("{{\"ts\":{},\"cmd\":{},\"exit\":{},\"ms\":{},\"fingerprint\":{}}}", json::esc(&r.ts), json::esc(&r.cmd), r.exit, r.ms, json::esc(&r.fingerprint)))
+        .map(|r| {
+            format!(
+                "{{\"ts\":{},\"cmd\":{},\"exit\":{},\"ms\":{},\"fingerprint\":{},\"current\":{}}}",
+                json::esc(&r.ts),
+                json::esc(&r.cmd),
+                r.exit,
+                r.ms,
+                json::esc(&r.fingerprint),
+                fp.as_ref().map(|f| *f == r.fingerprint).unwrap_or(false)
+            )
+        })
         .collect();
-    let configured: Vec<String> = check::configured(st).iter().map(|c| json::esc(c)).collect();
+    let ev = goal::evidence(st);
     format!(
-        "{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":true,\"root\":{},\"goal\":{},\"checkpoint\":{},\"memory\":[{}],\"checks_configured\":[{}],\"checks_recent\":[{}]}}",
+        "{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":true,\"root\":{},\"goal\":{},\"checkpoint\":{},\"memory\":[{}],\"tree\":{},\"checks_configured\":[{}],\"checks_recent\":[{}],\"evidence\":{{\"proof\":[{}],\"problems\":[{}]}}}}",
         json::esc(env!("CARGO_PKG_VERSION")),
         json::esc(&st.root.display().to_string()),
         goal,
         state,
         mem.join(","),
-        configured.join(","),
-        checks.join(",")
+        tree,
+        jlist(&check::configured(st)),
+        checks.join(","),
+        jlist(&ev.proof),
+        jlist(&ev.problems)
     )
 }

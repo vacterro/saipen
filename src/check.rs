@@ -71,62 +71,105 @@ pub fn git_head(root: &Path) -> Option<String> {
 }
 
 const EXCLUDE: &str = ":(exclude).saipen0";
+const MAX_FILES: usize = 200_000;
+
+/// Directories a non-git fingerprint never enters: version control, SAIPEN
+/// state of either generation, and well-known caches and build outputs.
+const SKIP_DIRS: &[&str] = &[
+    ".git", ".hg", ".svn", ".saipen0", ".saipen", "target", "node_modules", "__pycache__", ".venv", "venv",
+    ".tox", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".gradle", ".idea", ".vs",
+];
 
 /// Content fingerprint of the working tree, `.saipen0/` excluded so that
-/// bookkeeping never invalidates evidence. Git trees: HEAD + diff against
-/// HEAD + untracked file contents. Otherwise: a walk of file contents.
-pub fn fingerprint(root: &Path) -> String {
+/// bookkeeping never invalidates evidence. Git trees: the base commit (the
+/// empty tree while HEAD is unborn), the diff of the working tree against it
+/// and the contents of untracked files. Otherwise a walk of file contents.
+/// Any input that cannot be read makes the whole fingerprint an error: an
+/// incomplete fingerprint would let evidence outlive a change it never saw.
+pub fn fingerprint(root: &Path) -> Result<String, String> {
     let mut h = Fnv::new();
-    if let Some(top) = git(root, &["rev-parse", "--show-toplevel"]) {
-        let _ = top;
+    let in_git = git(root, &["rev-parse", "--is-inside-work-tree"]).map(|o| o.starts_with(b"true")).unwrap_or(false);
+    if in_git {
         h.update(b"git\0");
-        h.update(&git(root, &["rev-parse", "HEAD"]).unwrap_or_default());
-        h.update(&git(root, &["diff", "HEAD", "--binary", "--no-ext-diff", "--", ".", EXCLUDE]).unwrap_or_default());
-        let others = git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", ".", EXCLUDE]).unwrap_or_default();
+        let base = match git(root, &["rev-parse", "--verify", "-q", "HEAD^{commit}"]) {
+            Some(b) => b,
+            None => git(root, &["hash-object", "-t", "tree", "--stdin"]).ok_or("git cannot name the empty tree")?,
+        };
+        let base = String::from_utf8_lossy(&base).trim().to_string();
+        if base.is_empty() {
+            return Err("git returned no base commit".into());
+        }
+        h.update(base.as_bytes());
+        h.update(b"\0");
+        let diff = git(root, &["diff", &base, "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--", ".", EXCLUDE])
+            .ok_or("git diff failed")?;
+        h.update(&diff);
+        let others = git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", ".", EXCLUDE]).ok_or("git ls-files failed")?;
         for name in others.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+            h.update(b"\0");
             h.update(name);
             h.update(b"\0");
-            let p = root.join(String::from_utf8_lossy(name).as_ref());
-            if let Ok(bytes) = std::fs::read(p) {
-                h.update(&bytes);
+            if name.ends_with(b"/") {
+                continue; // a nested repository: git reports the directory only
             }
+            let rel = String::from_utf8_lossy(name).to_string();
+            let bytes = store::patient(|| std::fs::read(root.join(&rel))).map_err(|e| format!("cannot read {}: {}", rel, e))?;
+            h.update(&bytes);
         }
-        return h.hex();
+        return Ok(h.hex());
     }
     h.update(b"walk\0");
     let mut files = Vec::new();
-    walk(root, root, &mut files, 0);
+    walk(root, root, &mut files, 0)?;
     files.sort();
-    for rel in files.iter().take(50_000) {
+    for rel in &files {
         h.update(rel.as_bytes());
         h.update(b"\0");
-        if let Ok(bytes) = std::fs::read(root.join(rel)) {
-            h.update(&bytes);
-        }
+        let bytes = store::patient(|| std::fs::read(root.join(rel))).map_err(|e| format!("cannot read {}: {}", rel, e))?;
+        h.update(&bytes);
     }
-    h.hex()
+    Ok(h.hex())
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) {
-    if depth > 32 {
-        return;
+fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) -> Result<(), String> {
+    if depth > 64 {
+        return Err(format!("directory nesting deeper than 64 at {}", dir.display()));
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("cannot list {}: {}", dir.display(), e))?;
+    for e in rd {
+        let e = e.map_err(|e| format!("cannot list {}: {}", dir.display(), e))?;
         let name = e.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || name == "target" || name == "node_modules" || name == "__pycache__" {
-            continue;
-        }
         let p = e.path();
-        match e.file_type() {
-            Ok(t) if t.is_dir() => walk(root, &p, out, depth + 1),
-            Ok(t) if t.is_file() => {
-                if let Ok(rel) = p.strip_prefix(root) {
-                    out.push(rel.to_string_lossy().replace('\\', "/"));
-                }
+        let t = e.file_type().map_err(|e| format!("cannot stat {}: {}", p.display(), e))?;
+        let rel = p.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        if t.is_dir() {
+            if !SKIP_DIRS.contains(&name.as_str()) {
+                walk(root, &p, out, depth + 1)?;
             }
-            _ => {}
+        } else if t.is_symlink() {
+            // Linked files count by content; linked directories by name only,
+            // so a link cycle cannot hang the walk.
+            if std::fs::metadata(&p).map(|m| m.is_file()).unwrap_or(false) {
+                out.push(rel);
+            }
+        } else {
+            out.push(rel);
         }
+        if out.len() > MAX_FILES {
+            return Err(format!("more than {} files; add a .gitignore'd git repository or narrow the project", MAX_FILES));
+        }
+    }
+    Ok(())
+}
+
+/// Why a recorded run does not count for the current tree.
+pub fn why_not_current(fingerprint: &str, ts: &str) -> String {
+    if fingerprint.starts_with("moved") {
+        "the tree changed while it ran".into()
+    } else if fingerprint.starts_with("unknown") {
+        "the tree could not be fingerprinted when it ran".into()
+    } else {
+        format!("stale (tree changed since {})", ts)
     }
 }
 
@@ -146,11 +189,14 @@ fn shell(cmd: &str) -> Command {
     }
 }
 
-/// Run each command in the project root, record it, return the runs.
+/// Run each command in the project root and record it. A run counts as
+/// evidence for a tree only if the tree had the same fingerprint before and
+/// after it; otherwise it is recorded as `moved` (or `unknown`) and can never
+/// match any tree, even one that later looks the same again.
 pub fn run(st: &Store, cmds: &[String]) -> Result<Vec<Run>, String> {
-    let fp = fingerprint(&st.root);
     let mut transcript = String::new();
     let mut results = Vec::new();
+    let mut before = fingerprint(&st.root);
     for cmd in cmds {
         let started = Instant::now();
         let out = shell(cmd)
@@ -160,23 +206,26 @@ pub fn run(st: &Store, cmds: &[String]) -> Result<Vec<Run>, String> {
             .map_err(|e| format!("cannot start `{}`: {}", cmd, e))?;
         let ms = started.elapsed().as_millis();
         let exit = out.status.code().unwrap_or(-1);
+        let after = fingerprint(&st.root);
+        let fp = match (&before, &after) {
+            (Ok(a), Ok(b)) if a == b => a.clone(),
+            (Ok(_), Ok(_)) => "moved".to_string(),
+            (Err(_), _) | (_, Err(_)) => "unknown".to_string(),
+        };
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        transcript.push_str(&format!("$ {}\n{}\n[exit {} in {} ms]\n\n", cmd, text.trim_end(), exit, ms));
-        let run = Run { ts: store::now_utc(), fingerprint: fp.clone(), exit, ms, cmd: store::one_line(cmd) };
+        transcript.push_str(&format!("$ {}\n{}\n[exit {} in {} ms]\n", cmd, text.trim_end(), exit, ms));
+        if fp == "moved" {
+            transcript.push_str("[warning: the working tree changed while this ran; it is not evidence for any tree]\n");
+        } else if fp == "unknown" {
+            let why = before.as_ref().err().or(after.as_ref().err()).cloned().unwrap_or_default();
+            transcript.push_str(&format!("[warning: no fingerprint ({}); this run is not evidence]\n", why));
+        }
+        transcript.push('\n');
+        let run = Run { ts: store::now_utc(), fingerprint: fp, exit, ms, cmd: store::one_line(cmd) };
         st.append(LOG, &format!("{}\t{}\t{}\t{}\t{}\n", run.ts, run.fingerprint, run.exit, run.ms, run.cmd))
             .map_err(|e| e.to_string())?;
         results.push(run);
-    }
-    // The tree must not have moved while the commands ran; if it did, the
-    // evidence describes no tree that exists, so say so.
-    let after = fingerprint(&st.root);
-    if after != fp {
-        transcript.push_str("[warning: the working tree changed while checks ran; this evidence is stale]\n");
-        st.append(LOG, &format!("{}\t{}\t{}\t0\t(tree changed during check)\n", store::now_utc(), after, 125))
-            .map_err(|e| e.to_string())?;
-        for r in results.iter_mut() {
-            r.fingerprint = format!("moved:{}", r.fingerprint);
-        }
+        before = after;
     }
     st.write(LAST, &transcript).map_err(|e| e.to_string())?;
     Ok(results)

@@ -46,7 +46,8 @@ impl Proj {
         let mut c = Command::new(env!("CARGO_BIN_EXE_saipen"));
         c.args(args).current_dir(&self.root);
         c.env("GIT_CEILING_DIRECTORIES", self.root.parent().unwrap());
-        c.env("SAIPEN_HOME", self.root.join("no-user-home"));
+        c.env("SAIPEN0_HOME", self.root.join("no-user-home"));
+        c.env_remove("SAIPEN_HOME");
         c
     }
     fn run(&self, args: &[&str]) -> Output {
@@ -322,21 +323,6 @@ fn brief_names_this_binary_when_path_saipen_is_another_generation() {
 }
 
 #[test]
-fn stop_hook_has_a_runaway_cap() {
-    let p = Proj::new(false);
-    p.ok(&["init"]);
-    p.ok(&["goal", "set", "g"]);
-    let mut blocks = 0;
-    for i in 0..60 {
-        p.ok(&["checkpoint", "--next", &format!("step {}", i)]);
-        if p.hook("Stop").contains("block") {
-            blocks += 1;
-        }
-    }
-    assert_eq!(blocks, 40);
-}
-
-#[test]
 fn import_legacy_is_read_only_and_selective() {
     let p = Proj::new(false);
     p.write(".saipen/STATE.md", "---\nphase: BUILD\n---\nlegacy\n");
@@ -388,6 +374,24 @@ fn usage_errors_exit_2() {
     assert_eq!(code(&p.run(&["remember", "x", "--kind"])), 2);
 }
 
+/// The JSON string literal saipen writes for `s` (same escaping rules).
+fn jstr(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
 fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut v = Vec::new();
     fn walk(d: &Path, base: &Path, v: &mut Vec<(String, Vec<u8>)>) {
@@ -403,4 +407,317 @@ fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
     walk(dir, dir, &mut v);
     v.sort();
     v
+}
+
+// ------------------------------------------------ SAIHANDOFF XIX regressions
+
+#[test]
+fn staged_changes_before_the_first_commit_invalidate_evidence() {
+    let p = Proj::new(true);
+    p.ok(&["init"]);
+    p.write("a.txt", "one\n");
+    p.git(&["add", "a.txt"]); // HEAD is unborn: nothing committed yet
+    p.ok(&["goal", "set", "g"]);
+    p.ok(&["check", "--", PASS]);
+    p.write("a.txt", "two\n");
+    let o = p.run(&["goal", "done"]);
+    assert_eq!(code(&o), 3, "a change to a staged file must make the evidence stale: {}", out(&o));
+    p.git(&["add", "a.txt"]);
+    p.ok(&["check", "--", PASS]);
+    p.ok(&["goal", "done"]);
+}
+
+#[test]
+fn a_check_that_changes_the_tree_is_never_evidence() {
+    let p = Proj::new(true);
+    p.write("a.txt", "one\n");
+    p.git(&["add", "a.txt"]);
+    p.git(&["commit", "-qm", "init"]);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "g"]);
+    let o = p.run(&["check", "--", "echo x>>a.txt"]);
+    assert!(out(&o).contains("not evidence"), "{}", out(&o));
+    // even after the tree is put back exactly as it was
+    p.git(&["checkout", "--", "a.txt"]);
+    assert_eq!(p.read("a.txt"), "one\n");
+    let o = p.run(&["goal", "done"]);
+    assert_eq!(code(&o), 3, "{}", out(&o));
+    assert!(p.ok(&["json"]).contains("\"current\":false"));
+}
+
+#[test]
+fn a_later_failure_is_not_hidden_by_an_earlier_pass() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "g"]);
+    let cmd = if cfg!(windows) { "exit /b %SAIPEN_T%" } else { "exit $SAIPEN_T" };
+    assert_eq!(code(&p.cmd(&["check", "--", cmd]).env("SAIPEN_T", "0").output().unwrap()), 0);
+    assert_eq!(code(&p.cmd(&["check", "--", cmd]).env("SAIPEN_T", "1").output().unwrap()), 1);
+    let o = p.run(&["goal", "done"]);
+    assert_eq!(code(&o), 3, "the same command failed later on the same tree: {}", out(&o));
+    assert!(out(&o).contains("latest run on this tree failed"));
+    // a statement does not outvote a failing check either
+    assert_eq!(code(&p.run(&["goal", "done", "--evidence", "looked fine to me"])), 3);
+    assert_eq!(code(&p.cmd(&["check", "--", cmd]).env("SAIPEN_T", "0").output().unwrap()), 0);
+    p.ok(&["goal", "done"]);
+}
+
+#[test]
+fn override_is_distinguishable_from_verified_completion() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "forced"]);
+    p.ok(&["goal", "done", "--override", "user accepted the risk"]);
+    assert!(p.ok(&["json"]).contains("\"closed_by\":\"override\""));
+    assert!(p.read(".saipen0/history.md").contains("DONE-OVERRIDE: forced"));
+
+    p.ok(&["goal", "set", "proven"]);
+    p.ok(&["check", "--", PASS]);
+    p.ok(&["goal", "done"]);
+    assert!(p.ok(&["json"]).contains("\"closed_by\":\"checks\""));
+
+    // no check ever ran in this project: only a statement remains
+    let q = Proj::new(false);
+    q.ok(&["init"]);
+    q.ok(&["goal", "set", "stated"]);
+    q.ok(&["goal", "done", "--evidence", "read the diff line by line"]);
+    assert!(q.ok(&["json"]).contains("\"closed_by\":\"statement\""));
+}
+
+#[test]
+fn objective_and_criteria_survive_byte_for_byte() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    let mut text = String::from(
+        "# SAIHANDOFF XIX\n\n## 1. Evidence\nKeep `## Heading` lines.\n---\nnot frontmatter\n\n\
+         ### Eesti: \u{f5}\u{e4}\u{f6}\u{fc} \u{d5}\u{c4}\u{d6}\u{dc} \u{161}\u{17e}\n\
+         ## \u{420}\u{443}\u{441}\u{441}\u{43a}\u{438}\u{439}: \u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}\n\
+         ```rust\nfn main() { println!(\"\\\\n\"); }\n```\n    indented line\n\n## Acceptance\nnot a section of ours\n",
+    );
+    while text.len() < 150_000 {
+        text.push_str("- filler line of a long pasted handoff, numbered for no reason\n");
+    }
+    text.push_str("END SAIHANDOFF XIX.\n");
+    let mut child = p
+        .cmd(&["goal", "set", "-", "--constraint", "no daemons\nsecond line", "--accept", "cargo test passes"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    let want = text.trim_end();
+
+    let shown = p.ok(&["goal"]);
+    let objective = &shown[shown.find("\n\n").unwrap() + 2..];
+    assert_eq!(objective, format!("{}\n", want), "goal show must print the objective unchanged");
+
+    let j = p.ok(&["json"]);
+    assert!(j.contains(&format!("\"objective\":{}", jstr(want))), "json objective differs");
+    assert!(j.contains(&format!("\"constraints\":[{}]", jstr("no daemons\nsecond line"))), "{}", &j[..300]);
+    assert!(j.contains(&format!("\"acceptance\":[{}]", jstr("cargo test passes"))));
+
+    // the brief stays small and points at the rest
+    let b = p.ok(&["brief"]);
+    assert!(b.len() < 9000, "brief {} bytes", b.len());
+    assert!(b.contains("objective continues") && b.contains("## 1. Evidence"), "{}", &b[..500]);
+
+    // the same through `cc <text>` in chat
+    let q = Proj::new(false);
+    q.ok(&["init"]);
+    let msg = "## Plan\nfix \u{f5}\u{e4}\u{f6}\u{fc}\n## \u{41f}\u{43b}\u{430}\u{43d}\nstep two";
+    q.hook_prompt("UserPromptSubmit", &format!("cc {}", msg));
+    assert!(q.ok(&["json"]).contains(&format!("\"objective\":{}", jstr(msg))));
+}
+
+#[test]
+fn concurrent_checkpoints_lose_nothing() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "parallel agents"]);
+    let exe = env!("CARGO_BIN_EXE_saipen");
+    let handles: Vec<_> = (0..6)
+        .map(|i| {
+            let root = p.root.clone();
+            std::thread::spawn(move || {
+                for j in 0..2 {
+                    let ok = Command::new(exe)
+                        .args(["checkpoint", "--done", &format!("agent{}-step{}", i, j)])
+                        .current_dir(&root)
+                        .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap())
+                        .output()
+                        .unwrap()
+                        .status
+                        .success();
+                    assert!(ok);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let j = p.ok(&["json"]);
+    for i in 0..6 {
+        for k in 0..2 {
+            assert!(j.contains(&format!("agent{}-step{}", i, k)), "lost update: agent{}-step{} missing", i, k);
+        }
+    }
+}
+
+#[test]
+fn a_checkpoint_from_another_goal_is_never_current() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "goal A"]);
+    p.ok(&["checkpoint", "--next", "A-next-step"]);
+    let old_state = p.read(".saipen0/state.md");
+    p.ok(&["goal", "set", "goal B"]);
+    // as if `goal set` died after writing goal.md but before state.md
+    p.write(".saipen0/state.md", &old_state);
+    let j = p.ok(&["json"]);
+    assert!(!j.contains("A-next-step"), "{}", j);
+    assert!(!p.ok(&["brief"]).contains("A-next-step"));
+    p.ok(&["checkpoint", "--next", "B-next"]);
+    assert!(p.ok(&["brief"]).contains("Next: B-next"));
+}
+
+#[test]
+fn productive_work_continues_past_any_fixed_count() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "long refactor"]);
+    for i in 0..60 {
+        p.write("work.txt", &format!("state {}\n", i));
+        assert!(p.hook("Stop").contains("block"), "iteration {} made real progress", i);
+    }
+}
+
+#[test]
+fn restamped_checkpoints_and_talk_are_not_progress() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "g"]);
+    assert!(p.hook("Stop").contains("block"));
+    // same text again: only timestamps move
+    p.ok(&["checkpoint", "--next", "same step"]);
+    assert!(p.hook("Stop").contains("block"), "first rewording is allowed");
+    p.ok(&["checkpoint", "--next", "same step"]);
+    // force a timestamp-only change; same-second checkpoints would hide it
+    let st = p.read(".saipen0/state.md");
+    let line = st.lines().find(|l| l.starts_with("updated:")).unwrap().to_string();
+    p.write(".saipen0/state.md", &st.replace(&line, "updated: 2001-01-01T00:00:00Z"));
+    assert_eq!(p.hook("Stop"), "", "a re-stamped checkpoint is not progress");
+    // only words change: at most two nudges, then the stop is allowed
+    let mut blocks = 0;
+    for i in 0..6 {
+        p.ok(&["checkpoint", "--next", &format!("reworded plan {}", i)]);
+        if p.hook("Stop").contains("block") {
+            blocks += 1;
+        }
+    }
+    assert!(blocks <= 2, "talk without work got {} nudges", blocks);
+    // real work restarts the nudging
+    p.write("w.txt", "x\n");
+    assert!(p.hook("Stop").contains("block"));
+}
+
+#[test]
+fn a_flapping_tree_is_not_progress() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "g"]);
+    p.write("f.txt", "a\n");
+    assert!(p.hook("Stop").contains("block"));
+    p.write("f.txt", "b\n");
+    assert!(p.hook("Stop").contains("block"));
+    p.write("f.txt", "a\n");
+    assert_eq!(p.hook("Stop"), "", "back to a state already seen: a loop, not progress");
+    p.write("f.txt", "b\n");
+    assert_eq!(p.hook("Stop"), "");
+}
+
+#[test]
+fn memory_ids_cannot_escape_the_memory_folder() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.write(".saipen0/x.md", "---\nstatus: fact\n---\nkeep\n");
+    p.write("victim.md", "---\nstatus: fact\n---\nkeep\n");
+    for bad in ["../x", "..\\x", "../../victim", "/etc/passwd", "C:x", "con"] {
+        let o = p.run(&["stale", bad]);
+        assert_ne!(code(&o), 0, "{} accepted", bad);
+    }
+    assert_eq!(p.read(".saipen0/x.md"), "---\nstatus: fact\n---\nkeep\n");
+    assert_eq!(p.read("victim.md"), "---\nstatus: fact\n---\nkeep\n");
+    let o = p.ok(&["remember", "t", "--id", "../../evil"]);
+    assert!(o.contains("`evil`"), "{}", o);
+    assert!(p.root.join(".saipen0/memory/evil.md").exists());
+    assert!(!p.root.join("evil.md").exists() && !p.root.join(".saipen0/evil.md").exists());
+    let o = p.ok(&["remember", "Con"]);
+    assert!(o.contains("`con-note`"), "{}", o);
+}
+
+#[test]
+fn generation_homes_do_not_mix() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.write("legacy-home/style.md", "LEGACY VOICE\n");
+    p.write("new-home/style.md", "---\nreply_language: et\nmax_lines: 6\n---\nNEW VOICE\n");
+    let o = p
+        .cmd(&["brief"])
+        .env("SAIPEN_HOME", p.root.join("legacy-home"))
+        .env("SAIPEN0_HOME", p.root.join("new-home"))
+        .output()
+        .unwrap();
+    let b = out(&o);
+    assert!(b.contains("NEW VOICE") && !b.contains("LEGACY VOICE"), "{}", b);
+    assert!(b.contains("Reply language: et") && b.contains("at most 6 lines"), "{}", b);
+    let o = p.cmd(&["brief"]).env("SAIPEN_HOME", p.root.join("legacy-home")).output().unwrap();
+    assert!(!out(&o).contains("LEGACY VOICE"), "SAIPEN_HOME belongs to 8.x and is ignored");
+}
+
+#[test]
+fn import_legacy_reports_skips_avoids_collisions_and_keeps_requests() {
+    let p = Proj::new(false);
+    p.write(".saipen/STATE.md", "task: T-9\n");
+    p.write(".saipen/KNOWLEDGE/a/b.md", "nested b\n");
+    p.write(".saipen/KNOWLEDGE/a__b.md", "flat b\n");
+    p.write(".saipen/KNOWLEDGE/big.md", &"x".repeat(300 * 1024));
+    p.write(".saipen/intake/active/SRC-007.md", "# Port the HUD to DDS\nfull user request text\n");
+    p.write(".saipen/intake/active/SRC-007.meta.json", "{\"received_at\":\"2026-11-02T10:00:00Z\"}");
+    p.write(".saipen/KNOWLEDGE/gone.md", "will be removed\n");
+    p.ok(&["init"]);
+    let o = p.ok(&["import-legacy"]);
+    assert!(o.contains("skipped KNOWLEDGE/big.md"), "{}", o);
+    let dest = ".saipen0/import/legacy/";
+    assert_eq!(p.read(&format!("{}KNOWLEDGE__a__b.md", dest)), "nested b\n");
+    assert_eq!(p.read(&format!("{}KNOWLEDGE__a__b-2.md", dest)), "flat b\n");
+    assert!(p.read(&format!("{}request__SRC-007.md", dest)).contains("full user request text"));
+    let open = p.read(&format!("{}open-work.md", dest));
+    assert!(open.contains("SRC-007.md (2026-11-02): Port the HUD to DDS"), "{}", open);
+    assert!(p.read(&format!("{}INDEX.md", dest)).contains("SKIPPED KNOWLEDGE/big.md"));
+    // a second run never mixes with files from the first
+    fs::remove_file(p.root.join(".saipen/KNOWLEDGE/gone.md")).unwrap();
+    p.ok(&["import-legacy"]);
+    assert!(!p.root.join(format!("{}KNOWLEDGE__gone.md", dest)).exists());
+    assert!(p.root.join(".saipen0/import/legacy.prev/KNOWLEDGE__gone.md").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn an_unreadable_file_makes_evidence_unavailable_not_valid() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let p = Proj::new(true);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "g"]);
+    p.write("held.txt", "secret state\n");
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(p.root.join("held.txt")).unwrap();
+    let o = p.run(&["check", "--", PASS]);
+    assert!(out(&o).contains("not evidence"), "{}", out(&o));
+    let o = p.run(&["goal", "done"]);
+    assert_eq!(code(&o), 3, "{}", out(&o));
+    assert!(out(&o).contains("cannot fingerprint"), "{}", out(&o));
+    drop(held);
+    p.ok(&["check", "--", PASS]);
+    p.ok(&["goal", "done"]);
 }

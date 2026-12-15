@@ -29,14 +29,21 @@ path you call; never by comparing version numbers across generations.
   "present": true,
   "root": "C:\\path\\to\\project",
   "goal": {
+    "id": "g20261215T160000Z-3fa2c1",
     "status": "open | blocked | done",
     "auto": true,
     "created": "2026-12-15T16:00:00Z",
-    "objective": "verbatim objective text",
+    "updated": "2026-12-15T16:00:00Z",
+    "objective": "the objective exactly as given (multi-line, any headings)",
+    "constraints": ["..."],
+    "acceptance": ["..."],
     "blocked": "reason or null",
+    "closed": "timestamp or null",
+    "closed_by": "checks | statement | override | null",
     "evidence": "closing evidence or null"
   },
   "checkpoint": {
+    "goal": "id of the goal this checkpoint belongs to",
     "updated": "2026-12-15T16:30:00Z",
     "head": "abc1234",
     "next": "the resume point",
@@ -47,10 +54,13 @@ path you call; never by comparing version numbers across generations.
     {"id": "never-write-with-set-content", "title": "...", "kind": "trap",
      "status": "fact | hypothesis | stale", "tags": ["windows"], "updated": "..."}
   ],
+  "tree": {"fingerprint": "9f2c... or null", "error": "why it cannot be computed, or null"},
   "checks_configured": ["cargo test"],
   "checks_recent": [
-    {"ts": "...", "cmd": "cargo test", "exit": 0, "ms": 5230, "fingerprint": "9f2c..."}
-  ]
+    {"ts": "...", "cmd": "cargo test", "exit": 0, "ms": 5230, "fingerprint": "9f2c... | moved | unknown",
+     "current": true}
+  ],
+  "evidence": {"proof": ["cargo test PASS"], "problems": []}
 }
 ```
 
@@ -67,7 +77,7 @@ Use the CLI; it writes atomically. Exit codes: `0` ok, `1` error, `2` usage,
 `3` refused (for example `goal done` without evidence).
 
 ```
-saipen goal set "<objective>" [--accept A]... [--constraint C]... [--manual]
+saipen goal set "<objective>" | - [--accept A]... [--constraint C]... [--manual]   (- = stdin)
 saipen checkpoint [--next N] [--done D]... [--note N]...
 saipen remember "<title>" --body "<text>" [--kind K] [--tags a,b] [--hypothesis]
 saipen check [-- <command>]
@@ -81,12 +91,14 @@ prefer `saipen json`; the file layout may change between schemas.
 
 | path | content |
 |------|---------|
-| `goal.md` | frontmatter `status`, `auto`, `created`, `updated`; sections Objective, Constraints, Acceptance |
-| `state.md` | frontmatter `updated`, `head`; sections Next, Done, Notes (bounded) |
+| `goal.md` | frontmatter `id`, `status`, `auto`, `created`, `updated`, repeated `constraint:` and `accept:` (line breaks escaped as `\n`, backslash as `\\`), `closed`, `closed_by`, `evidence`; the body is the objective, verbatim |
+| `state.md` | frontmatter `goal` (owning goal id), `updated`, `head`; sections Next, Done, Notes (bounded). A state whose `goal` differs from the goal's `id` is ignored |
 | `memory/<id>.md` | frontmatter `title`, `kind`, `status`, `tags`, `created`, `updated`; body |
 | `checks` | one verification command per line |
-| `checks.log` | TSV: ts, fingerprint, exit, ms, command |
+| `checks.log` | TSV: ts, fingerprint (`moved`/`unknown` when the run is not evidence), exit, ms, command |
 | `history.md` | closed and replaced goals with their evidence |
 | `style.md` | optional project voice (else `~/.saipen0/style.md`) |
 
-Machine-local, git-ignored: `.stop-guard`, `checks.log`, `last-check.log`, `import/`. Check evidence is bound to a tree fingerprint, so a fresh clone re-earns it.
+Machine-local, git-ignored: `.lock`, `.stop-guard`, `checks.log`, `last-check.log`, `import/`.
+Writers take an exclusive OS lock on `.lock` for each read-modify-write; a program
+that edits files directly should do the same or use the CLI. Check evidence is bound to a tree fingerprint, so a fresh clone re-earns it.

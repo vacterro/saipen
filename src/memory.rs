@@ -40,15 +40,51 @@ impl Entry {
     }
 }
 
+/// An id names exactly one file directly inside `.saipen0/memory/`: one
+/// plain path component, no separators, no `.`/`..`, no drive or stream
+/// syntax, no control characters. Checked before any path is built.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && !id.starts_with('.')
+        && !reserved(id)
+        && !id.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+}
+
+/// Windows device names: `memory/con.md` would not be a file.
+fn reserved(id: &str) -> bool {
+    let l = id.to_ascii_lowercase();
+    let stem = l.split('.').next().unwrap_or("");
+    matches!(stem, "con" | "prn" | "aux" | "nul")
+        || ((stem.starts_with("com") || stem.starts_with("lpt")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit())
+}
+
+fn entry_path(id: &str) -> Result<String, String> {
+    if valid_id(id) {
+        Ok(format!("memory/{}.md", id))
+    } else {
+        Err(format!("'{}' is not a memory id (ids are plain names, see `saipen recall`)", id))
+    }
+}
+
 pub fn load_all(st: &Store) -> Vec<Entry> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(st.path("memory")) else { return out };
     for e in rd.flatten() {
+        // A symlink could point anywhere; memory is only real files here.
+        if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
         let p = e.path();
         if p.extension().and_then(|x| x.to_str()) != Some("md") {
             continue;
         }
         let Some(id) = p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string()) else { continue };
+        if !valid_id(&id) {
+            continue;
+        }
         if let Some(text) = store::read_text(&p) {
             out.push(Entry { id, doc: Doc::parse(&text) });
         }
@@ -66,11 +102,14 @@ pub fn slug(title: &str) -> String {
         } else if !s.ends_with('-') && !s.is_empty() {
             s.push('-');
         }
-        if s.len() >= 48 {
-            break;
-        }
     }
-    s.trim_matches('-').to_string()
+    let s = s.trim_matches('-');
+    if s.len() <= 48 {
+        return s.to_string();
+    }
+    // Cut at a word boundary, so an id never ends in half a word.
+    let cut = s[..=48].rfind('-').filter(|&i| i >= 16).unwrap_or(48);
+    s[..cut].trim_matches('-').to_string()
 }
 
 pub struct Remember<'a> {
@@ -107,9 +146,10 @@ pub fn remember(st: &Store, r: Remember) -> Result<(String, bool), String> {
                 None => slug(r.title),
             };
             let base = if base.is_empty() { format!("m{}", store::unix_now()) } else { base };
+            let base = if reserved(&base) { format!("{}-note", base) } else { base };
             let mut id = base.clone();
             let mut n = 2;
-            while st.path(&format!("memory/{}.md", id)).exists() {
+            while st.path(&entry_path(&id)?).exists() {
                 id = format!("{}-{}", base, n);
                 n += 1;
             }
@@ -136,12 +176,15 @@ pub fn remember(st: &Store, r: Remember) -> Result<(String, bool), String> {
     if !r.body.trim().is_empty() || created {
         doc.body = r.body.trim().to_string();
     }
-    st.write(&format!("memory/{}.md", id), &doc.render()).map_err(|e| e.to_string())?;
+    st.write(&entry_path(&id)?, &doc.render()).map_err(|e| e.to_string())?;
     Ok((id, created))
 }
 
 pub fn set_status(st: &Store, id: &str, status: &str, note: Option<&str>) -> Result<(), String> {
-    let rel = format!("memory/{}.md", id);
+    let rel = entry_path(id)?;
+    if !load_all(st).iter().any(|e| e.id == id) {
+        return Err(format!("no memory entry '{}'", id));
+    }
     let text = st.read(&rel).ok_or_else(|| format!("no memory entry '{}'", id))?;
     let mut doc = Doc::parse(&text);
     doc.set("status", status);
@@ -238,6 +281,13 @@ mod tests {
         assert_eq!(slug("Never use Set-Content!"), "never-use-set-content");
         assert_eq!(slug("Тест"), "");
         assert_eq!(slug("  a  b "), "a-b");
+        assert!(valid_id("a-b") && valid_id("m1766000000") && valid_id("Some Note"));
+        for bad in ["", ".", "..", "con", "NUL", "com1", "../x", "..\\x", "a/b", "C:x", ".hidden", "a\u{0}b", "x|y"] {
+            assert!(!valid_id(bad), "{:?}", bad);
+        }
+        let long = slug("Never author files with Windows PowerShell Set-Content/Add-Content");
+        assert_eq!(long, "never-author-files-with-windows-powershell-set");
+        assert!(long.len() <= 48);
     }
 
     #[test]

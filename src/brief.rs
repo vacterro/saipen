@@ -20,9 +20,13 @@ SAIPEN commands (use when they help, never as ritual):
   saipen remember \"<title>\" --body \"...\" [--kind K] [--hypothesis]  keep knowledge worth having next session
   saipen recall <words>          read memory bodies      saipen check [-- <cmd>]   run checks, record evidence
   saipen goal done [--evidence \"...\"]   saipen goal block \"<why>\"   saipen goal pause
-User message \"cc\" (or \"сс\"): resume the goal and carry it to the end. \"cc <text>\": <text> is the new goal, carry it to the end.";
+User message \"cc\" (or \"сс\"): resume the goal and carry it to the end. \"cc <text>\": <text> is the new goal, carry it to the end.
+Continuation lasts while this host session runs; after a restart, \"cc\" resumes from the checkpoint.";
 
 const MEMORY_CAP: usize = 40;
+/// Objective characters shown in the brief; the rest stays one command away.
+/// Hosts cut oversized hook context, so the brief must stay small.
+const OBJECTIVE_CAP: usize = 6000;
 
 /// How a model should invoke *this* binary. Plain `saipen` only when the
 /// first `saipen` on PATH is this very file: on a machine that still runs
@@ -55,8 +59,10 @@ pub fn with_exe(template: &str) -> String {
     if e == "saipen" { template.to_string() } else { template.replace("saipen ", &format!("{} ", e)) }
 }
 
+/// Per-user SAIPEN 0.x directory: `SAIPEN0_HOME`, else `~/.saipen0`. Not
+/// `SAIPEN_HOME`: that variable belongs to the 8.x generation.
 pub fn user_home() -> Option<PathBuf> {
-    std::env::var_os("SAIPEN_HOME")
+    std::env::var_os("SAIPEN0_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| PathBuf::from(h).join(".saipen0")))
 }
@@ -83,10 +89,17 @@ pub fn render(st: &Store) -> String {
     o.push_str("\n\n");
 
     if let Some((_, text)) = style(st) {
-        let body = store::Doc::parse(&text).body;
-        o.push_str("## Voice\n");
-        o.push_str(body.trim());
-        o.push_str("\n\n");
+        let d = store::Doc::parse(&text);
+        o.push_str("## Voice (chat prose only)\n");
+        o.push_str(d.body.trim());
+        o.push('\n');
+        if let Some(l) = d.get("reply_language").filter(|l| !l.is_empty() && *l != "auto") {
+            o.push_str(&format!("Reply language: {}, whatever language the user writes in, unless the user asks otherwise.\n", l));
+        }
+        if let Some(n) = d.get("max_lines").and_then(|n| n.parse::<u32>().ok()) {
+            o.push_str(&format!("Chat prose: at most {} lines unless the user asks for depth.\n", n));
+        }
+        o.push_str("The voice never changes code, commands, file contents, JSON, evidence or explicit user instructions.\n\n");
     }
 
     match goal::load_goal(st) {
@@ -98,8 +111,32 @@ pub fn render(st: &Store) -> String {
             if let Some(b) = g.get("blocked") {
                 o.push_str(&format!("BLOCKED: {}\n", b));
             }
-            o.push_str(g.body.trim());
-            o.push_str("\n\n");
+            let obj = goal::objective(&g);
+            if obj.len() > OBJECTIVE_CAP {
+                let mut cut = OBJECTIVE_CAP;
+                while !obj.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                let cut = obj[..cut].rfind('\n').filter(|&i| i > OBJECTIVE_CAP / 2).unwrap_or(cut);
+                o.push_str(&obj[..cut]);
+                o.push_str(&format!(
+                    "\n[... objective continues: {} more characters. Read all of it before acting: {}]\n",
+                    obj[cut..].chars().count(),
+                    with_exe("saipen goal")
+                ));
+            } else {
+                o.push_str(&obj);
+                o.push('\n');
+            }
+            for (label, items) in [("Constraints", goal::constraints(&g)), ("Acceptance", goal::acceptance(&g))] {
+                if !items.is_empty() {
+                    o.push_str(&format!("{}:\n", label));
+                    for i in items {
+                        o.push_str(&format!("- {}\n", i.replace('\n', "\n  ")));
+                    }
+                }
+            }
+            o.push('\n');
             if status == "open" || status == "blocked" {
                 let s = goal::load_state(st);
                 o.push_str(&format!("## Checkpoint ({})\n", store::age(s.get("updated").unwrap_or(""))));
@@ -135,17 +172,25 @@ pub fn render(st: &Store) -> String {
     let configured = check::configured(st);
     let runs = check::runs(st);
     if !configured.is_empty() || !runs.is_empty() {
+        let fp = check::fingerprint(&st.root);
+        let state = |r: &check::Run| -> String {
+            let verdict = if r.exit == 0 { "PASS" } else { "FAIL" };
+            match &fp {
+                Ok(f) if *f == r.fingerprint => format!("{} on the current tree, {}", verdict, store::age(&r.ts)),
+                Ok(_) => format!("{} {}, not current: {}", verdict, store::age(&r.ts), check::why_not_current(&r.fingerprint, &r.ts)),
+                Err(e) => format!("{} {}; current tree cannot be fingerprinted ({})", verdict, store::age(&r.ts), e),
+            }
+        };
         o.push_str("## Checks\n");
         for c in &configured {
-            let last = runs.iter().rev().find(|r| &r.cmd == c);
-            match last {
-                Some(r) => o.push_str(&format!("- {} -> {} {}\n", c, if r.exit == 0 { "PASS" } else { "FAIL" }, store::age(&r.ts))),
+            match runs.iter().rev().find(|r| &r.cmd == c) {
+                Some(r) => o.push_str(&format!("- {} -> {}\n", c, state(r))),
                 None => o.push_str(&format!("- {} -> never run\n", c)),
             }
         }
         if configured.is_empty() {
             if let Some(r) = runs.last() {
-                o.push_str(&format!("- last: {} -> {} {}\n", r.cmd, if r.exit == 0 { "PASS" } else { "FAIL" }, store::age(&r.ts)));
+                o.push_str(&format!("- last: {} -> {}\n", r.cmd, state(r)));
             }
         }
         o.push('\n');

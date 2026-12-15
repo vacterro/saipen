@@ -11,6 +11,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// the archived 8.x generation and is never written by this one.
 pub const DIR: &str = ".saipen0";
 
+pub const LOCK: &str = ".lock";
+
+/// Held store lock; released on drop.
+pub struct Lock(#[allow(dead_code)] fs::File);
+
 pub struct Store {
     pub root: PathBuf,
     pub dir: PathBuf,
@@ -43,6 +48,28 @@ impl Store {
 
     pub fn write(&self, rel: &str, text: &str) -> io::Result<()> {
         write_atomic(&self.path(rel), text)
+    }
+
+    /// Exclusive lock on the store for one read-modify-write. The OS drops
+    /// it when the process ends, so a crash never leaves a stale lock.
+    pub fn lock(&self) -> Result<Lock, String> {
+        fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let p = self.dir.join(LOCK);
+        let f = patient(|| fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&p))
+            .map_err(|e| format!("cannot open {}: {}", p.display(), e))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(Lock(f)),
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(format!("{} is held by another saipen process for over 20 s", p.display()))
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(format!("cannot lock {}: {}", p.display(), e)),
+            }
+        }
     }
 
     pub fn append(&self, rel: &str, text: &str) -> io::Result<()> {
@@ -88,7 +115,7 @@ pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
 /// a sharing violation. That is contention, not absence: look again, many
 /// short times (5 ms doubling to 50 ms, 40 looks, about 1.8 s), and give up
 /// only then. A missing file is answered at once.
-fn patient<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub fn patient<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut wait = 5u64;
     let mut looks = 0;
     loop {
@@ -143,7 +170,8 @@ impl Doc {
         if !closed {
             return Doc { meta: Vec::new(), body: text.to_string() };
         }
-        doc.body = text[consumed.min(text.len())..].trim_start_matches('\n').to_string();
+        let body = &text[consumed.min(text.len())..];
+        doc.body = body.strip_prefix('\n').unwrap_or(body).to_string();
         doc
     }
 
@@ -168,6 +196,17 @@ impl Doc {
         self.meta.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
 
+    /// Every value of a repeated key, unescaped (see `push`).
+    pub fn all(&self, key: &str) -> Vec<String> {
+        self.meta.iter().filter(|(k, _)| k == key).map(|(_, v)| unescape(v)).collect()
+    }
+
+    /// Append a repeated key. The value keeps its line breaks, escaped as
+    /// `\n` (and `\` as `\\`), so nothing the user wrote is lost.
+    pub fn push(&mut self, key: &str, value: &str) {
+        self.meta.push((key.to_string(), escape(value.trim())));
+    }
+
     pub fn set(&mut self, key: &str, value: &str) {
         let v = one_line(value);
         if let Some(slot) = self.meta.iter_mut().find(|(k, _)| k == key) {
@@ -176,6 +215,55 @@ impl Doc {
             self.meta.push((key.to_string(), v));
         }
     }
+}
+
+pub fn escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => {}
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+pub fn unescape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            o.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => o.push('\n'),
+            Some('\\') => o.push('\\'),
+            Some(x) => {
+                o.push('\\');
+                o.push(x);
+            }
+            None => o.push('\\'),
+        }
+    }
+    o
+}
+
+/// User text as stored: CRLF to LF, trailing whitespace and leading blank
+/// lines dropped; everything in between is kept byte for byte.
+pub fn normalize_text(s: &str) -> String {
+    let s = s.replace("\r\n", "\n");
+    let mut start = 0;
+    for line in s.split_inclusive('\n') {
+        if line.trim().is_empty() {
+            start += line.len();
+        } else {
+            break;
+        }
+    }
+    s[start.min(s.len())..].trim_end().to_string()
 }
 
 pub fn one_line(s: &str) -> String {
