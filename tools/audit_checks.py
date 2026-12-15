@@ -70,7 +70,7 @@ else:
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 
 HOME = Path(__file__).resolve().parent.parent
-IGNORE = shutil.ignore_patterns(".git", ".venv", "__pycache__", ".freebuff", "node_modules", "nul")
+IGNORE = shutil.ignore_patterns(".git", ".venv", "__pycache__", ".freebuff", "node_modules", "target", "_work", "nul")
 
 STATE = ".saipen/STATE.md"
 BOARD = ".saipen/BOARD.md"
@@ -428,14 +428,32 @@ def release_ledger_probe(source: Path, destination: Path) -> str | None:
                     r"^## (\d+\.\d+\.\d+)", path.read_text(encoding="utf-8-sig"), re.MULTILINE
                 )
             )
-    for version in sorted(changelog_versions - changelog_only):
-        result = git("tag", f"v{version}")
-        if result.returncode:
-            return f"could not seed ledger tag v{version}: {result.stderr.strip()}"
+    def _seed_tags(versions: set[str]) -> str | None:
+        ordered = sorted(versions)
+        if not ordered:
+            return None
+        head_res = git("rev-parse", "HEAD")
+        if head_res.returncode or not head_res.stdout.strip():
+            return f"could not resolve HEAD for ledger tag seeding: {head_res.stderr.strip()}"
+        head_sha = head_res.stdout.strip()
+        updates = "".join(f"create refs/tags/v{version} {head_sha}\n" for version in ordered)
+        seeded = subprocess.run(
+            ["git", "update-ref", "--stdin"],
+            cwd=tree,
+            input=updates.encode("utf-8"),
+            capture_output=True,
+        )
+        if seeded.returncode:
+            return f"could not seed ledger tags: {seeded.stderr.decode('utf-8', 'replace').strip()}"
+        return None
+
+    seed_err = _seed_tags(changelog_versions - changelog_only)
+    if seed_err:
+        return seed_err
 
     def validate() -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, str(tree / "tools" / "validate.py")],
+            [sys.executable, "-B", str(tree / "tools" / "validate.py")],
             cwd=tree,
             env=hermetic_child_env(),
             capture_output=True,
@@ -742,14 +760,25 @@ def warn_ownership_probe(source: Path, destination: Path) -> str | None:
                     re.MULTILINE,
                 )
             )
-    for release in sorted(changelog_versions - changelog_only):
-        result = git("tag", f"v{release}")
-        if result.returncode:
-            return f"could not seed warn-probe tag v{release}: {result.stderr.strip()}"
+    to_seed = sorted(changelog_versions - changelog_only)
+    if to_seed:
+        head_res = git("rev-parse", "HEAD")
+        if head_res.returncode or not head_res.stdout.strip():
+            return f"could not resolve HEAD for warn-probe tags: {head_res.stderr.strip()}"
+        head_sha = head_res.stdout.strip()
+        updates = "".join(f"create refs/tags/v{release} {head_sha}\n" for release in to_seed)
+        seeded = subprocess.run(
+            ["git", "update-ref", "--stdin"],
+            cwd=tree,
+            input=updates.encode("utf-8"),
+            capture_output=True,
+        )
+        if seeded.returncode:
+            return f"could not seed warn-probe tags: {seeded.stderr.decode('utf-8', 'replace').strip()}"
 
     def validate() -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, str(tree / "tools" / "validate.py")],
+            [sys.executable, "-B", str(tree / "tools" / "validate.py")],
             cwd=tree,
             env=hermetic_child_env(),
             capture_output=True,
@@ -4863,6 +4892,18 @@ CASES.extend([
         STATE,
         _a01_unbacked_persistent_goal,
         "goal-authority: persistent authority does not name the current goal pivot",
+    ),
+    (
+        # T-2271: the goal valve switch is a project file, and a typo in it must
+        # never read as "unlimited". The condition is a parse failure of
+        # `.saipen/policy.json -> goal_budget`, expressible as one file write.
+        # F08: the budget is OPTIONAL, so the malformed override is a
+        # diagnostic -- the control claims the diagnostic, not a refusal, and
+        # the fall-through it produces is proven by test_t2271.
+        "T-2271 invalid goal_budget override is diagnosed without stopping",
+        ".saipen/policy.json",
+        write_new('{"goal_budget": {"enforcement": "on", "ticket": 5}}'),
+        "goal-authority: invalid budget policy override ignored",
     ),
 ])
 

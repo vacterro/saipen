@@ -62,6 +62,17 @@ MODULES = {
         "        for n in range(3):\n"
         "            with self.subTest(n=n):\n                pass\n"
     ),
+    # SRC-471:R007: a class whose setUpClass refuses its premise is NEVER
+    # started method by method, so unittest's "Ran N" excludes the class's
+    # tests. The shard accounting must name those occurrences instead of
+    # leaving the discovered-vs-ran difference to inference.
+    "test_skipped.py": (
+        "import unittest\n\n\nclass S(unittest.TestCase):\n"
+        "    @classmethod\n    def setUpClass(cls):\n"
+        "        raise unittest.SkipTest('the premise needs another account')\n\n"
+        "    def test_first(self):\n        pass\n\n"
+        "    def test_second(self):\n        pass\n"
+    ),
 }
 
 
@@ -155,6 +166,51 @@ class MergeTests(unittest.TestCase):
         run = core_unit.merge_shards([_shard(), _shard(status="TIMEOUT", exit_code=None)])
         self.assertEqual((run["status"], run["exit_code"]), ("TIMEOUT", None))
 
+    def test_accounted_unexecuted_occurrences_are_named(self):
+        accounted = _shard(
+            ran=2,
+            manifest={
+                "discovered": 4, "selected": 4, "modules": {},
+                "executed": 2,
+                "unexecuted": ["test_y.Y.test_first", "test_y.Y.test_second"],
+            },
+        )
+        run = core_unit.merge_shards([accounted])
+        self.assertIsNone(run["partition_error"])
+        self.assertTrue(run["execution_accounted"])
+        self.assertEqual(
+            run["unexecuted"], ["test_y.Y.test_first", "test_y.Y.test_second"]
+        )
+
+    def test_accounting_that_contradicts_the_runner_refuses(self):
+        plain = _shard(
+            manifest={
+                "discovered": 4, "selected": 2, "modules": {},
+                "executed": 2, "unexecuted": [],
+            }
+        )
+        liar = _shard(
+            ran=2,
+            manifest={
+                "discovered": 4, "selected": 2, "modules": {},
+                "executed": 1, "unexecuted": ["x"],
+            },
+        )
+        verdict = self.verdict(plain, liar)
+        self.assertEqual(verdict["verdict"], "FAIL")
+        self.assertIn("accounts 1 executed", " ".join(verdict["problems"]))
+
+    def test_executed_plus_unexecuted_must_be_the_selection(self):
+        shard = _shard(
+            ran=2,
+            manifest={
+                "discovered": 4, "selected": 4, "modules": {},
+                "executed": 2, "unexecuted": ["a"],
+            },
+        )
+        verdict = self.verdict(shard)
+        self.assertIn("selected occurrences", " ".join(verdict["problems"]))
+
 
 class RealShardedRunTests(unittest.TestCase):
     """REAL unittest processes: the sharded run is the whole run, split."""
@@ -191,7 +247,18 @@ class RealShardedRunTests(unittest.TestCase):
         self.assertEqual(
             sharded["red"], ["test_beta.B.test_red", "unittest.loader._FailedTest.test_broken"]
         )
-        self.assertEqual(sharded["discovered"], whole["ran"])
+        # The class whose setUpClass refused its premise never starts its two
+        # methods: discovery names them, the runner cannot count them, and the
+        # shard record proves the difference instead of leaving it arithmetic.
+        self.assertTrue(sharded["execution_accounted"])
+        self.assertEqual(
+            sorted(sharded["unexecuted"]),
+            ["test_skipped.S.test_first", "test_skipped.S.test_second"],
+        )
+        self.assertEqual(
+            sharded["ran"] + len(sharded["unexecuted"]), sharded["discovered"]
+        )
+        self.assertEqual(sharded["discovered"], whole["ran"] + 2)
         self.assertIsNone(sharded["partition_error"])
         self.assertEqual(sharded["fingerprint"], whole["fingerprint"])
         self.assertEqual(sorted(sharded["sections"]), sharded["red"])
@@ -221,8 +288,15 @@ class RealShardedRunTests(unittest.TestCase):
         written = core_unit.write_record(self.project, run, run["fingerprint"])
         record = written["record"]
         self.assertEqual(record["verdict"], "PASS", record["problems"])
-        self.assertEqual((record["jobs"], record["discovered"]), (2, run["ran"]))
-        self.assertEqual(sum(shard["selected"] for shard in record["shards"]), run["ran"])
+        self.assertEqual((record["jobs"], record["discovered"]), (2, run["discovered"]))
+        self.assertEqual(
+            sum(shard["selected"] for shard in record["shards"]), run["discovered"]
+        )
+        self.assertEqual(
+            record["membership_proof"]["unexecuted"],
+            ["test_skipped.S.test_first", "test_skipped.S.test_second"],
+        )
+        self.assertEqual(record["ran"] + len(record["unexecuted"]), record["discovered"])
         # The gate re-judges the stored record; a torn partition stays a refusal.
         torn = {**record, "partition_error": "shards kept 7 of 8 discovered tests"}
         self.assertEqual(core_unit.judge(torn, record["red"])["verdict"], "FAIL")

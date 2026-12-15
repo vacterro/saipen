@@ -169,7 +169,7 @@ def build_root(*, state_counters: int = 0, engine: str = ENGINE_STUB) -> tuple[t
             TICKET_CAP = 20
 
 
-            def budget_exhausted(state):
+            def budget_exhausted(state, root=None):
                 return state.get("execution_intent") == "goal" and (
                     int(state.get("goal_waves") or 0) >= WAVE_CAP
                     or int(state.get("goal_tickets") or 0) >= TICKET_CAP

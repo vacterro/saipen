@@ -34,7 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from saipen_engine.distribution import is_non_exportable_path
-from saipen_engine.export_security import scan_export_members
+from saipen_engine.export_security import ScanIncomplete, scan_export_members
 from saipen_engine.journal import RESOLUTION_CLASSES
 
 
@@ -133,7 +133,7 @@ def _is_delivery_source(project: Path, rel: str) -> bool:
 
     Includes all tracked files that aren't transient garbage.
     """
-    return not _is_garbage(rel) and not is_non_exportable_path(rel)
+    return not _is_garbage(rel) and not is_non_exportable_path(rel, project_root=project)
 
 
 # T-1016: explicit destructive-overwrite authorization. Default False.
@@ -261,7 +261,14 @@ def build_archive(output: Path, project: Path) -> None:
     # exports (with plaintext credentials) into the archive. Scan the BYTES of
     # every selected member too. Findings are digest-only; values never print.
     print("\n=== Content-based credential gate ===")
-    cred_findings = scan_export_members(project, members)
+    try:
+        cred_findings = scan_export_members(project, members)
+    except ScanIncomplete as incomplete:
+        print(
+            f"FAIL: incomplete credential scan for {incomplete.path} "
+            f"({incomplete.reason}) -- export BLOCKED"
+        )
+        sys.exit(1)
     if cred_findings:
         print(
             f"FAIL: {len(cred_findings)} live credential pattern(s) in export "

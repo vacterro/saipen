@@ -123,7 +123,13 @@ class PurgeSerializationTests(_Project):
 
 
 class LinkageRollbackTests(_Project):
-    """W2-002: a refused linkage leaves every authority unlinked."""
+    """W2-002: a refused `_commit_source_link` leaves every authority unlinked.
+
+    `intake.link_work_to` commits through the canonical OperationPlan journal
+    (T-2199); `intake.capture(..., work=...)` still drives `_commit_source_link`
+    under the writer lock, so these fault-injection controls exercise that
+    transaction directly.
+    """
 
     def _inject_index_failure(self):
         real = intake._write_index
@@ -141,7 +147,9 @@ class LinkageRollbackTests(_Project):
         board_before = board.read_bytes()
         fault, _ = self._inject_index_failure()
         with fault:
-            result = intake.link_work_to(self.root, receipt, "T-001")
+            result = intake._commit_source_link(
+                self.root, "T-001", receipt, op_id="source-link-" + "a" * 16
+            )
         self.assertFalse(result["ok"])
         self.assertEqual(result["code"], "ORPHAN_RECEIPT")
         # The audit's exact three-authority split: BOARD rolled back, metadata
@@ -155,12 +163,18 @@ class LinkageRollbackTests(_Project):
         receipt = intake.capture(self.root, "body", source_kind="user_audit")["receipt"]
         fault, _ = self._inject_index_failure()
         with fault:
-            intake.link_work_to(self.root, receipt, "T-001")
+            intake._commit_source_link(
+                self.root, "T-001", receipt, op_id="source-link-" + "b" * 16
+            )
         self.assertEqual(intake.validate_project(self.root), [])
 
     def test_the_linkage_commits_when_nothing_fails(self) -> None:
         receipt = intake.capture(self.root, "body", source_kind="user_audit")["receipt"]
-        self.assertTrue(intake.link_work_to(self.root, receipt, "T-001")["ok"])
+        self.assertTrue(
+            intake._commit_source_link(
+                self.root, "T-001", receipt, op_id="source-link-" + "c" * 16
+            )["ok"]
+        )
         meta = json.loads(
             (self.root / f".saipen/intake/active/{receipt}.meta.json").read_text(encoding="utf-8")
         )

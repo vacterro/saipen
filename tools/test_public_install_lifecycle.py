@@ -12,10 +12,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
-POWERSHELL = (
-    (shutil.which("powershell") or shutil.which("pwsh"))
-    if os.name == "nt"
-    else shutil.which("pwsh")
+POWERSHELL = shutil.which("pwsh") or (
+    shutil.which("powershell") if os.name == "nt" else None
 )
 BASH = (
     str(Path("C:/Program Files/Git/bin/bash.exe"))

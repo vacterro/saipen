@@ -40,6 +40,90 @@ import time
 from pathlib import Path
 
 FAMILY_NAME = "unit"
+
+#: T-391. Sandbox temp must never land on the system drive. An isolated
+#: Windows account can carry `TEMP=C:\Temp` in its USER hive, overriding a
+#: roomy MACHINE `TEMP` on V:. `tempfile.gettempdir()` then answers C: and
+#: every core-unit shard copies the working tree there. One resolver owns the
+#: choice; creation, sweeping and shard env all go through it.
+SANDBOX_TEMP_ENV = "SAIPEN_SANDBOX_TEMP"
+PREFERRED_TEMP_ROOTS = (r"V:\__STORE_V\_AI_STUFF\_LOCALGRAVITY\temp", r"V:\_TEMP_")
+
+
+def _writable_dir(path: Path) -> bool:
+    if not path or not path.is_dir():
+        return False
+    probe = path / f"saipen-temp-probe-{os.getpid()}"
+    try:
+        probe.write_bytes(b"")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def sandbox_temp_root() -> Path:
+    """Writable temp root for sandboxes, preferring a non-system drive.
+
+    Precedence: explicit override, then an existing writable non-C: TEMP/TMP,
+    then known V: roots, then any writable non-C: tempfile answer. A C: answer
+    is accepted only when nothing else can be found: refusing to run at all
+    would be worse than one bounded fallback, but it is never chosen while a
+    roomy non-system volume is available (T-391).
+    """
+    explicit = os.environ.get(SANDBOX_TEMP_ENV)
+    # An explicit override is a PIN, not a licence to write on C:. If it
+    # names the system drive while a roomy non-system root exists, keep it as
+    # a candidate but let the non-C: policy win (T-391).
+    candidates = [Path(explicit)] if explicit else []
+    for var in ("TEMP", "TMP", "TMPDIR"):
+        value = os.environ.get(var)
+        if value:
+            candidates.append(Path(value))
+    candidates.extend(Path(value) for value in PREFERRED_TEMP_ROOTS)
+    if os.name == "nt":
+        # PowerShell reads the USER/MACHINE hives before Python starts, so a
+        # process launched under an isolated account can see neither of these
+        # in os.environ. Query them only on Windows, read-only.
+        import subprocess
+        for scope in ("Machine", "User"):
+            try:
+                result = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command",
+                     f"[Environment]::GetEnvironmentVariable('TEMP','{scope}')"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                )
+                value = (result.stdout or "").strip()
+                if result.returncode == 0 and value:
+                    candidates.append(Path(value))
+            except (OSError, subprocess.SubprocessError):
+                pass
+    candidates.append(Path(tempfile.gettempdir()))
+    first_writable = None
+    for candidate in candidates:
+        try:
+            resolved = candidate.expanduser().resolve()
+        except OSError:
+            continue
+        if not _writable_dir(resolved):
+            continue
+        if first_writable is None:
+            first_writable = resolved
+        if os.name != "nt" or resolved.drive.rstrip(":").upper() != "C":
+            return resolved
+    if first_writable is not None:
+        return first_writable
+    raise RuntimeError("no writable temp directory for SAIPEN sandboxes")
+
+
+def apply_sandbox_temp_env() -> Path:
+    """Pin every temp variable to the chosen root so child processes follow."""
+    root = sandbox_temp_root()
+    for var in ("TEMP", "TMP", "TMPDIR", SANDBOX_TEMP_ENV):
+        os.environ[var] = str(root)
+    tempfile.tempdir = str(root)
+    return root
+
 #: The project declares the family by carrying the runner that declares it.
 DECLARATION_REL = "tools/saipen_engine/test_runner.py"
 BASELINE_REL = "tools/core_unit_baseline.json"
@@ -51,6 +135,14 @@ RED_SECTIONS_REL = ".saipen/cache/core-unit"
 RED_SECTION_CHARS = 4000
 MARKER = "CORE-UNIT-EVIDENCE"
 SCHEMA_VERSION = 1
+#: T-2243: a run whose installed generation moved mid-flight is infrastructure
+#: invalidation, not product regression. Distinct from PASS and FAIL by design.
+VERDICT_INFRA_INVALIDATED = "INFRA_INVALIDATED"
+#: T-2243 Campaign XXXII: a module that cannot import at discovery time is a
+#: cheap admission defect. The shards already pay for that discovery, so the
+#: family refuses BEFORE executing any test -- never a product red, never a
+#: reusable PASS, and its record is witness only.
+VERDICT_ADMISSION_FAILED = "ADMISSION_FAILED"
 #: The subject is everything the sandbox copy holds except canonical state.
 #: The family reads far more than tools/ and saipen/ -- tests/ fixtures,
 #: bootstrap/, extensions/, VERSION and the root file set through validate.py
@@ -194,28 +286,67 @@ def tree_fingerprint(root: Path | str, *, exclude_top=None) -> str:
     """Content digest of the tested subject, tracked or not.
 
     The file set is the one ``run_family`` copies into its sandbox -- the same
-    ignore rule -- minus ``FINGERPRINT_EXCLUDED`` at the top level, so the
-    digest of the real tree and of the copy agree exactly when the bytes do.
+    ignore rule and the SAME top-level membership authority
+    (`test_runner.non_subject_top_level`, T-1521) -- minus
+    ``FINGERPRINT_EXCLUDED`` at the top level, so the digest of the real tree
+    and of the copy agree exactly when the bytes do.
     """
-    from .test_runner import _ignore_copy
+    from .test_runner import _ignore_copy, load_subject_scope, non_subject_top_level
 
     base = Path(root)
+    # T-2246: the project may declare trees that are not tested subject (a
+    # nested product repo's build output, a package manager cache). The same
+    # declaration reaches the sandbox copy, so a record can never attest a
+    # file set its own copy never carried.
+    declared = load_subject_scope(base)
     excluded = (FINGERPRINT_EXCLUDED + FAMILY_INPUT_EXCLUDED
                 if exclude_top is None else tuple(exclude_top))
     files = []
     for directory, dirnames, filenames in os.walk(base):
         here = Path(directory)
+        # T-2246: `_ignore_copy` may be any caller's callable (the regression
+        # harness injects a (directory, names) wrapper), so the declared scope
+        # is applied HERE, exactly as copy_tree_consistent does -- never as a
+        # keyword only the real function accepts.
         ignored = _ignore_copy(directory, [*dirnames, *filenames])
+        if declared.root is not None:
+            here_scoped = here if directory else base
+            ignored |= {
+                name for name in [*dirnames, *filenames]
+                if declared.excludes(here_scoped / name)
+            }
         if here == base:
             ignored |= set(excluded)
+            ignored |= non_subject_top_level([*dirnames, *filenames])
         dirnames[:] = sorted(name for name in dirnames if name not in ignored)
         files.extend(here / name for name in filenames if name not in ignored)
-    digest = hashlib.sha256()
-    for path in sorted(files, key=lambda item: item.relative_to(base).as_posix()):
+    sorted_files = sorted(files, key=lambda item: item.relative_to(base).as_posix())
+
+    def _hash_one(path: Path) -> tuple[bytes, bytes] | None:
         if not path.is_file():
+            return None
+        rel = path.relative_to(base).as_posix().encode("utf-8") + b"\0"
+        # A file this process may not read still names a slot in the tree:
+        # contribute a fixed marker (oracle_digest's rule) instead of
+        # aborting the whole fingerprint with PermissionError.
+        try:
+            return rel, hashlib.sha256(path.read_bytes()).digest()
+        except OSError:
+            return rel, b"unreadable-file-v1"
+
+    digest = hashlib.sha256()
+    if len(sorted_files) > 32:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            hashed = list(pool.map(_hash_one, sorted_files))
+    else:
+        hashed = [_hash_one(p) for p in sorted_files]
+    for item in hashed:
+        if item is None:
             continue
-        digest.update(path.relative_to(base).as_posix().encode("utf-8") + b"\0")
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
+        digest.update(item[0])
+        digest.update(item[1])
     return digest.hexdigest()
 
 
@@ -276,8 +407,124 @@ def _without_locks(ignore):
     return wrapped
 
 
+def _fast_copy_saipen_dir(canonical: Path, target: Path, counts: dict | None,
+                          *, evidence_keep=None) -> bool:
+    """Copy a large `.saipen/` tree on Windows via multi-threaded `robocopy`.
+
+    Uses the exact same exclusions as `_without_locks(_ignore_copy)` (skips
+    `__pycache__`, `*.pyc`, session-local caches, and `locks/*.lock`) while
+    keeping every canonical file and memory subtree intact. Falls back cleanly
+    to `False` (triggering `shutil.copytree`) on any non-Windows platform,
+    missing binary, or error (`rc >= 8`).
+    """
+    if os.name != "nt":
+        return False
+    robo = shutil.which("robocopy")
+    if not robo:
+        return False
+    locks_dir = canonical / "locks"
+    cmd = [
+        robo,
+        str(canonical),
+        str(target),
+        "/E",
+        "/SL",
+        "/MT:8",
+        "/XD",
+        "__pycache__",
+        ".workbuddy-ai",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+    ]
+    if locks_dir.is_dir():
+        cmd.append(str(locks_dir))
+    if evidence_keep is not None and (canonical / "evidence").is_dir():
+        # T-2377: the archive is copied selectively below, never in bulk.
+        cmd.extend(["/XD", str(canonical / "evidence")])
+    cmd.extend([
+        "/XF",
+        "*.pyc",
+        "/NFL",
+        "/NDL",
+        "/NJH",
+        "/NJS",
+        "/NC",
+        "/NS",
+        "/NP",
+        "/R:2",
+        "/W:1",
+    ])
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=_ROBOCOPY_TIMEOUT_S,
+            check=False,
+        )
+        if not (0 <= proc.returncode < 8 and target.is_dir()):
+            if target.exists():
+                reclaim(target)
+            return False
+        if locks_dir.is_dir():
+            dst_locks = target / "locks"
+            dst_locks.mkdir(parents=True, exist_ok=True)
+            with os.scandir(locks_dir) as it:
+                for entry in it:
+                    if entry.name.endswith(".lock") or entry.name.endswith(".pyc"):
+                        continue
+                    if entry.name == "__pycache__":
+                        continue
+                    dst = dst_locks / entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        shutil.copytree(entry.path, dst, symlinks=True)
+                    elif entry.is_file(follow_symlinks=False):
+                        shutil.copy2(entry.path, dst)
+        if evidence_keep is not None:
+            kept = canonical / "evidence"
+            if kept.is_dir():
+                destination = target / "evidence"
+                destination.mkdir(parents=True, exist_ok=True)
+                ignored = shutil.ignore_patterns("__pycache__", "*.pyc")
+                for name in sorted(evidence_keep):
+                    source_entry = kept / name
+                    if not source_entry.exists():
+                        continue
+                    target_entry = destination / name
+                    if target_entry.exists():
+                        continue
+                    if source_entry.is_dir():
+                        shutil.copytree(source_entry, target_entry, symlinks=True,
+                                        ignore=ignored)
+                    elif source_entry.is_file():
+                        shutil.copy2(source_entry, target_entry)
+        if counts is not None:
+            stack = [str(target)]
+            files = 0
+            total_bytes = 0
+            while stack:
+                cur = stack.pop()
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            files += 1
+                            with contextlib.suppress(OSError):
+                                total_bytes += entry.stat(follow_symlinks=False).st_size
+            counts["files"] += files
+            counts["bytes"] += total_bytes
+        return True
+    except (OSError, subprocess.SubprocessError):
+        if target.exists():
+            reclaim(target)
+        return False
+
+
 def _copy_saipen_once(source: Path, target: Path, ignore, *, lock: bool,
-                      allowed=None, counts: dict | None = None) -> bool:
+                      allowed=None, evidence_keep=None,
+                      counts: dict | None = None) -> bool:
     """Copy ``source/.saipen`` to ``target``; True when no checkpoint landed meanwhile.
 
     The checkpoint files are compared before and after, so an optimistic copy
@@ -306,28 +553,40 @@ def _copy_saipen_once(source: Path, target: Path, ignore, *, lock: bool,
     try:
         canonical = source / ".saipen"
         inner = ignore
-        if allowed is not None:
-            inner = _only_saipen_subtrees(canonical, allowed, ignore)
+        if allowed is not None or evidence_keep is not None:
+            inner = _only_saipen_subtrees(canonical, allowed, ignore,
+                                          evidence_keep=evidence_keep)
         before = _checkpoint_stamp(canonical)
+        from . import test_runner as _tr
 
-        def counting(target_counts=counts):
-            def copy_function(source_file, destination_file):
-                with contextlib.suppress(OSError):
-                    target_counts["bytes"] += os.path.getsize(source_file)
-                target_counts["files"] += 1
-                shutil.copy2(source_file, destination_file)
+        used_fast = False
+        if (
+            os.name == "nt"
+            and allowed is None
+            and ignore is _tr._ignore_copy
+            and (canonical / "evidence").is_dir()
+        ):
+            used_fast = _fast_copy_saipen_dir(canonical, target, counts,
+                                              evidence_keep=evidence_keep)
+        if not used_fast:
+            def counting(target_counts=counts):
+                def copy_function(source_file, destination_file):
+                    with contextlib.suppress(OSError):
+                        target_counts["bytes"] += os.path.getsize(source_file)
+                    target_counts["files"] += 1
+                    shutil.copy2(source_file, destination_file)
 
-            return copy_function if target_counts is not None else shutil.copy2
+                return copy_function if target_counts is not None else shutil.copy2
 
-        shutil.copytree(canonical, target, symlinks=True, ignore=_without_locks(inner),
-                        copy_function=counting())
+            shutil.copytree(canonical, target, symlinks=True, ignore=_without_locks(inner),
+                            copy_function=counting())
         return held or _checkpoint_stamp(canonical) == before
     finally:
         if held:
             writer.release()
 
 
-def _only_saipen_subtrees(canonical: Path, allowed, ignore):
+def _only_saipen_subtrees(canonical: Path, allowed, ignore, *, evidence_keep=None):
     """Keep only the DECLARED child DIRECTORIES of `.saipen`; files always stay.
 
     T-1889. The top-level canonical files are never filtered: project
@@ -335,21 +594,30 @@ def _only_saipen_subtrees(canonical: Path, allowed, ignore):
     parse would test a different subject than the one the record names. Only
     the heavy subtree (evidence, recovery, kitchen, ...) is optional, and only
     when the manifest entry names it.
+
+    ``allowed=None`` keeps every top-level child. ``evidence_keep`` (T-2377)
+    narrows INSIDE `.saipen/evidence`: only the named files/directories are
+    copied, because the immutable archive is history rather than family input.
     """
-    allowed = frozenset(allowed)
+    allowed = None if allowed is None else frozenset(allowed)
+    evidence_dir = canonical / "evidence"
     children = {entry.name for entry in canonical.iterdir() if entry.is_dir()}
 
     def wrapped(directory: str, names: list[str]) -> set[str]:
         ignored = set(ignore(directory, names))
-        if Path(directory) == canonical:
+        here = Path(directory)
+        if here == canonical and allowed is not None:
             ignored.update(name for name in names
                            if name in children and name not in allowed)
+        if evidence_keep is not None and here == evidence_dir:
+            ignored.update(name for name in names if name not in evidence_keep)
         return ignored
 
     return wrapped
 
 
-def copy_tree_consistent(source: Path, sandbox: Path, ignore, *, scope=None) -> dict:
+def copy_tree_consistent(source: Path, sandbox: Path, ignore, *, scope=None,
+                         evidence_keep=None) -> dict:
     """``shutil.copytree`` whose ``.saipen`` part is ONE checkpoint (T-1479).
 
     A checkpoint written while the tree is being copied left the sandbox with
@@ -367,6 +635,7 @@ def copy_tree_consistent(source: Path, sandbox: Path, ignore, *, scope=None) -> 
     different subject than the record describes.
     """
     from .sandbox_scope import FULL, copy_plan
+    from .test_runner import load_subject_scope, non_subject_top_level
 
     if scope is not None and scope.get("mode") == FULL:
         scope = None
@@ -375,9 +644,18 @@ def copy_tree_consistent(source: Path, sandbox: Path, ignore, *, scope=None) -> 
     if scope is not None:
         trees, saipen_children = copy_plan(scope)
         extra_top = frozenset() if trees is None else trees
+    # T-2377: the evidence policy is a FAMILY-shard decision, passed by its
+    # call site; every other copier keeps the legacy whole-archive behaviour.
+
+    # T-2246: one declaration for the digest and the copy. `ignore` may be any
+    # caller's callable, so the scope is applied here rather than inside it.
+    declared_scope = load_subject_scope(source)
 
     def ignore_top_saipen(directory: str, names: list[str]) -> set[str]:
         ignored = set(ignore(directory, names))
+        if declared_scope.root is not None:
+            here = Path(directory) if directory else source
+            ignored |= {name for name in names if declared_scope.excludes(here / name)}
         if Path(directory) == source:
             if ".saipen" in names:
                 ignored.add(".saipen")
@@ -388,6 +666,10 @@ def copy_tree_consistent(source: Path, sandbox: Path, ignore, *, scope=None) -> 
                 ignored |= {name for name in names
                             if name in FINGERPRINT_EXCLUDED and name not in extra_top}
             ignored |= set(FAMILY_INPUT_EXCLUDED) & set(names)
+            # T-1521: the SAME membership authority the fingerprint uses, so
+            # the copy can never contain bytes the record refuses to attest,
+            # nor attest bytes the copy never carried.
+            ignored |= non_subject_top_level(names)
         return ignored
 
     began = time.monotonic()
@@ -399,11 +681,110 @@ def copy_tree_consistent(source: Path, sandbox: Path, ignore, *, scope=None) -> 
         subject_counts["files"] += 1
         shutil.copy2(source_file, target_file)
 
-    shutil.copytree(source, sandbox, symlinks=True, ignore=ignore_top_saipen,
-                    copy_function=counted_copy)
+    from .test_runner import _SESSION_LOCAL, _ignore_copy as _canonical_ignore_copy
+
+    used_fast_subject = False
+    _scope_robocopy_ok = (
+        declared_scope.root is None
+        or all(entry.endswith("/") for entry in declared_scope.path_entries)
+    )
+    if (
+        os.name == "nt"
+        and ignore is _canonical_ignore_copy
+        and _scope_robocopy_ok
+    ):
+        robo = shutil.which("robocopy")
+        if robo:
+            try:
+                top_entries = list(source.iterdir())
+                top_names = [entry.name for entry in top_entries]
+                top_ignored = {".saipen"} | (set(FAMILY_INPUT_EXCLUDED) & set(top_names))
+                top_ignored |= non_subject_top_level(top_names)
+                if extra_top is not None:
+                    top_ignored |= {
+                        name
+                        for name in top_names
+                        if name in FINGERPRINT_EXCLUDED and name not in extra_top
+                    }
+                xd_args = [
+                    "__pycache__",
+                    *sorted(_SESSION_LOCAL),
+                    *sorted(declared_scope.directory_names),
+                ]
+                for rel_dir in declared_scope.path_entries:
+                    xd_args.append(str(source / rel_dir.rstrip("/")))
+                xf_args = ["*.pyc"]
+                for entry in top_entries:
+                    if entry.name in top_ignored:
+                        if entry.is_dir():
+                            xd_args.append(str(entry))
+                        else:
+                            xf_args.append(str(entry))
+                cmd = [
+                    robo,
+                    str(source),
+                    str(sandbox),
+                    "/E",
+                    "/SL",
+                    "/XJ",
+                    "/MT:16",
+                    "/XD",
+                    *xd_args,
+                    "/XF",
+                    *xf_args,
+                    "/NFL",
+                    "/NDL",
+                    "/NJH",
+                    "/NJS",
+                    "/NC",
+                    "/NS",
+                    "/NP",
+                    "/R:2",
+                    "/W:1",
+                ]
+                proc = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=_ROBOCOPY_TIMEOUT_S,
+                    check=False,
+                )
+                if 0 <= proc.returncode < 8 and sandbox.is_dir():
+                    stack = [str(sandbox)]
+                    f_cnt = 0
+                    b_cnt = 0
+                    while stack:
+                        cur = stack.pop()
+                        try:
+                            with os.scandir(cur) as it:
+                                for ent in it:
+                                    if ent.is_dir(follow_symlinks=False):
+                                        stack.append(ent.path)
+                                    elif ent.is_file(follow_symlinks=False):
+                                        f_cnt += 1
+                                        with contextlib.suppress(OSError):
+                                            b_cnt += ent.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            pass
+                    subject_counts["files"] = f_cnt
+                    subject_counts["bytes"] = b_cnt
+                    used_fast_subject = True
+                elif sandbox.exists():
+                    reclaim(sandbox)
+            except (OSError, subprocess.SubprocessError):
+                if sandbox.exists():
+                    reclaim(sandbox)
+
+    if not used_fast_subject:
+        shutil.copytree(source, sandbox, symlinks=True, ignore=ignore_top_saipen,
+                        copy_function=counted_copy)
     observed = {"subject_copy_s": round(time.monotonic() - began, 6),
                 "canonical_copy_s": 0.0, "canonical_copy_attempts": 0,
                 "trees": None if scope is None else sorted(scope["trees"]),
+                # T-2377: what inside `.saipen/evidence` the copy kept; None
+                # means the whole archive was copied (a DECLARED evidence scope).
+                "evidence_keep": (sorted(evidence_keep)
+                                  if evidence_keep is not None else None),
                 # T-2163 (Campaign XIII, Wave E): the resource bill of the
                 # copy itself -- what a zero-test preparation spent, measured
                 # per stage, so the next caller can reason about the
@@ -423,7 +804,9 @@ def copy_tree_consistent(source: Path, sandbox: Path, ignore, *, scope=None) -> 
         began = time.monotonic()
         counts = {"files": 0, "bytes": 0}
         consistent = _copy_saipen_once(source, staging, ignore, lock=attempt > 0,
-                                       allowed=saipen_children, counts=counts)
+                                       allowed=saipen_children,
+                                       evidence_keep=evidence_keep,
+                                       counts=counts)
         observed["canonical_copy_s"] += time.monotonic() - began
         observed["canonical_copy_attempts"] += 1
         # A torn attempt's bytes were still written: the cost was paid.
@@ -444,6 +827,196 @@ def copy_tree_consistent(source: Path, sandbox: Path, ignore, *, scope=None) -> 
 #: the wall time (2254 s sequential at af93fd56). One job is the declared
 #: command itself, unchanged.
 DEFAULT_JOBS = max(1, min(6, (os.cpu_count() or 2) // 2))
+#: T-2192: reserve working TEMP headroom so concurrent shard sandboxes never
+#: drive the host temp volume to ENOSPC mid-run (e.g. a 4.4 GB `.saipen` copy
+#: cloned 6 times on a 30 GB disk plus in-test `.saipen` copies).
+MIN_TEMP_HEADROOM_BYTES = 4 * 1024**3
+_PER_FILE_CLUSTER_SLACK_BYTES = 2048
+
+
+def _host_sample(temp: Path) -> dict:
+    """Best-effort native counters. A missing measurement is never a zero."""
+    sample = {}
+    with contextlib.suppress(OSError):
+        sample["disk_free"] = shutil.disk_usage(temp).free
+    if os.name == "nt":
+        import ctypes as c
+
+        class Performance(c.Structure):
+            _fields_ = [("cb", c.c_uint32)] + [
+                (name, c.c_size_t) for name in (
+                    "commit", "limit", "peak", "total", "available", "cache",
+                    "kernel", "paged", "nonpaged", "page_size")
+            ] + [(name, c.c_uint32) for name in ("handles", "processes", "threads")]
+
+        with contextlib.suppress(OSError, AttributeError):
+            info = Performance()
+            if c.windll.psapi.GetPerformanceInfo(c.byref(info), c.sizeof(info)):
+                sample.update({k: getattr(info, k) * info.page_size for k in (
+                    "total", "available", "paged", "nonpaged", "limit", "commit")})
+            idle, kernel, user = c.c_uint64(), c.c_uint64(), c.c_uint64()
+            if c.windll.kernel32.GetSystemTimes(c.byref(idle), c.byref(kernel), c.byref(user)):
+                sample["cpu"] = (idle.value, kernel.value + user.value)
+    elif os.path.exists("/proc/meminfo"):
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                key, value = line.split(":", 1)
+                if key in ("MemTotal", "MemAvailable"):
+                    name = "total" if key == "MemTotal" else "available"
+                    sample[name] = int(value.split()[0]) * 1024
+            with open("/proc/stat") as stream:
+                ticks = [int(x) for x in stream.readline().split()[1:9]]
+            sample["cpu"] = (ticks[3], sum(ticks))
+    return sample
+
+
+def _resource_slots(now: dict, previous: dict, jobs: int, active: int, progress: bool) -> int:
+    """Throttle parallelism, keeping the partition and verdict unchanged."""
+    slots = jobs
+    for total, free in ((now.get("total"), now.get("available")),
+                        (now.get("limit"), now.get("limit", 0) - now.get("commit", 0))):
+        if total and free is not None:
+            if free < total * .03:
+                return 0
+            if free < total * .10:
+                slots = min(slots, max(1, int(jobs * (free / total - .03) / .07)))
+    if now.get("disk_free", MIN_TEMP_HEADROOM_BYTES) < MIN_TEMP_HEADROOM_BYTES:
+        slots = 1
+    # A growing pool is a warning, not a diagnosis of a driver leak.
+    if "paged" in previous and "paged" in now:
+        growth = sum(now[k] - previous[k] for k in ("paged", "nonpaged"))
+        if growth > now["total"] * .005:
+            slots = min(slots, max(1, active // 2))
+    if "cpu" in previous and "cpu" in now and active > 1 and not progress:
+        idle = now["cpu"][0] - previous["cpu"][0]
+        elapsed = now["cpu"][1] - previous["cpu"][1]
+        if elapsed > 0 and 0 <= idle < elapsed * .02:
+            slots = min(slots, max(1, active // 2))
+    return slots
+
+
+def _run_adaptive_shards(pool, execute, roots, metrics, timeout):
+    """Back off at safe test boundaries, retaining live processes and spools."""
+    from concurrent.futures import FIRST_COMPLETED, wait
+
+    pending = {}
+    results = [None] * len(roots)
+    paused = set()
+    previous = metrics["before"]
+    output = {}
+    launched = 0
+    deadline = time.monotonic() + timeout
+    try:
+        while pending or launched < len(roots):
+            sample = _host_sample(roots[0])
+            sizes = {}
+            for index in pending.values():
+                with contextlib.suppress(OSError):
+                    sizes[index] = (roots[index] / "spool" / "stderr").stat().st_size
+            active = sorted(pending.values())
+            sample["readers"] = sum(
+                bool((_owner_stamp(roots[i])[1] or {}).get("reader")) for i in active
+            )
+            sample["progress"] = sizes != output
+            slots = _resource_slots(sample, previous, len(roots), sample["readers"],
+                                    sample["progress"])
+            output, previous = sizes, sample
+            metrics["samples"] += 1
+            if sample["readers"] >= metrics.get("during", {}).get("readers", 0):
+                metrics["during"] = sample
+            if slots < metrics["min_slots"]:
+                metrics.update(min_slots=slots, pressure=sample)
+            hold = set(active[slots:])
+            for index in hold - paused:
+                # Exclusive creation avoids following a planted sandbox link.
+                (roots[index] / "pause").touch(exist_ok=False)
+                paused.add(index)
+            for index in paused - hold:
+                (roots[index] / "pause").unlink(missing_ok=True)
+                paused.remove(index)
+            while launched < len(roots) and len(pending) < slots:
+                pending[pool.submit(execute, launched)] = launched
+                launched += 1
+            if not pending:
+                if time.monotonic() >= deadline:
+                    # Preserve every completed result. Explicitly missing
+                    # partitions cannot satisfy membership or cleanup proof.
+                    for index in range(launched, len(roots)):
+                        results[index] = {"status": "TIMEOUT", "membership_required": True,
+                                          "stderr": "CORE_UNIT_RESOURCE_PRESSURE: never started"}
+                    break
+                time.sleep(2)
+                continue
+            done, _ = wait(pending, timeout=2, return_when=FIRST_COMPLETED)
+            for future in done:
+                results[pending.pop(future)] = future.result()
+    finally:
+        for index in paused:
+            (roots[index] / "pause").unlink(missing_ok=True)
+    return results
+
+
+def _measured_shard_disk_bytes(root: Path) -> int | None:
+    """Estimated on-disk bytes for ONE full sandbox copy from recent `copy_metrics`."""
+    record_dir = Path(root) / RECORD_DIR_REL
+    if not record_dir.is_dir():
+        return None
+    try:
+        candidates = sorted(
+            record_dir.glob("*.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return None
+    for path in candidates[:5]:
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        cm = doc.get("copy_metrics") if isinstance(doc, dict) else None
+        if not isinstance(cm, dict):
+            continue
+        logical = int(cm.get("subject_bytes") or 0) + int(cm.get("canonical_bytes") or 0)
+        files = int(cm.get("subject_files") or 0) + int(cm.get("canonical_files") or 0)
+        if logical > 0:
+            return logical + max(0, files) * _PER_FILE_CLUSTER_SLACK_BYTES
+    return None
+
+
+def jobs_for_temp_space(
+    root: Path | str,
+    requested: int,
+    *,
+    temp_dir: Path | str | None = None,
+    shard_bytes: int | None = None,
+    min_free_bytes: int = MIN_TEMP_HEADROOM_BYTES,
+) -> int:
+    """Bound default shard concurrency to available TEMP disk headroom (T-2192).
+
+    Reads the last measured `copy_metrics` record in O(1) time (never walks the
+    tree). Reserves at least `max(min_free_bytes, 2 * per_shard)` bytes for
+    in-test temp copies and OS stability. Returns `requested` unchanged when no
+    measurement exists or the temp volume cannot be queried.
+    """
+    req = max(1, int(requested))
+    if req <= 1:
+        return 1
+    target = Path(temp_dir) if temp_dir is not None else sandbox_temp_root()
+    try:
+        free = shutil.disk_usage(target).free
+    except OSError:
+        return req
+    per_shard = shard_bytes if shard_bytes is not None else _measured_shard_disk_bytes(Path(root))
+    if not per_shard or int(per_shard) <= 0:
+        return req
+    per_shard_i = int(per_shard)
+    headroom = max(int(min_free_bytes), 2 * per_shard_i)
+    available = free - headroom
+    if available <= 0:
+        return 1
+    fit = max(1, int(available // per_shard_i))
+    return max(1, min(req, fit))
 #: The stdlib-only shard runner. Like this module it is the harness, not the
 #: subject: it runs from the engine, so any project declaring the family shards.
 SHARD_RUNNER = Path(__file__).resolve().with_name("core_unit_shard.py")
@@ -541,6 +1114,10 @@ def _run_whole(sandbox: Path, declared_family, spool: Path) -> dict:
         "status": report["status"],
         "exit_code": report.get("exit_code"),
         "processes_leaked": report.get("processes_leaked") or [],
+        "processes_observed_at_close": report.get("processes_observed_at_close") or [],
+        "process_cleanup_measured": report.get("process_cleanup_measured") is True,
+        "process_cleanup_clean": report.get("process_cleanup_clean") is True,
+        "process_cleanup_verified": report.get("process_cleanup_verified") is True,
         "duration_s": report.get("duration_s"),
         "process_create_s": report.get("process_create_s"),
         **parse_output(text),
@@ -556,7 +1133,7 @@ def _run_shard(sandbox: Path, declared_family, shape: tuple, spec: dict, work: P
     spool = work / "spool"
     spool.mkdir()
     spec_path = work / "spec.json"
-    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    spec_path.write_text(json.dumps({**spec, "adaptive": True}), encoding="utf-8")
     manifest_path = work / "manifest.json"
     command = (
         declared_family.command[0],
@@ -582,6 +1159,10 @@ def _run_shard(sandbox: Path, declared_family, shape: tuple, spec: dict, work: P
         "status": report["status"],
         "exit_code": report.get("exit_code"),
         "processes_leaked": report.get("processes_leaked") or [],
+        "processes_observed_at_close": report.get("processes_observed_at_close") or [],
+        "process_cleanup_measured": report.get("process_cleanup_measured") is True,
+        "process_cleanup_clean": report.get("process_cleanup_clean") is True,
+        "process_cleanup_verified": report.get("process_cleanup_verified") is True,
         **parse_output(text),
         "sections": red_sections(text),
         "stdout": report.get("stdout") or "",
@@ -590,6 +1171,33 @@ def _run_shard(sandbox: Path, declared_family, shape: tuple, spec: dict, work: P
         "membership_required": True,
         "duration_s": round(time.monotonic() - began, 1),
     }
+
+
+def _admission_probe(
+    sandbox: Path, declared_family, shape: tuple, baseline_red, work: Path
+) -> dict | None:
+    """Discovery-only admission for the whole (single-process) run.
+
+    The sharded path reuses each shard's own discovery, so it pays nothing
+    extra. A whole run has no such reuse point: it would discover and execute
+    in one process, which is exactly how a 1536 s run once ended on an import
+    error. This one bounded probe buys the same early refusal at the cost of
+    one discovery -- never a second full family.
+    """
+    if shape is None or baseline_red is None:
+        return None
+    work.mkdir(parents=True, exist_ok=True)
+    spec = {
+        "exclude": [],
+        "admission": {"baseline_red": list(baseline_red)},
+        "admission_only": True,
+    }
+    probe = _run_shard(sandbox, declared_family, shape, spec, work)
+    admission = (probe.get("manifest") or {}).get("admission")
+    if isinstance(admission, dict):
+        return admission
+    return {"checked": False, "ok": True,
+            "detail": "admission probe produced no manifest; the run itself is unchanged"}
 
 
 def _empty_partition_member(shard: dict, proof) -> bool:
@@ -665,6 +1273,48 @@ def merge_shards(shards: list[dict]) -> dict:
                 partition_error = "shards duplicate, omit or misidentify required test occurrences"
             else:
                 membership_proof = {"inventory_sha256": digests[0], "occurrences": size}
+    # SRC-471:R007: "Ran N" smaller than the discovered family is a fact to
+    # name, not to infer. A shard that reports its execution accounting must
+    # prove executed + unexecuted == selected, and the merged record carries
+    # the exact ids the runner never started (class-level SkipTest is the
+    # known cause). A shard without the accounting is a legacy record: its
+    # arithmetic stays as it was, and it never borrows another shard's ids.
+    unexecuted_occurrences: list[str] = []
+    accounted = [
+        isinstance(manifest.get("unexecuted"), list) and type(manifest.get("executed")) is int
+        for manifest in manifests
+    ]
+    if any(accounted):
+        if not all(accounted):
+            if partition_error is None:
+                partition_error = "shards disagree about their execution accounting"
+        else:
+            for index, (shard, manifest) in enumerate(zip(shards, manifests)):
+                unexecuted = manifest["unexecuted"]
+                executed = manifest["executed"]
+                if any(not isinstance(item, str) or not item for item in unexecuted):
+                    partition_error = (
+                        f"shard {index} did not report its unexecuted occurrences readably"
+                    )
+                    break
+                if shard.get("ran") != executed:
+                    partition_error = (
+                        f"shard {index} accounts {executed} executed occurrences but "
+                        f"its runner counted {shard.get('ran')!r}"
+                    )
+                    break
+                if manifest.get("selected") != executed + len(unexecuted):
+                    partition_error = (
+                        f"shard {index} accounts {executed} executed + "
+                        f"{len(unexecuted)} unexecuted against "
+                        f"{manifest.get('selected')!r} selected occurrences"
+                    )
+                    break
+                unexecuted_occurrences.extend(unexecuted)
+            if partition_error is None and membership_proof is not None:
+                membership_proof = {
+                    **membership_proof, "unexecuted": unexecuted_occurrences,
+                }
     empty = [index for index, shard in enumerate(shards)
              if _empty_partition_member(shard, membership_proof)]
     # Keep each worker's raw status/exit/count below. Only a proved empty
@@ -679,6 +1329,31 @@ def merge_shards(shards: list[dict]) -> dict:
     exit_code = None if status == "TIMEOUT" or None in exits else next(
         (code for code in exits if code != 0), 0
     )
+    # T-2243 Campaign XXXII: each shard imported every module during its own
+    # discovery already. The admission verdict is therefore free data, not a
+    # second discovery: a loader identity outside the baseline refuses the
+    # family before any test executes.
+    admissions = [manifest.get("admission") for manifest in manifests
+                  if isinstance(manifest.get("admission"), dict)]
+    admission = None
+    if admissions:
+        new_errors = sorted({item for entry in admissions
+                             for item in entry.get("new_loader_errors") or []})
+        admission = {
+            "checked": True,
+            "ok": not new_errors,
+            "new_loader_errors": new_errors,
+            "loader_errors": sorted({item for entry in admissions
+                                     for item in entry.get("loader_errors") or []}),
+            "checked_shards": len(admissions),
+            "discovery_reused": True,
+            "overhead_s": round(sum(float(entry.get("checked_s") or 0)
+                                    for entry in admissions), 6),
+        }
+        if new_errors:
+            # The aggregate status names the refusal, not a product failure:
+            # the shards stopped at discovery and executed nothing.
+            status = VERDICT_ADMISSION_FAILED
     return {
         "status": status,
         "exit_code": exit_code,
@@ -688,14 +1363,34 @@ def merge_shards(shards: list[dict]) -> dict:
         "unparsed": sum(int(shard.get("unparsed") or 0) for shard in shards),
         "tallied": sum(tallies) if None not in tallies else None,
         "sections": sections,
+        "admission": admission,
         "stdout": "\n".join(shard.get("stdout") or "" for shard in shards)[-8000:],
         "stderr": "\n".join(shard.get("stderr") or "" for shard in shards)[-8000:],
         "processes_leaked": sorted({pid for shard in shards
                                     for pid in shard.get("processes_leaked") or []}),
+        "processes_observed_at_close": sorted({
+            pid for shard in shards
+            for pid in shard.get("processes_observed_at_close") or []
+        }),
+        "process_cleanup_measured": all(
+            shard.get("process_cleanup_measured") is True for shard in shards
+        ),
+        "process_cleanup_clean": all(
+            shard.get("process_cleanup_clean") is True for shard in shards
+        ),
+        "process_cleanup_verified": all(
+            shard.get("process_cleanup_verified") is True for shard in shards
+        ),
         "discovered": next(iter(discovered)) if len(discovered) == 1 else None,
         "partition_error": partition_error,
         "membership_required": membership_required,
         "membership_proof": membership_proof,
+        "execution_accounted": bool(accounted) and all(accounted) and partition_error is None,
+        "unexecuted": (
+            unexecuted_occurrences
+            if bool(accounted) and all(accounted) and partition_error is None
+            else None
+        ),
         "empty_shards": empty,
         "discovery_process_s": (
             round(sum(float(manifest["discovery_s"]) for manifest in manifests), 6)
@@ -716,8 +1411,15 @@ def merge_shards(shards: list[dict]) -> dict:
                 "duration_s": shard.get("duration_s"),
                 "inventory_sha256": manifest.get("inventory_sha256"),
                 "selected_indices": manifest.get("selected_indices"),
+                "executed": manifest.get("executed"),
+                "unexecuted": manifest.get("unexecuted"),
                 "discovery_s": manifest.get("discovery_s"),
+                "paused_s": manifest.get("paused_s", 0),
                 "processes_leaked": shard.get("processes_leaked") or [],
+                "processes_observed_at_close": shard.get("processes_observed_at_close") or [],
+                "process_cleanup_measured": shard.get("process_cleanup_measured") is True,
+                "process_cleanup_clean": shard.get("process_cleanup_clean") is True,
+                "process_cleanup_verified": shard.get("process_cleanup_verified") is True,
             }
             for shard, manifest in zip(shards, manifests)
         ],
@@ -854,7 +1556,7 @@ def new_sandbox_root(project: Path | str | None = None) -> Path:
     it: the temp root is shared by every project on the machine, and a run in
     another tree has no business reclaiming this one's sandboxes (T-1823).
     """
-    root = Path(tempfile.mkdtemp(prefix=SANDBOX_PREFIX)).resolve()
+    root = Path(tempfile.mkdtemp(prefix=SANDBOX_PREFIX, dir=sandbox_temp_root())).resolve()
     stamp = {"pid": os.getpid(), "created": time.time(), "spawn_phase": "COPYING"}
     if project is not None:
         stamp["project"] = str(Path(project).resolve())
@@ -954,7 +1656,7 @@ def sweep_stale_sandboxes(
     sweep (no ``project``), which is exactly the pre-T-1505 behaviour.
     """
     base = (Path(temp_root).resolve() if temp_root is not None
-            else Path(tempfile.gettempdir()).resolve())
+            else sandbox_temp_root())
     mine = str(Path(project).resolve()) if project is not None else None
     now = time.time() if now is None else now
     reclaimed: list[str] = []
@@ -1011,6 +1713,59 @@ def sweep_stale_sandboxes(
     return reclaimed
 
 
+#: Minimum file count before Windows shard cloning uses native multi-threaded
+#: `robocopy /MT` instead of Python `shutil.copytree` (avoids process startup
+#: overhead on tiny fixtures while delivering ~4.5x speedup on large trees).
+_ROBOCOPY_MIN_FILES = 500
+_ROBOCOPY_TIMEOUT_S = 600
+
+
+def _copy_shard_tree(source: Path, target: Path, *, total_files: int = 0) -> None:
+    """Clone an already-filtered snapshot directory to a sibling shard sandbox.
+
+    On Windows with large trees, `robocopy /E /SL /MT:8` copies without the
+    Python GIL / per-file `copystat` bottleneck (~4.5x measured speedup). Any
+    non-success status (`rc >= 8`), timeout, or missing binary cleans the
+    partial destination and falls back to `shutil.copytree(..., symlinks=True)`.
+    The caller still verifies every shard cryptographically via
+    `tree_fingerprint(target) == tested`.
+    """
+    if os.name == "nt" and total_files >= _ROBOCOPY_MIN_FILES:
+        robo = shutil.which("robocopy")
+        if robo:
+            try:
+                proc = subprocess.run(
+                    [
+                        robo,
+                        str(source),
+                        str(target),
+                        "/E",
+                        "/SL",
+                        "/MT:8",
+                        "/NFL",
+                        "/NDL",
+                        "/NJH",
+                        "/NJS",
+                        "/NC",
+                        "/NS",
+                        "/NP",
+                        "/R:2",
+                        "/W:1",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=_ROBOCOPY_TIMEOUT_S,
+                    check=False,
+                )
+                if 0 <= proc.returncode < 8 and target.is_dir():
+                    return
+            except (OSError, subprocess.SubprocessError):
+                pass
+            if target.exists():
+                reclaim(target)
+    shutil.copytree(source, target, symlinks=True)
+
+
 def run_family(root: Path | str, *, timeout: int | None = None, jobs: int = 1) -> dict:
     """Run the declared family in a disposable copy; parse the COMPLETE output.
 
@@ -1023,12 +1778,14 @@ def run_family(root: Path | str, *, timeout: int | None = None, jobs: int = 1) -
 
     from .test_runner import _ignore_copy
 
-    if os.name == "nt":
-        for var in ("TEMP", "TMP"):
-            val = os.environ.get(var)
-            if val:
-                with contextlib.suppress(OSError):
-                    os.environ[var] = str(Path(val).resolve())
+    # T-2213 residual: this function must NOT rewrite the process environment.
+    # TEMP/TMP normalization for children belongs to ONE owner,
+    # `test_runner.family_environment`, which resolves the values in its own
+    # copy; `verification_cache.capture()` reads that same env, so the recorded
+    # identity already depends on the canonical spelling. Sandbox placement
+    # resolves its own candidates in `sandbox_temp_root()`. A parent rewrite
+    # therefore bought nothing and changed what every later in-process temp
+    # consumer saw (and what a separate-process evaluator computed).
     source = Path(root).resolve()
     declared_family = family()
     if timeout is not None:
@@ -1036,7 +1793,18 @@ def run_family(root: Path | str, *, timeout: int | None = None, jobs: int = 1) -
             declared_family.name, declared_family.command, timeout,
             environment_tools=declared_family.environment_tools,
         )
-    shape = shardable(declared_family.command) if int(jobs) > 1 else None
+    shape = shardable(declared_family.command)
+    # T-2243 Campaign XXXII: the baseline is the explicit inherited-loader
+    # evidence. A module that failed to import in the baseline stays a red the
+    # family tolerates; the same failure outside it is an admission defect and
+    # must never cost a full execution to discover. No baseline, no admission
+    # claim: inventing an empty baseline would refuse every inherited loader.
+    baseline_data, baseline_error = load_baseline(source)
+    admission_baseline = (
+        list(baseline_data.get("red") or ())
+        if baseline_error is None and isinstance(baseline_data, dict)
+        else None
+    )
     from .verification_cache import capture
 
     mark = time.monotonic()
@@ -1045,20 +1813,39 @@ def run_family(root: Path | str, *, timeout: int | None = None, jobs: int = 1) -
     # No sandbox past the module count: `plan_shards` drops a shard that drew
     # no module, and a sandbox with no shard to run is a copy of the tree
     # paid for nothing.
-    count = max(1, min(int(jobs), len(_modules(source, *shape)))) if shape else 1
+    count = max(1, min(int(jobs), len(_modules(source, *shape)))) if shape and int(jobs) > 1 else 1
     timings = {"shard_copy_wall_s": 0.0,
                "environment_identity_wall_s": round(identity_wall_s, 6)}
     mark = time.monotonic()
     swept = sweep_stale_sandboxes(project=source)
     timings["sweep_wall_s"] = round(time.monotonic() - mark, 6)
     tmps: list[Path] = []
+    temp = sandbox_temp_root()
+    resources = {"before": _host_sample(temp), "samples": 0, "min_slots": count}
+    initial = resources["before"]
+    slots = _resource_slots(initial, {}, count, 0, True)
+    while not slots:
+        resources.update(min_slots=0, pressure=initial)
+        if time.monotonic() - started >= declared_family.timeout:
+            raise OSError("CORE_UNIT_RESOURCE_PRESSURE: insufficient memory to start verification")
+        time.sleep(2)
+        initial = _host_sample(temp)
+        slots = _resource_slots(initial, {}, count, 0, True)
+    resources["min_slots"] = min(resources["min_slots"], slots)
     try:
         # Each shard lives where the sequential run lives -- its own
         # `saipen-core-unit-*/project` -- so no test sees a longer path.
         tmps = [new_sandbox_root(source) for _ in range(count)]
         sandboxes = [tmp / "project" for tmp in tmps]
         mark = time.monotonic()
-        copy_metrics = copy_tree_consistent(source, sandboxes[0], _ignore_copy)
+        # T-2377: a family shard copies only the declared evidence entries. The
+        # manifest is data (tools/sandbox_scope.json), read inside the copy so
+        # an unreadable policy refuses the run instead of silently widening it.
+        from .sandbox_scope import family_evidence_keep
+
+        copy_metrics = copy_tree_consistent(
+            source, sandboxes[0], _ignore_copy,
+            evidence_keep=family_evidence_keep(source))
         timings["copy_wall_s"] = round(time.monotonic() - mark, 6)
         # The subject is what was copied, fingerprinted where it was tested:
         # a write to the real tree after this line changes nothing here.
@@ -1066,16 +1853,48 @@ def run_family(root: Path | str, *, timeout: int | None = None, jobs: int = 1) -
         tested = tree_fingerprint(sandboxes[0])
         timings["hash_wall_s"] = round(time.monotonic() - mark, 6)
         if count == 1:
-            spool = tmps[0] / "spool"
-            spool.mkdir()
-            mark = time.monotonic()
-            run = _run_whole(sandboxes[0], declared_family, spool)
-            timings["execution_wall_s"] = round(time.monotonic() - mark, 6)
+            admission = _admission_probe(
+                sandboxes[0], declared_family, shape, admission_baseline, tmps[0],
+            )
+            if isinstance(admission, dict) and admission.get("ok") is False:
+                # No test was executed: the discovery that would have run the
+                # family already found the import defect. The record this
+                # produces is a witness, never a product verdict.
+                run = {
+                    "status": VERDICT_ADMISSION_FAILED,
+                    "exit_code": 3,
+                    "ran": None,
+                    "red": [],
+                    "headers": 0,
+                    "unparsed": 0,
+                    "tallied": None,
+                    "sections": {},
+                    "stdout": "",
+                    "stderr": "",
+                    "admission": admission,
+                }
+            else:
+                spool = tmps[0] / "whole-spool"
+                spool.mkdir()
+                mark = time.monotonic()
+                run = _run_whole(sandboxes[0], declared_family, spool)
+                timings["execution_wall_s"] = round(time.monotonic() - mark, 6)
+                if isinstance(admission, dict):
+                    run["admission"] = admission
         else:
             mark = time.monotonic()
-            with ThreadPoolExecutor(max_workers=count) as pool:
-                list(pool.map(lambda target: shutil.copytree(sandboxes[0], target, symlinks=True),
-                              sandboxes[1:]))
+            total_files = int(copy_metrics.get("subject_files") or 0) + int(
+                copy_metrics.get("canonical_files") or 0
+            )
+            with ThreadPoolExecutor(max_workers=slots) as pool:
+                list(
+                    pool.map(
+                        lambda target: _copy_shard_tree(
+                            sandboxes[0], target, total_files=total_files
+                        ),
+                        sandboxes[1:],
+                    )
+                )
                 copies = list(pool.map(tree_fingerprint, sandboxes[1:]))
             timings["shard_copy_wall_s"] = round(time.monotonic() - mark, 6)
             if any(item != tested for item in copies):
@@ -1083,21 +1902,30 @@ def run_family(root: Path | str, *, timeout: int | None = None, jobs: int = 1) -
             plan = plan_shards(_modules(sandboxes[0], *shape), load_durations(source), count)
             # Shard 0 is the catch-all: every module no other shard names.
             named = sorted({name for shard in plan[1:] for name in shard})
-            specs = [{"exclude": named}, *({"include": shard} for shard in plan[1:])]
+            admission_spec = (
+                {"admission": {"baseline_red": list(admission_baseline)}}
+                if admission_baseline is not None else {}
+            )
+            specs = [
+                {"exclude": named, **admission_spec},
+                *({"include": shard, **admission_spec} for shard in plan[1:]),
+            ]
             mark = time.monotonic()
             with ThreadPoolExecutor(max_workers=len(specs)) as pool:
-                shards = list(pool.map(
+                shards = _run_adaptive_shards(
+                    pool,
                     lambda index: _run_shard(
                         sandboxes[index], declared_family, shape, specs[index], tmps[index]
                     ),
-                    range(len(specs)),
-                ))
+                    tmps[:len(specs)], resources, declared_family.timeout,
+                )
             run = merge_shards(shards)
             timings["execution_wall_s"] = round(time.monotonic() - mark, 6)
     finally:
         mark = time.monotonic()
         leaked = reclaim_all(tmps)
         timings["cleanup_wall_s"] = round(time.monotonic() - mark, 6)
+        resources["after"] = _host_sample(temp)
     return {
         **run,
         "sandboxes_swept": swept,
@@ -1105,6 +1933,7 @@ def run_family(root: Path | str, *, timeout: int | None = None, jobs: int = 1) -
         "fingerprint": tested,
         "jobs": count,
         "timings_s": timings,
+        "host_resources": resources,
         "copy_metrics": copy_metrics,
         "verification_identity": verification_identity,
         "duration_s": round(time.monotonic() - started, 1),
@@ -1140,6 +1969,37 @@ def judge(run: dict, baseline_red) -> dict:
     inherited = set(baseline_red or [])
     new_red = sorted(red - inherited)
     fixed = sorted(inherited - red)
+    admission = run.get("admission")
+    if isinstance(admission, dict) and admission.get("checked") and admission.get("ok") is False:
+        # T-2243 Campaign XXXII: the discovery refused BEFORE execution, so no
+        # test ran and no product red exists. Typed separately from FAIL: an
+        # admission defect must not be triaged as a regression nor reused.
+        refused = list(admission.get("new_loader_errors") or [])
+        return {
+            "verdict": VERDICT_ADMISSION_FAILED,
+            "new_red": [],
+            "fixed": [],
+            "problems": [
+                "cheap admission refused the family before execution: "
+                + f"{len(refused)} test module(s) failed to import outside the baseline: "
+                + ", ".join(refused)
+            ],
+            "admission": admission,
+        }
+    infrastructure = run.get("infrastructure")
+    if isinstance(infrastructure, dict) and infrastructure.get("invalidated"):
+        # T-2243: the installed generation moved while this family ran, so its
+        # red set measures the machine, not the tree. Typed as infrastructure:
+        # never PASS, never reusable, and the product-shaped red is preserved
+        # only as untrusted evidence so a genuine regression is not erased.
+        return {
+            "verdict": VERDICT_INFRA_INVALIDATED,
+            "new_red": [],
+            "fixed": [],
+            "problems": [],
+            "untrusted_red": new_red,
+            "infrastructure": infrastructure,
+        }
     problems = _consistency(run)
     for index, shard in enumerate(run.get("shards") or []):
         if (run.get("ran") and not run.get("partition_error")
@@ -1230,13 +2090,18 @@ def write_record(root: Path | str, run: dict, fingerprint: str) -> dict:
         "red": run["red"],
         "red_sections": run.get("sections") or {},
         "processes_leaked": run.get("processes_leaked") or [],
+        "processes_observed_at_close": run.get("processes_observed_at_close") or [],
+        "process_cleanup_measured": run.get("process_cleanup_measured") is True,
+        "process_cleanup_clean": run.get("process_cleanup_clean") is True,
         # T-1472: how the one discovery was executed, and the proof that its
         # shards covered it. Absent for a whole (single-process) run.
         **{
             key: run[key]
             for key in ("jobs", "discovered", "partition_error", "shards", "module_durations_s",
-                        "timings_s", "copy_metrics", "membership_required", "membership_proof",
-                        "discovery_process_s")
+                        "timings_s", "copy_metrics", "host_resources",
+                        "membership_required", "membership_proof",
+                        "execution_accounted", "unexecuted",
+                        "discovery_process_s", "admission", "runtime_pinning")
             if run.get(key) is not None
         },
         **verdict,
@@ -1315,6 +2180,8 @@ DECISION_NEW_SOURCE = "NEW_SOURCE_VERIFICATION_REQUIRED"
 DECISION_NEW_BASELINE = "NEW_BASELINE_VERIFICATION_REQUIRED"
 DECISION_NEW_ENVIRONMENT = "NEW_ENVIRONMENT_VERIFICATION_REQUIRED"
 DECISION_TRIAGE = "PREVIOUS_FAILURE_REQUIRES_TRIAGE"
+DECISION_INFRASTRUCTURE_INVALIDATED = "INFRASTRUCTURE_INVALIDATED_VERIFICATION"
+DECISION_ADMISSION_FAILED = "ADMISSION_FAILED_REQUIRES_FIX"
 DECISION_EVALUATOR_MISMATCH = "EVALUATOR_ENVIRONMENT_MISMATCH"
 DECISION_INVALID = "INVALID_OR_CORRUPT_RECORD"
 
@@ -1432,6 +2299,28 @@ def preflight(
         report["reasons"] = [
             "the current baseline differs from the one this record was judged "
             "against -- fresh verification against the current baseline"
+        ]
+        return report
+    if newest.get("verdict") == VERDICT_INFRA_INVALIDATED:
+        # T-2243: this run measured an installed-generation swap, not the
+        # tree. Sending it to product triage would send an agent to debug
+        # files that were never at fault; a fresh run against a settled
+        # generation is the only honest next step.
+        report["decision"] = DECISION_INFRASTRUCTURE_INVALIDATED
+        report["reasons"] = [
+            "the newest record is an infrastructure invalidation (the installed "
+            "generation moved during the run); re-run the family on a settled "
+            "generation instead of triaging its untrusted red set"
+        ]
+        return report
+    if newest.get("verdict") == VERDICT_ADMISSION_FAILED:
+        # T-2243 Campaign XXXII: no test executed. The defect is a module that
+        # cannot import; triaging a red set would be triaging nothing.
+        report["decision"] = DECISION_ADMISSION_FAILED
+        report["reasons"] = [
+            "the newest record refused at cheap admission: one or more test "
+            "modules failed to import before execution; fix the import or add "
+            "the inherited loader identity to the baseline explicitly"
         ]
         return report
     if newest.get("verdict") != "PASS":
@@ -1570,6 +2459,8 @@ def _current_tree_family_record(root: Path | str) -> str | None:
             and record.get("family") == FAMILY_NAME
             and record.get("fingerprint") == fingerprint
             and record.get("baseline_sha256") == baseline_digest(base)
+            and record.get("verdict") not in (VERDICT_INFRA_INVALIDATED,
+                                              VERDICT_ADMISSION_FAILED)
             and full_scope_problem(record) is None
         ):
             return path.name
@@ -1715,8 +2606,8 @@ def main(argv: list[str] | None = None) -> int:
     evidence.add_argument(
         "--jobs",
         type=int,
-        default=DEFAULT_JOBS,
-        help="concurrent shards of the one discovery (1 = the declared command, whole)",
+        default=None,
+        help="discovery shards (default bounded by TEMP space, adaptive concurrency, 1 = whole)",
     )
     evidence.add_argument(
         "--fresh", action="store_true", help="run even when a PASS record of this tree exists"
@@ -1760,7 +2651,7 @@ def main(argv: list[str] | None = None) -> int:
         help="required when the new baseline adds red ids the old one lacks",
     )
     baseline.add_argument("--timeout", type=int)
-    baseline.add_argument("--jobs", type=int, default=DEFAULT_JOBS)
+    baseline.add_argument("--jobs", type=int, default=None)
     args = parser.parse_args(argv)
     root = Path(args.project_root).resolve()
 
@@ -1792,9 +2683,36 @@ def _baseline(root: Path, args) -> int:
         run = {key: record.get(key) for key in ("status", "exit_code", "ran", "red", "command")}
     else:
         from .inflight import holding
+        from .publication_lease import verification_lease
 
-        with holding(root, "", "core_unit baseline"):
-            run = run_family(root, timeout=args.timeout, jobs=args.jobs)
+        with verification_lease(
+            root, command="core_unit baseline", timeout_s=args.timeout
+        ) as lease:
+            with holding(root, "", "core_unit baseline"):
+                effective_jobs = (
+                    int(args.jobs)
+                    if args.jobs is not None
+                    else jobs_for_temp_space(root, DEFAULT_JOBS)
+                )
+                with lease.pinning_context():
+                    run = run_family(root, timeout=args.timeout, jobs=effective_jobs)
+                    invalidation = lease.effective_invalidation()
+                run["runtime_pinning"] = lease.pinning_evidence()
+            if invalidation is not None:
+                return _emit(
+                    {
+                        "ok": False,
+                        "verdict": VERDICT_INFRA_INVALIDATED,
+                        "code": invalidation.get("code"),
+                        "infrastructure": invalidation,
+                        "runtime_pinning": run.get("runtime_pinning"),
+                        "detail": (
+                            "the installed generation moved during the baseline run; "
+                            "the measured red set describes the machine, not the tree, "
+                            "and is not recorded as a baseline"
+                        ),
+                    }
+                )
         keep_durations(root, run.get("module_durations_s") or {})
     if run["status"] not in ("PASS", "FAIL") or not run["ran"]:
         return _emit({"ok": False, "detail": "the family did not complete", "run": run})
@@ -1824,17 +2742,47 @@ class _EvidenceIncomplete(ValueError):
         self.payload = payload
 
 
-def _produce_evidence(root: Path, args, fingerprint: str, expected: dict) -> dict:
+def _produce_evidence(
+    root: Path,
+    args,
+    fingerprint: str,
+    expected: dict,
+    *,
+    jobs: int | None = None,
+    lease=None,
+) -> dict:
     from .inflight import holding
 
+    effective_jobs = (
+        int(jobs)
+        if jobs is not None
+        else (int(args.jobs) if args.jobs is not None else jobs_for_temp_space(root, DEFAULT_JOBS))
+    )
+    # T-2243: the caller already holds the verification lease across the
+    # identity capture, single-flight queueing and this execution. `holding`
+    # freezes source edits; the lease is what the publisher reads and what
+    # types an installed-generation move at the end of each attempt.
     with holding(root, args.ticket, "core_unit evidence"):
         for attempts in range(1, EVIDENCE_DRIFT_RETRIES + 1):
-            run = run_family(root, timeout=args.timeout, jobs=args.jobs)
+            if lease is not None:
+                with lease.pinning_context():
+                    run = run_family(root, timeout=args.timeout, jobs=effective_jobs)
+                    invalidation = lease.effective_invalidation()
+                run["runtime_pinning"] = lease.pinning_evidence()
+            else:
+                run = run_family(root, timeout=args.timeout, jobs=effective_jobs)
+                invalidation = None
             run.setdefault("verification_identity", expected)
+            # One snapshot per attempt: a moved installed generation is
+            # stamped on the run so `judge` can type it honestly.
+            if invalidation is not None:
+                run["infrastructure"] = invalidation
             keep_durations(root, run.get("module_durations_s") or {})
             written = write_record(root, run, run.get("fingerprint") or fingerprint)
             keep_red_sections(root, written["path"], run.get("sections") or {})
             written["sandboxes_leaked"] = run.get("sandboxes_leaked") or []
+            if invalidation is not None:
+                return written
             if tree_fingerprint(root) == written["record"]["fingerprint"]:
                 return written
         raise _EvidenceIncomplete({
@@ -1867,26 +2815,91 @@ def _evidence(root: Path, args) -> int:
     if refusal is not None:
         return _emit(refusal.to_dict())
     fingerprint = tree_fingerprint(root)
+    effective_jobs = (
+        int(args.jobs) if args.jobs is not None else jobs_for_temp_space(root, DEFAULT_JOBS)
+    )
     try:
-        expected = capture(root, verification_configuration(timeout=args.timeout, jobs=args.jobs))
-        written = None if args.fresh else reusable_record(
-            root, fingerprint, verification_identity=expected
-        )
-        identity = {"family": FAMILY_NAME, "fingerprint": fingerprint,
-                    "verification_identity": expected}
-        with single_flight(root, identity, fresh=args.fresh, available=written,
-                           request_started_ns=request_started_ns,
-                           request_started_monotonic=request_started,
-                           consumer=args.ticket) as flight:
-            if flight.written is None:
-                if tree_fingerprint(root) != fingerprint:
-                    raise ValueError("source generation changed while waiting for verification")
-                flight.publish(_produce_evidence(root, args, fingerprint, expected))
-            written = flight.written
-            reused, joined = flight.reused, flight.joined
-            if not compatible(root, written["record"].get("verification_identity")):
-                raise ValueError("verification environment changed before citation")
-            result = cite_evidence(root, agent, args.ticket, evidence_line(written))
+        from .publication_lease import verification_lease
+
+        # T-2243: the identity is captured INSIDE the admission section that
+        # writes the verifier lease, so a publication can no longer move a
+        # hashed surface between the identity capture and the execution. The
+        # lease then covers single-flight queueing, the run and the citation.
+        configuration = verification_configuration(timeout=args.timeout, jobs=effective_jobs)
+        with verification_lease(
+            root,
+            ticket=args.ticket,
+            command="core_unit evidence",
+            fingerprint=fingerprint,
+            timeout_s=args.timeout,
+            wait_for_publication=0,
+            admit=lambda: capture(root, configuration),
+        ) as lease:
+            expected = lease.admitted
+            written = None if args.fresh else reusable_record(
+                root, fingerprint, verification_identity=expected
+            )
+            identity = {"family": FAMILY_NAME, "fingerprint": fingerprint,
+                        "verification_identity": expected}
+            with single_flight(root, identity, fresh=args.fresh, available=written,
+                               request_started_ns=request_started_ns,
+                               request_started_monotonic=request_started,
+                               consumer=args.ticket) as flight:
+                if flight.written is None:
+                    if tree_fingerprint(root) != fingerprint:
+                        raise ValueError("source generation changed while waiting for verification")
+                    flight.publish(
+                        _produce_evidence(
+                            root, args, fingerprint, expected, jobs=effective_jobs, lease=lease
+                        )
+                    )
+                written = flight.written
+                reused, joined = flight.reused, flight.joined
+                if written["record"].get("verdict") == VERDICT_INFRA_INVALIDATED:
+                    # T-2243: no citation, no triage, no reuse -- the run measured
+                    # a machine that changed under it. The record is kept verbatim
+                    # as the witness; the typed code says what to do next.
+                    infrastructure = written["record"].get("infrastructure") or {}
+                    return _emit(
+                        {
+                            "ok": False,
+                            "verdict": VERDICT_INFRA_INVALIDATED,
+                            "code": infrastructure.get("code"),
+                            "detail": (
+                                "the installed generation moved during verification; "
+                                "this record is infrastructure invalidation, not product "
+                                "regression -- re-run on a settled generation (the next "
+                                "scheduled publication defers while it runs)"
+                            ),
+                            "infrastructure": infrastructure,
+                            "ran": written["record"].get("ran"),
+                            "untrusted_red": written["record"].get("untrusted_red") or [],
+                            "record": written["path"],
+                            "request_wall_s": round(time.monotonic() - request_started, 6),
+                        }
+                    )
+                if written["record"].get("verdict") == VERDICT_ADMISSION_FAILED:
+                    # T-2243 Campaign XXXII: the record is the witness that the
+                    # family refused BEFORE any test ran. It is never cited as
+                    # ticket evidence and never reused as a PASS.
+                    admission = written["record"].get("admission") or {}
+                    return _emit(
+                        {
+                            "ok": False,
+                            "verdict": VERDICT_ADMISSION_FAILED,
+                            "detail": (
+                                "cheap admission refused the family before "
+                                "execution: "
+                                + ", ".join(admission.get("new_loader_errors") or [])
+                            ),
+                            "admission": admission,
+                            "record": written["path"],
+                            "request_wall_s": round(time.monotonic() - request_started, 6),
+                        }
+                    )
+                if not compatible(root, written["record"].get("verification_identity")):
+                    raise ValueError("verification environment changed before citation")
+                result = cite_evidence(root, agent, args.ticket, evidence_line(written))
     except _EvidenceIncomplete as exc:
         return _emit(exc.payload)
     except (OSError, ValueError, TimeoutError) as exc:

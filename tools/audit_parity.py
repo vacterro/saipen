@@ -20,12 +20,14 @@ Skips (exit 0, loudly) where no POSIX shell is available.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import importlib.util
 import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,6 +41,21 @@ else:
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 
 HOME = Path(__file__).resolve().parent.parent
+
+
+def _rmtree_force(path: Path) -> None:
+    """Remove a parity scratch dir cleanly on Windows even with read-only files."""
+    if not path.exists():
+        return
+
+    def _on_err(func, p, _exc):
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=_on_err)
 
 # Measured at v7.120.0. Raise it when the floor genuinely gains coverage; a
 # drop means the floor lost a check without anyone noticing, which is the whole
@@ -140,6 +157,7 @@ def main() -> int:
         temp_parent = Path(os.environ["LOCALAPPDATA"]) / "Temp"
         temp_parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix="audit_parity_", dir=temp_parent))
+    atexit.register(_rmtree_force, tmp)
     pristine = tmp / "pristine"
     shutil.copytree(HOME, pristine, ignore=ac.IGNORE)
 
@@ -225,7 +243,7 @@ def main() -> int:
         for ln in (bad.stdout + bad.stderr).splitlines():
             if ln.startswith(("FAIL", "Traceback")) or "Error" in ln:
                 print("    " + ln.strip()[:160])
-        shutil.rmtree(tmp, ignore_errors=True)
+        _rmtree_force(tmp)
         return 1
 
     # Prove the canonical half once with its bounded-parallel red-control
@@ -263,7 +281,7 @@ def main() -> int:
             for line in (canonical_suite.stdout + canonical_suite.stderr).splitlines():
                 if line.startswith(("FAIL", "Traceback")) or "Error" in line:
                     print("    " + line.strip()[:200])
-            shutil.rmtree(tmp, ignore_errors=True)
+            _rmtree_force(tmp)
             return 1
         canonical_cache.parent.mkdir(parents=True, exist_ok=True)
         canonical_cache.write_text(json.dumps({"key": canonical_key}), "utf-8")
@@ -279,7 +297,7 @@ def main() -> int:
         for label in unavailable:
             print(f"FAIL: skipped canonical mutation: {label}")
         print("FAIL: parity denominator would change because a canonical mutation cannot be set up")
-        shutil.rmtree(tmp, ignore_errors=True)
+        _rmtree_force(tmp)
         return 1
 
     # A control whose check the validator has already reported as not running
@@ -297,7 +315,7 @@ def main() -> int:
     cases = [case for case in cases if not ac.needs_absent(case[5], ctl_v.stdout)]
     if not cases:
         print("nothing to measure: every canonical mutation's check is absent on this checkout")
-        shutil.rmtree(tmp, ignore_errors=True)
+        _rmtree_force(tmp)
         return 1
 
     # Hardlink worker trees avoid copying the whole protocol eight times.
@@ -366,7 +384,7 @@ def main() -> int:
     if timeout_cases:
         for label in timeout_cases:
             print(f"FAIL: portable floor timed out on case: {label}")
-        shutil.rmtree(tmp, ignore_errors=True)
+        _rmtree_force(tmp)
         return 1
 
     if not clean:
@@ -375,9 +393,9 @@ def main() -> int:
             "restoration left a mutation behind, so the counts are measuring "
             "a drifting tree"
         )
-        shutil.rmtree(tmp, ignore_errors=True)
+        _rmtree_force(tmp)
         return 1
-    shutil.rmtree(tmp, ignore_errors=True)
+    _rmtree_force(tmp)
 
     print()
     applied = len(both) + len(only_canonical) + len(neither)

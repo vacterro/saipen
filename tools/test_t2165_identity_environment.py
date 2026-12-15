@@ -47,6 +47,33 @@ class IdentityEnvironmentTests(unittest.TestCase):
             identity_environment({"PATH": "/x", "SAIPEN_TEST_MODE": "b"}),
         )
 
+    def test_host_instrumentation_names_are_not_part_of_identity(self):
+        """T-2165 residual (2026-12-01, Vibe host): the harness's per-call
+        tracing carriers and per-session UUID describe HOW the process was
+        started, never what the family verifies; a stable, environment-
+        defining name beside them stays identity-relevant."""
+        env = {
+            "PATH": "/usr/bin",
+            "SUBPROCESS_BAGGAGE": "trace-id=abc",
+            "SUBPROCESS_SENTRY_TRACE": "123456-1",
+            "VIBE_SESSION": "session-uuid-1",
+            "SAIPEN_TEST_MODE": "stable",
+        }
+        result = identity_environment(env)
+        for name in ("SUBPROCESS_BAGGAGE", "SUBPROCESS_SENTRY_TRACE", "VIBE_SESSION"):
+            self.assertNotIn(name, result)
+        self.assertEqual(result["PATH"], "/usr/bin")
+        self.assertEqual(result["SAIPEN_TEST_MODE"], "stable")
+
+    def test_two_invocations_with_only_instrumentation_drift_agree(self):
+        first = identity_environment(
+            {"PATH": "/x", "SUBPROCESS_BAGGAGE": "a", "VIBE_SESSION": "s1"}
+        )
+        second = identity_environment(
+            {"PATH": "/x", "SUBPROCESS_BAGGAGE": "b", "VIBE_SESSION": "s2"}
+        )
+        self.assertEqual(first, second)
+
 
 if __name__ == "__main__":
     unittest.main()

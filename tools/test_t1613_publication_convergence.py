@@ -55,12 +55,12 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
-POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
+POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 IS_WINDOWS = os.name == "nt"
 
 sys.path.insert(0, str(ROOT / "tools"))
 
-from test_hermetic_env import isolate_host_session, nested_run  # noqa: E402
+from test_hermetic_env import force_rmtree, isolate_host_session, nested_run  # noqa: E402
 
 
 def setUpModule() -> None:
@@ -209,6 +209,8 @@ class _Publisher:
         return out.stdout
 
     def env(self) -> dict:
+        from test_hermetic_env import MACHINE_ROOT, no_machine_runtime
+
         env = {k: v for k, v in os.environ.items() if not k.startswith("SAIPEN_")}
         env.update(
             HOME=str(self.home),
@@ -220,6 +222,7 @@ class _Publisher:
             PYTHONUTF8="1",
             PYTHONDONTWRITEBYTECODE="1",
             SAIPEN_PYTHON=sys.executable,
+            **{MACHINE_ROOT: os.environ.get(MACHINE_ROOT) or no_machine_runtime()},
         )
         env.pop("ZAICODE_HOME", None)
         self.home.mkdir(parents=True, exist_ok=True)
@@ -285,7 +288,12 @@ class _Publisher:
         return json.loads((Path(skill) / ".saipen_runtime.json").read_text(encoding="utf-8"))
 
     # -- the run ---------------------------------------------------------
-    def publish(self, timeout: int = 900) -> subprocess.CompletedProcess:
+    def publish(
+        self, timeout: int = 900, extra_env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess:
+        env = self.env()
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             [
                 POWERSHELL,
@@ -297,7 +305,7 @@ class _Publisher:
                 "-CloneRoot",
                 str(self.source),
             ],
-            env=self.env(),
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -369,7 +377,7 @@ class PublicationConvergenceTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         if cls._fixture_base is not None:
-            shutil.rmtree(cls._fixture_base, ignore_errors=True)
+            force_rmtree(cls._fixture_base)
             cls._fixture_base = None
             cls._prepared_source = None
 
@@ -378,7 +386,7 @@ class PublicationConvergenceTests(unittest.TestCase):
         self.box = _Publisher(self._base, prepared_source=self._prepared_source)
 
     def tearDown(self) -> None:
-        shutil.rmtree(self._base, ignore_errors=True)
+        force_rmtree(self._base)
 
     def test_A_B_H_I_the_locked_plugins_defer_and_the_publication_stays(self):
         # The live topology, exactly: Gemini's own surface writable, both
@@ -559,7 +567,9 @@ class PublicationConvergenceTests(unittest.TestCase):
                 "HOME": env["HOME"],
             },
         ):
-            report = autoinject.distribution_report()
+            with mock.patch.object(autoinject, "TARGETS", autoinject.registry_targets()), \
+                    mock.patch.object(autoinject, "_HOME_ADAPTERS", autoinject.registry_home_adapters()):
+                report = autoinject.distribution_report()
         report["summary"] = autoinject.distribution_line(report)
         return report
 

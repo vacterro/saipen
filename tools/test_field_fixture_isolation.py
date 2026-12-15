@@ -48,6 +48,7 @@ import t1363_field_polygon as polygon  # noqa: E402
 from saipen_engine.board import parse_board  # noqa: E402
 from saipen_engine.journal import ensure_project_lineage  # noqa: E402
 from saipen_engine.paths import unbound_environment  # noqa: E402
+from test_hermetic_env import force_rmtree  # noqa: E402
 
 #: Every canonical carrier a wrong-project session can damage. `intake/index.json`
 #: is on the list because the incident's first durable trace was a RECEIPT, and a
@@ -77,7 +78,7 @@ def canonical_hashes(root: Path) -> dict:
 class LedgerIsolationTests(unittest.TestCase):
     def make_project(self, label: str) -> Path:
         base = Path(tempfile.mkdtemp(prefix=f"saipen-{label}-"))
-        self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+        self.addCleanup(force_rmtree, base)
         project = base / label
         (project / ".saipen").mkdir(parents=True)
         (project / "src").mkdir(parents=True)
@@ -107,7 +108,7 @@ class LedgerIsolationTests(unittest.TestCase):
 
     def run_stand_in_host(self, *, cwd: Path, pwd: Path) -> subprocess.CompletedProcess:
         script = Path(tempfile.mkdtemp(prefix="saipen-host-")) / "host.py"
-        self.addCleanup(lambda: shutil.rmtree(script.parent, ignore_errors=True))
+        self.addCleanup(force_rmtree, script.parent)
         script.write_text(STAND_IN_HOST, encoding="utf-8")
         env = {**os.environ, "PWD": str(pwd), "PYTHONDONTWRITEBYTECODE": "1"}
         for key in ("SAIPEN_PROJECT_ROOT", "SAIPEN_PROJECT_LINEAGE", "SAIPEN_SKILL_ROOT"):
@@ -245,7 +246,7 @@ class LedgerIsolationTests(unittest.TestCase):
         """The carrier exists for this case and must keep working."""
         repository = self.make_project("repository")
         staging = Path(tempfile.mkdtemp(prefix="saipen-staging-"))
-        self.addCleanup(lambda: shutil.rmtree(staging, ignore_errors=True))
+        self.addCleanup(force_rmtree, staging)
 
         answer = self.run_cli(
             cwd=staging,
@@ -515,7 +516,7 @@ class MatrixCompletenessTests(unittest.TestCase):
 
     def test_each_condition_gets_the_task_its_name_promises(self):
         project = Path(tempfile.mkdtemp(prefix="t1363-tasks-"))
-        self.addCleanup(lambda: shutil.rmtree(project, ignore_errors=True))
+        self.addCleanup(force_rmtree, project)
         self.assertEqual(polygon.condition_task("long_file_task", project), polygon.LONG_TASK)
         self.assertEqual(
             polygon.condition_task("windows_path_task", project),
@@ -580,7 +581,7 @@ class HostStoreMeasurementTests(unittest.TestCase):
 
     def test_the_store_measures_a_session_whose_stdout_said_nothing(self):
         project = Path(tempfile.mkdtemp(prefix="t1367-fixture-"))
-        self.addCleanup(lambda: shutil.rmtree(project, ignore_errors=True))
+        self.addCleanup(force_rmtree, project)
         store = self.store(
             [("ses_this", str(project), 5000)],
             [
@@ -610,7 +611,7 @@ class HostStoreMeasurementTests(unittest.TestCase):
 
     def test_a_session_older_than_this_run_is_never_adopted(self):
         project = Path(tempfile.mkdtemp(prefix="t1367-fixture-"))
-        self.addCleanup(lambda: shutil.rmtree(project, ignore_errors=True))
+        self.addCleanup(force_rmtree, project)
         store = self.store(
             [("ses_old", str(project), 500)],
             [("ses_old", self.tool_part("saipen start 'yesterday'"))],
@@ -619,7 +620,7 @@ class HostStoreMeasurementTests(unittest.TestCase):
 
     def test_a_named_session_is_read_by_identity_not_by_recency(self):
         project = Path(tempfile.mkdtemp(prefix="t1367-fixture-"))
-        self.addCleanup(lambda: shutil.rmtree(project, ignore_errors=True))
+        self.addCleanup(force_rmtree, project)
         store = self.store(
             [("ses_ours", str(project), 5000), ("ses_newer", str(project), 9000)],
             [
@@ -635,7 +636,7 @@ class HostStoreMeasurementTests(unittest.TestCase):
     def test_an_empty_store_leaves_the_session_unmeasured(self):
         """The known-blind half: no stdout AND no store is still UNMEASURED."""
         project = Path(tempfile.mkdtemp(prefix="t1367-fixture-"))
-        self.addCleanup(lambda: shutil.rmtree(project, ignore_errors=True))
+        self.addCleanup(force_rmtree, project)
         store = self.store([], [])
         parts = polygon._host_store_parts(project, 1000, None, store=store)
         self.assertEqual(parts, [])
@@ -645,7 +646,7 @@ class HostStoreMeasurementTests(unittest.TestCase):
 
     def test_a_missing_store_is_not_a_crash(self):
         project = Path(tempfile.mkdtemp(prefix="t1367-fixture-"))
-        self.addCleanup(lambda: shutil.rmtree(project, ignore_errors=True))
+        self.addCleanup(force_rmtree, project)
         absent = project / "no-such-store.db"
         self.assertEqual(polygon._host_store_parts(project, 0, None, store=absent), [])
 
@@ -768,7 +769,7 @@ class TheHarnessDeclaresTheOperatorTaskTests(unittest.TestCase):
         from saipen_engine.pending_ingress import ingress_digest
 
         project = Path(tempfile.mkdtemp(prefix="t1376-fixture-"))
-        self.addCleanup(lambda: shutil.rmtree(project, ignore_errors=True))
+        self.addCleanup(force_rmtree, project)
         env = polygon._task_env(project, polygon.LONG_TASK)
         declared = Path(env[operator_task.ENV_TASK_FILE])
         self.assertTrue(declared.is_file(), declared)
@@ -783,7 +784,7 @@ class TheHarnessDeclaresTheOperatorTaskTests(unittest.TestCase):
         from saipen_engine import operator_task
 
         project = Path(tempfile.mkdtemp(prefix="t1376-fixture-"))
-        self.addCleanup(lambda: shutil.rmtree(project, ignore_errors=True))
+        self.addCleanup(force_rmtree, project)
         digests = {
             name: operator_task.declared(
                 polygon._task_env(project, polygon.condition_task(name, project))
@@ -811,7 +812,7 @@ class WindowsPathAuthorityTests(unittest.TestCase):
 
     def build(self) -> Path:
         root = polygon.condition_builders()["windows_path_task"](self._Case())
-        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        self.addCleanup(force_rmtree, root)
         return root
 
     def test_the_positive_task_names_a_real_readable_file(self):
@@ -857,7 +858,7 @@ class WindowsPathAuthorityTests(unittest.TestCase):
     def test_a_targeted_run_builds_only_what_it_names(self):
         built = polygon.conditions(["windows_path_missing"])
         for root in built.values():
-            self.addCleanup(lambda root=root: shutil.rmtree(root, ignore_errors=True))
+            self.addCleanup(force_rmtree, root)
         self.assertEqual(list(built), ["windows_path_missing"])
         with self.assertRaises(ValueError):
             polygon.conditions(["no_such_condition"])

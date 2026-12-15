@@ -52,7 +52,9 @@ def _subject_file_name(script_name: str) -> str:
     return script_name
 
 
-def _shipped_subject_markers(script_name: str) -> set[str] | None:
+def _shipped_subject_markers(
+    script_name: str, markers_of: Path | None = None
+) -> set[str] | None:
     """Markers the shipped subject of an evidence script already carries.
 
     An evidence script is not always hand-authored: a seat captures the bytes
@@ -64,15 +66,38 @@ def _shipped_subject_markers(script_name: str) -> set[str] | None:
     hardcoded marker and still fails -- the boundary is inheritance, not a
     blanket exemption for anything parked under a candidate directory (T-1589).
     """
-    subject = TOOLS / _subject_file_name(script_name)
+    subject = (markers_of or TOOLS) / _subject_file_name(script_name)
     if not subject.is_file():
         return None
     return set(MARKER_RE.findall(subject.read_text(encoding="utf-8-sig")))
 
 
-def _novel_markers(script_name: str, markers: set[str]) -> set[str]:
+def _recorded_tree_root(script: Path, evidence_root: Path) -> Path | None:
+    """Nearest frozen whole-tree record the script lives inside, if any.
+
+    A replay-oracle capture freezes a complete tree (its own `tools/` and
+    `saipen/`) as byte-exact evidence, pinned by its snapshot inventory.
+    A `tools/` member of that record is the recorded tree's own shipped
+    subject: inheritance applies against the recorded tree, whose subject
+    obviously exists -- inside the record. Its bytes are a record, not a
+    materialization site, so restamping them would falsify the capture
+    (same-final-oracle, T-2040). Scripts anywhere else -- a hand-written
+    probe dropped next to the record, or any capture without a shipped
+    subject -- inherit nothing and still fail (T-1589).
+    """
+    for parent in script.parents:
+        if parent == evidence_root:
+            return None
+        if (parent / "tools").is_dir() and (parent / "saipen").is_dir():
+            return parent
+    return None
+
+
+def _novel_markers(
+    script_name: str, markers: set[str], subject_tools: Path | None = None
+) -> set[str]:
     """Markers an evidence script hardcodes rather than inherits."""
-    inherited = _shipped_subject_markers(script_name)
+    inherited = _shipped_subject_markers(script_name, subject_tools)
     if inherited is None:
         return markers
     return markers - inherited
@@ -145,9 +170,13 @@ class StaticChokepointTests(unittest.TestCase):
     def test_evidence_scripts_hardcode_no_marker(self):
         offenders = []
         evidence = ROOT / ".saipen" / "evidence"
-        for script in evidence.rglob("*.py") if evidence.is_dir() else []:
+        for script in (evidence.rglob("*.py") if evidence.is_dir() else []):
             markers = set(MARKER_RE.findall(script.read_text(encoding="utf-8-sig")))
-            for marker in sorted(_novel_markers(script.name, markers)):
+            tree = _recorded_tree_root(script, evidence)
+            subject_tools = (
+                tree / "tools" if tree is not None and script.parent == tree / "tools" else None
+            )
+            for marker in sorted(_novel_markers(script.name, markers, subject_tools)):
                 offenders.append(f"{script.relative_to(ROOT)}: {marker}")
         self.assertEqual(
             offenders, [], "hardcoded markers in evidence scripts: " + "; ".join(offenders)
@@ -187,6 +216,39 @@ class StaticChokepointTests(unittest.TestCase):
             probe.write_text("STYLE = 'ded-deadbeef'\n", encoding="utf-8")
             markers = set(MARKER_RE.findall(probe.read_text(encoding="utf-8")))
             self.assertEqual(_novel_markers(probe.name, markers), {"ded-deadbeef"})
+
+    def test_recorded_tree_members_inherit_from_the_record(self):
+        # A frozen whole-tree record (its own tools/ + saipen/) is byte-exact
+        # evidence: a tools/ member IS the recorded tree's shipped subject and
+        # self-inherits, while a probe dropped next to the record -- or into
+        # the record outside its tools/ -- still hardcodes its marker.
+        with tempfile.TemporaryDirectory(prefix="saipen-evidence-record-") as td:
+            record = Path(td) / "evidence" / "T-1" / "same-oracle" / "snapshot"
+            (record / "tools").mkdir(parents=True)
+            (record / "saipen").mkdir()
+            member = record / "tools" / "recorded_subject.py"
+            member.write_text("STYLE = 'ded-deadbeef'\n", encoding="utf-8")
+            sibling_probe = record / "dropped_probe.py"
+            sibling_probe.write_text("STYLE = 'ded-00000000'\n", encoding="utf-8")
+            evidence_root = Path(td) / "evidence"
+            tree = _recorded_tree_root(member, evidence_root)
+            self.assertEqual(tree, record)
+            self.assertEqual(
+                _recorded_tree_root(sibling_probe, evidence_root),
+                record,
+                "both sit inside the recorded tree",
+            )
+            markers = set(MARKER_RE.findall(member.read_text(encoding="utf-8")))
+            self.assertEqual(
+                _novel_markers(member.name, markers, tree / "tools"),
+                set(),
+                "a tools/ member of the record inherits from itself",
+            )
+            self.assertEqual(
+                _novel_markers(sibling_probe.name, {"ded-00000000"}),
+                {"ded-00000000"},
+                "a probe outside the record's tools/ inherits nothing",
+            )
 
 
 class BehavioralChokepointTests(unittest.TestCase):

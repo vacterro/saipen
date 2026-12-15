@@ -115,18 +115,30 @@ class DriverStopsOnBlockingStatesTest(DriverBase):
                 self.assertEqual(result["steps"], [], "a finished campaign takes no step")
 
     def test_it_does_not_spin_while_waiting_for_an_operator(self) -> None:
-        for value in (
-            campaign.OPERATOR_BLOCKED,
-            campaign.AUTHORITY_BLOCKED,
-            campaign.EXTERNAL_BLOCKED,
-            campaign.SAFETY_STOP,
-        ):
+        for value in (campaign.OPERATOR_BLOCKED, campaign.AUTHORITY_BLOCKED):
             with self.subTest(state=value):
                 self._set_state(value)
                 result = self.controller.run(max_steps=4, worker_func=lambda *_: {"ok": True})
                 self.assertTrue(result["ok"], result)
                 self.assertEqual(result["steps"], [])
                 self.assertIn("requires_operator", result["reason"])
+        # A safety stop is a non-human terminal state: no step, and the reason
+        # names the stop rather than an operator obligation.
+        self._set_state(campaign.SAFETY_STOP)
+        result = self.controller.run(max_steps=4, worker_func=lambda *_: {"ok": True})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["steps"], [])
+        self.assertEqual(result["reason"], "campaign_safety_stop")
+
+    def test_external_blocked_rechecks_with_one_bounded_step(self) -> None:
+        # T-2040: an external blocker is not an operator decision. One step
+        # re-reads the evidence; if it is still blocked the campaign parks,
+        # and the reason never claims the operator owes an action.
+        self._set_state(campaign.EXTERNAL_BLOCKED)
+        result = self.controller.run(max_steps=4, worker_func=lambda *_: {"ok": True})
+        self.assertTrue(result["ok"], result)
+        self.assertLessEqual(len(result["steps"]), 1, result)
+        self.assertNotIn("requires_operator", result["reason"])
 
     def test_a_proposal_is_not_executed_by_the_driver(self) -> None:
         self._set_state(campaign.PROPOSED)

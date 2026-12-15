@@ -529,6 +529,94 @@ class UnreadableInputs(unittest.TestCase):
         self.assertEqual(result["status"], readiness.PROJECT_ACCEPTED)
 
 
+class RunnableEligibilityTests(unittest.TestCase):
+    """T-2278 audit: `runnable` is eligibility, never the raw TODO count."""
+
+    def test_a_dependency_blocked_todo_is_not_runnable(self) -> None:
+        result = readiness.derive(
+            state=state(phase="BUILD", task="T-005"),
+            tickets={
+                "T-005": ticket("T-005", "## DOING"),
+                "T-006": ticket("T-006", "## TODO", needs=("T-999",)),
+                "T-007": ticket("T-007", "## TODO"),
+            },
+            top_workable="T-007",
+            inbox=inbox(),
+            receipts=[],
+            tombstones={},
+            orphans={"ok": True, "orphans": []},
+        )
+        work = result["dimensions"]["work"]
+        self.assertEqual(work["counts"]["todo"], 2, work)
+        self.assertEqual(work["runnable"], 1, work)
+        self.assertEqual(result["status"], readiness.WORK_AVAILABLE)
+
+    def test_a_caller_supplied_count_is_authoritative(self) -> None:
+        result = readiness.derive(
+            state=state(phase="BUILD", task="T-005"),
+            tickets={"T-005": ticket("T-005", "## DOING")},
+            top_workable=None,
+            runnable_work=0,
+            inbox=inbox(),
+            receipts=[],
+            tombstones={},
+            orphans={"ok": True, "orphans": []},
+        )
+        self.assertEqual(result["dimensions"]["work"]["runnable"], 0)
+
+    def test_all_todos_blocked_reports_work_blocked(self) -> None:
+        result = readiness.derive(
+            state=state(phase="BUILD", task="T-005"),
+            tickets={
+                "T-005": ticket("T-005", "## DOING"),
+                "T-006": ticket("T-006", "## TODO", needs=("T-999",)),
+            },
+            top_workable=None,
+            inbox=inbox(),
+            receipts=[],
+            tombstones={},
+            orphans={"ok": True, "orphans": []},
+        )
+        work = result["dimensions"]["work"]
+        self.assertEqual(work["runnable"], 0, work)
+        self.assertEqual(work["counts"]["todo"], 1, work)
+
+    def test_an_eligible_todo_survives_blocked_goal_siblings(self) -> None:
+        """T-2278 audit acceptance 2: a blocked sibling never masks real Work.
+
+        `runnable` is eligibility, so it counts the one dependency-free TODO;
+        the BLOCKED section stays counted and the ordinary Pick Rule still
+        hands the eligible ticket to the continuation.
+        """
+        from saipen_engine.board import pick_next_work
+
+        tickets = {
+            "T-005": ticket("T-005", "## DOING"),
+            "T-006": ticket("T-006", "## TODO", needs=("T-999",)),
+            "T-007": ticket("T-007", "## TODO"),
+            "T-008": ticket(
+                "T-008", "## BLOCKED", blocker="BLOCKED_EXTERNAL -- operator"
+            ),
+        }
+        result = readiness.derive(
+            state=state(phase="BUILD", task="T-005"),
+            tickets=tickets,
+            top_workable="T-007",
+            inbox=inbox(),
+            receipts=[],
+            tombstones={},
+            orphans={"ok": True, "orphans": []},
+        )
+        work = result["dimensions"]["work"]
+        self.assertTrue(work["work_available"], work)
+        self.assertEqual(work["top_workable"], "T-007")
+        self.assertEqual(work["runnable"], 1)
+        self.assertEqual(work["counts"]["todo"], 2)
+        self.assertEqual(work["counts"]["blocked"], 1)
+        self.assertEqual(work["blocked_external"], 1)
+        self.assertEqual(pick_next_work(tickets, agent="tester")[0], "T-007")
+
+
 class Vocabulary(unittest.TestCase):
     def test_statuses_unique_and_headlined(self):
         self.assertEqual(len(set(readiness.STATUSES)), len(readiness.STATUSES))

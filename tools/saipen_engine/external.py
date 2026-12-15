@@ -109,9 +109,23 @@ def existing_receipts(root: Path | str) -> list[Path]:
     ]
 
 
-def next_receipt_id(root: Path | str) -> str:
+def next_receipt_id(root: Path | str, *, events=(), tickets=()) -> str:
     numbers = [int(EXTERNAL_ID_RE.match(path.stem).group(1)) for path in existing_receipts(root)]
-    return f"EX-{(max(numbers) + 1) if numbers else 1:06d}"
+    # Per-machine receipts can disappear on a portable checkout. Identifiers
+    # already cited by the witnessed BOARD or resolution history stay spent.
+    for ticket in tickets:
+        match = EXTERNAL_ID_RE.fullmatch(str((ticket.get("fields") or {}).get("external_evidence")))
+        if match:
+            numbers.append(int(match[1]))
+    for event in events:
+        if str(event.get("op_id")).startswith("resolve-external-"):
+            # The producer's canonical separator is "; receipt EX-######"
+            # (operations._actor_provenance + resolve message), but the id
+            # stays spent under ANY witnessed spelling: a lost receipt file
+            # must never be reallocated because prose drifted (REC-004).
+            for spent in re.findall(r"receipt EX-(\d{6})\b", event["text"]):
+                numbers.append(int(spent))
+    return f"EX-{max(numbers, default=0) + 1:06d}"
 
 
 def authority_error(authority: str | None) -> str | None:
@@ -368,14 +382,52 @@ def build_receipt(
     return record
 
 
+def engine_generation_drift(root: Path | str, record: dict) -> dict | None:
+    """The engine generation that sealed this receipt moved. Provenance, not validity.
+
+    T-2239: an EX receipt's SUBJECT is the external implementation it names.
+    The local engine is the instrument that executed the checks, and instrument
+    bytes moving cannot make an external verification false -- measured as 73
+    receipts for one DONE row, every one forced by unrelated local engine edits
+    while the verified external implementation never moved.
+
+    The drift is still computed and named so nothing is silently inherited: a
+    caller that wants fresh evidence asks for it (`resolve-external
+    --revalidate`, for receipts that carry authenticated argv). Returns None
+    when the generation is current or when the recorded home cannot be
+    authenticated -- that case is a REFUSAL in `resolution_problems`, not a
+    diagnostic, because a closure verified by an unprovable install is not
+    green at all.
+    """
+    current = engine_identity()
+    installed, unproven = installed_engine_identity(root, running=current)
+    if unproven is not None:
+        return None
+    now = installed or current
+    recorded = (record.get("installed_identity") or {}).get("engine_digest")
+    if recorded == now.get("engine_digest"):
+        return None
+    return {
+        "receipt": str(record.get("receipt_id") or ""),
+        "work": str(record.get("work") or ""),
+        "recorded": recorded or "unknown",
+        "current": now.get("engine_digest") or "unknown",
+        "where": "installed generation" if installed is not None else "running engine",
+    }
+
+
 def resolution_problems(root: Path | str, work: str, ticket: dict) -> list[str]:
     """Why this DONE external closure is NOT current, or [] when it is.
 
     Both the closure resolver and the validator call THIS, so "resolves" and
     "validates" are one predicate. A missing receipt, a foreign project, a
-    tampered record, a non-PASS verdict, a board/receipt disagreement and a
-    moved (rolled back or upgraded) installed engine generation are all
-    distinct, named problems.
+    tampered record, a non-PASS verdict, a board/receipt disagreement and an
+    unauthenticated recorded home are distinct, named problems.
+
+    T-2239: a MOVED engine generation is NOT one of them. The receipt binds the
+    external implementation; the engine is the instrument, and treating its
+    bytes as the closure's identity invalidated an unrelated DONE row on every
+    local edit. `engine_generation_drift` reports the move for diagnostics.
     """
     from .board import (
         external_evidence as _evidence,
@@ -393,23 +445,12 @@ def resolution_problems(root: Path | str, work: str, ticket: dict) -> list[str]:
     if record.get("work") != work:
         problems.append(f"{work} cites {receipt_id}, which resolves {record.get('work')!r}")
     problems.extend(receipt_binding_problems(root, work, ticket, record))
-    current = engine_identity()
-    recorded = record.get("installed_identity") or {}
-    installed, unproven = installed_engine_identity(root, running=current)
+    _installed, unproven = installed_engine_identity(root, running=engine_identity())
     if unproven is not None:
         problems.append(
             f"{receipt_id}: the engine generation the project records as installed "
             f"cannot be authenticated -- {unproven}; a closure verified by an "
             "installed runtime is not green while that install cannot be proven"
-        )
-    elif recorded.get("engine_digest") != (installed or current).get("engine_digest"):
-        where = "installed generation" if installed is not None else "running engine"
-        problems.append(
-            f"{receipt_id} was verified against installed engine generation "
-            f"{(recorded.get('engine_digest') or 'unknown')[:23]}... but the "
-            f"{where} is {((installed or current).get('engine_digest') or 'unknown')[:23]}... "
-            "-- the dependency moved (rollback or upgrade): re-resolve truthfully "
-            "instead of inheriting a stale green"
         )
     if "external_snapshot" in record:
         from .external_renewal import proof_problem, snapshot_problem
@@ -1041,6 +1082,7 @@ def revalidate_external_dependencies(
     resumed_parents: list[str] = []
     projected_parents: list[str] = []
     blocked_findings: list[dict] = []
+    drift_findings: list[dict] = []
     inaccessible: list[str] = []
     inspected_count = 0
     revalidated_count = 0
@@ -1081,85 +1123,93 @@ def revalidate_external_dependencies(
         except ExternalRefusal:
             continue
         problems = resolution_problems(root, work, tickets[work])
-        if not problems:
+        if problems:
+            # A genuine invalidity (tampered, foreign, non-PASS, unprovable
+            # install). Re-executing checks cannot repair that.
             continue
-        engine_moved = any("engine generation" in p and "dependency moved" in p for p in problems)
-        other_problems = [
-            p for p in problems if not ("engine generation" in p and "dependency moved" in p)
-        ]
-        if engine_moved and not other_problems:
-            inspected_count += 1
-            cand_key = (
-                f"{work}:engine_move:{record.get('external_authority')}:"
-                f"{record.get('external_implementation')}:{engine_digest}"
-            )
-            candidate_keys.append(cand_key)
-            if cache is not None and cand_key in cache:
-                continue
-            # The recorded checks re-execute ONLY when they carry the
-            # authenticated argv/runtime identity; a stored command string is
-            # never re-shelled. This is an honest decline, not a silent pass.
-            plans: list[dict] = []
-            problem: str | None = None
-            for entry in record.get("verification", []):
-                if not entry.get("argv"):
-                    problem = (
-                        f"{work}'s recorded check {str(entry.get('command') or '')[:60]!r} "
-                        "carries no authenticated argv/runtime identity; re-resolution "
-                        "requires a sealed execution contract"
-                    )
-                    break
-                plan, refusal = receipt_plan(entry, root=root)
-                if refusal:
-                    problem = refusal
-                    break
-                plans.append(plan)
-            if dry_run:
-                if problem is None:
-                    predicted_eligible.append(work)
-                else:
-                    blocked_findings.append(
-                        {
-                            "ticket": work,
-                            "code": "EXTERNAL_VERIFICATION_UNAUTHENTICATED",
-                            "detail": problem,
-                        }
-                    )
-                if cache is not None:
-                    cache[cand_key] = True
-            elif problem is not None:
-                blocked_findings.append(
+        drift = engine_generation_drift(root, record)
+        if drift is None:
+            continue
+        # T-2239: the generation moved but the closure stands. Re-executing the
+        # recorded checks is an UPGRADE of evidence, not a repair, so it happens
+        # only where the receipt carries authenticated argv; otherwise the
+        # drift stays a diagnostic and no closure is refused for it.
+        inspected_count += 1
+        cand_key = (
+            f"{work}:engine_move:{record.get('external_authority')}:"
+            f"{record.get('external_implementation')}:{engine_digest}"
+        )
+        candidate_keys.append(cand_key)
+        if cache is not None and cand_key in cache:
+            continue
+        # The recorded checks re-execute ONLY when they carry the
+        # authenticated argv/runtime identity; a stored command string is
+        # never re-shelled. This is an honest decline, not a silent pass.
+        plans: list[dict] = []
+        problem: str | None = None
+        for entry in record.get("verification", []):
+            if not entry.get("argv"):
+                problem = (
+                    f"{work}'s recorded check {str(entry.get('command') or '')[:60]!r} "
+                    "carries no authenticated argv/runtime identity; re-resolution "
+                    "requires a sealed execution contract"
+                )
+                break
+            plan, refusal = receipt_plan(entry, root=root)
+            if refusal:
+                problem = refusal
+                break
+            plans.append(plan)
+        if dry_run:
+            if problem is None:
+                predicted_eligible.append(work)
+            else:
+                drift_findings.append(
                     {
                         "ticket": work,
-                        "code": "EXTERNAL_VERIFICATION_UNAUTHENTICATED",
+                        "receipt": drift["receipt"],
+                        "recorded": drift["recorded"],
+                        "current": drift["current"],
                         "detail": problem,
                     }
                 )
+            if cache is not None:
+                cache[cand_key] = True
+        elif problem is not None:
+            drift_findings.append(
+                {
+                    "ticket": work,
+                    "receipt": drift["receipt"],
+                    "recorded": drift["recorded"],
+                    "current": drift["current"],
+                    "detail": problem,
+                }
+            )
+        else:
+            res = resolve_external_ticket(
+                root,
+                work,
+                agent,
+                authority=record["external_authority"],
+                implementation=record["external_implementation"],
+                resolution_reason=record.get("resolution_reason", "UPSTREAM_FIX_VERIFIED"),
+                plans=plans,
+            )
+            if res.ok:
+                revalidated_count += 1
+                resolved_tickets.append(work)
+                if getattr(res, "data", {}) and res.data.get("resumed_parent"):
+                    resumed_parents.append(res.data["resumed_parent"])
+                if cache is not None:
+                    cache[cand_key] = True
             else:
-                res = resolve_external_ticket(
-                    root,
-                    work,
-                    agent,
-                    authority=record["external_authority"],
-                    implementation=record["external_implementation"],
-                    resolution_reason=record.get("resolution_reason", "UPSTREAM_FIX_VERIFIED"),
-                    plans=plans,
+                blocked_findings.append(
+                    {
+                        "ticket": work,
+                        "code": res.code,
+                        "detail": res.message,
+                    }
                 )
-                if res.ok:
-                    revalidated_count += 1
-                    resolved_tickets.append(work)
-                    if getattr(res, "data", {}) and res.data.get("resumed_parent"):
-                        resumed_parents.append(res.data["resumed_parent"])
-                    if cache is not None:
-                        cache[cand_key] = True
-                else:
-                    blocked_findings.append(
-                        {
-                            "ticket": work,
-                            "code": res.code,
-                            "detail": res.message,
-                        }
-                    )
 
     # 2. Blocked tickets with declared external dependencies
     for tid, ticket in tickets.items():
@@ -1313,6 +1363,7 @@ def revalidate_external_dependencies(
         "resumed_parents": resumed_parents if not dry_run else [],
         "projected_parents": projected_parents,
         "still_blocked": blocked_findings,
+        "drifted": drift_findings,
         "inaccessible": sorted(set(inaccessible)),
     }
 

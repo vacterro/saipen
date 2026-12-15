@@ -58,6 +58,44 @@ minimal versus planned routing, mature-product exit, decision evidence and
 ADD-specific accounting. CORE owns ticket claims and the downstream execution
 pipeline. ADD never runs on a fixed cadence or under converge.
 
+### 2.2a Language preference — RUST FIRST
+<!-- RULE-OWNER: RUST-FIRST-01 -->
+
+The operator's permanent ecosystem preference: **prefer Rust for new standalone
+software and components; preserve existing behavior; incrementally migrate
+suitable legacy components using Rust Anything and verified behavioral parity;
+continue existing user objectives first.** RUST FIRST is not RUST ONLY: a
+concrete technical requirement may justify another language, and a functioning
+project is never invalid because it still contains Python, C#, JavaScript or
+C++.
+
+Priority is the ordinary one: current operator objectives, correctness and
+security defects, unfinished implementation and release obligations, measured
+performance problems, then beneficial Rust migration. Idle capacity MAY
+investigate a candidate from actual evidence; it never invents work, never
+migrates random files, and concludes honestly when no beneficial candidate
+remains. Explicit Stop, pause, read-only scope and unavailable external
+authority still bind.
+
+A migration follows `analyze -> record -> port -> compare -> verify -> activate`,
+preserves the exact public contract (CLI, exit codes, stdout/stderr, JSON
+schema, formats, layouts, ordering, errors where contractual) and keeps a
+rollback path until parity is established. A successful `cargo build` is not a
+migration; matching a finite recorded corpus is not universal proof. Preserve
+independent negative controls and security tests. Rust Anything supplements
+SAIPEN verification; it never replaces it.
+
+One canonical installation is managed through the existing dependency owner,
+version-pinned and reachable by the consuming account; updates are discovered
+offline-safely through existing maintenance, staged, verified and activated
+with the last known good version retained. Do not clone the upstream repository
+into every project, add another scheduler, add another global admission gate,
+or let migration artifacts recreate workspace pollution.
+
+New projects and agents inherit this preference through the activation
+projection; existing projects inherit it on a supported update, not by forced
+rewrite.
+
 ### 2.3 The Industrial Completion Rule
 
 When the user requests one step of a well-known user workflow, the agent SHOULD
@@ -196,13 +234,47 @@ Each bump is checkpointed (CORE.md § 1.5) when it happens and leaves the exact
 LOG line `DEC: goal_waves N->M` or `DEC: goal_tickets N->M`; Recovery rebuilds
 the counters from those lines, never from prose.
 
-**Safety valve.** One `saipen goal` invocation MUST NOT process more than
-3 waves or 20 tickets, whichever comes first (`goal_tickets` counts
+**Safety valve.** The goal execution budget is OPTIONAL and disabled by default
+(`"enforcement": "off"` in `REGISTRY.json`'s `goal_authority`). While it is
+disarmed no ticket or wave count imposes an execution boundary -- the counters
+are telemetry and recovery evidence only. When an operator explicitly arms it,
+its configured ceilings govern (shipped defaults 3 waves / 20 tickets,
+whichever comes first; `goal_tickets` counts
 VERIFY-passes, so a re-passing ticket counts again: the valve trips early,
 never late). At the ceiling checkpoint BOARD/STATE and review binding brakes.
 A proven persistent goal checkpoints and continues under its original grant.
 A bounded run waits for a fresh operator `cc` (or new goal), never a synthetic
 transport retry. A tripped valve is a budget boundary, NOT a goal exit.
+
+**The cap is an operator convenience, not a source of authority.** Switching it
+on or off never grants continuation the operator did not ask for: a goal run
+still starts from a real grant, and every other brake (`user brake`,
+`destructive-op`, `first-publish`, `manual-verify`) keeps its WAIT. One value
+decides it, read in this precedence:
+
+1. **session** -- `SAIPEN_GOAL_BUDGET` = `on` | `off` | `<tickets>` (`on` uses
+   the registry ceilings; a number arms a ticket ceiling for that one session).
+2. **project** -- `.saipen/policy.json` -> `"goal_budget"`, either `"on"` /
+   `"off"` or `{"enforcement": "on"|"off", "tickets": N, "waves": N}`.
+3. **protocol** -- `REGISTRY.json` -> `goal_authority.enforcement` with its
+   `limits`. Shipped default: `off`.
+
+`saipen continue --json` reports the effective value as `goal_budget`, which
+separates the configured ceilings from what is actually enforced: `enabled`,
+`unlimited`, `source`, `problem`, the configured `waves`/`tickets`, and
+`effective: {waves, tickets}`. When the valve is off the effective ceilings are
+`null` (unlimited), whatever the historical 3/20 pair reads; `saipen goal
+status --json` adds `authority.checkpoint_due`, which is false whenever the
+effective policy does not exhaust. A value
+that cannot be parsed is a CONFIGURATION DIAGNOSTIC, not an authorization: the
+broken surface is named in `goal_budget.problem`, ignored, and the decision
+falls through to the next precedence level. A typo can therefore neither arm a
+cap the operator did not ask for nor grant unlimited work.
+
+**Planning is not a budget.** Goal entry decomposes the objective and writes
+every clause into `BOARD.md`; an armed budget limits how many tickets one run
+executes before its checkpoint, never how many requirements are represented.
+A large objective is planned whole and spent against that durable backlog.
 
 **Protocol home (SRC-249).** The project whose `.saipen/IDENTITY.md` lineage is
 the running engine's -- the protocolist working on SAIPEN itself -- holds
@@ -224,7 +296,8 @@ inherits it.
   Exit condition and makes the prescribed resume illegal.
 - `blocker: none` -- a budget pause is not a session-level block.
 
-At `goal_waves >= 3` or `goal_tickets >= 20`, the shared route verifies the
+At or over the armed ceiling (defaults 3 waves / 20 tickets; nothing when the
+valve is off), the shared route verifies the
 grant. Persistent authority exposes checkpoint-and-reroute as CONTINUE, with
 no operator action due; the physical WAIT above records the unspent boundary.
 Bounded authority elsewhere exposes WAIT_USER; an agent `continue` changes

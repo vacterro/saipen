@@ -1068,6 +1068,41 @@ class InstallerTests(Scratch):
             install_host_guard.self_test(exiting, "claude")["step"], "foreign-command-line"
         )
 
+    def test_the_self_test_scratch_is_placed_outside_every_project(self):
+        """A home that is itself a project must not poison the self-test.
+
+        On Windows the default temp directory lives under the operator's home.
+        A home carrying `.saipen/STATE.md` is a project, so the outside-project
+        fixture became a project and every repair of a prompt-blocking hook was
+        refused as "the hook emits outside a project" while the artifact was
+        correct (reproduced 2026-11-28 on the live machine). The tree is now
+        placed in the first scratch root no project encloses.
+        """
+        home_project = self.tmp / "home-project"
+        (home_project / ".saipen").mkdir(parents=True)
+        (home_project / ".saipen" / "STATE.md").write_text(
+            "---\nphase: DONE\n---\n", "utf-8"
+        )
+        inside = home_project / "Temp"
+        inside.mkdir()
+        outside = self.tmp / "scratch"
+        outside.mkdir()
+        self.assertTrue(install_host_guard._project_encloses(inside))
+        # The predicate is stubbed for the rest: whether THIS machine's temp
+        # root is a project is an environment fact, not the property under test.
+        encloses = lambda path: str(path).startswith(str(home_project))  # noqa: E731
+        with mock.patch.object(install_host_guard, "_scratch_roots", lambda: [inside, outside]):
+            with mock.patch.object(install_host_guard, "_project_encloses", encloses):
+                self.assertTrue(
+                    install_host_guard.self_test(HOOK, "claude")["ok"],
+                    "a project temp root must not refuse a correct artifact",
+                )
+                with mock.patch.object(install_host_guard, "_scratch_roots", lambda: [inside]):
+                    refused = install_host_guard.self_test(HOOK, "claude")
+        self.assertFalse(refused["ok"])
+        self.assertEqual(refused["step"], "scratch", refused)
+        self.assertTrue(refused["detail"])
+
     def test_the_previous_generation_is_kept_and_rollback_restores_it(self):
         older = HOOK.read_bytes() + b"\n# an older generation\n"
         install_host_guard.install("claude", self.home, self.source_with(older))
@@ -1542,6 +1577,39 @@ class StateModelTests(unittest.TestCase):
             HG.STATE_RECOVERING, HG.STATE_DEGRADED_UNVERIFIED,
         }
         self.assertEqual(reached, set(HG.STATES), "every state of the model is reachable")
+
+    def test_a_refused_session_start_is_not_a_blocked_prompt(self):
+        # T-2251, reproduced live on 2026-11-28: the guard documents
+        # SessionStart as unable to block, yet its REFUSED breadcrumb made
+        # `host doctor` report the install BROKEN ("the last prompt was
+        # blocked") and `saipen host repair` re-created the same record on
+        # every run, so the repair next_action never converged.
+        state, reasons, action = HG.derive_state(
+            facts(
+                health={
+                    "state": "REFUSED",
+                    "code": "AUTHORITY_CLIENT_UNPROVEN",
+                    "step": "NOT_HOST_DESCENDANT",
+                    "event": "SessionStart",
+                }
+            )
+        )
+        self.assertEqual(state, HG.STATE_INSTALLED_UNVERIFIED)
+        self.assertIsNone(action, "repair is not the answer to a session boundary")
+        self.assertIn("session start was refused", reasons[0])
+        self.assertIn("AUTHORITY_CLIENT_UNPROVEN", reasons[0])
+        # The prompt boundary keeps its meaning: a refused PROMPT is BROKEN.
+        state, reasons, _action = HG.derive_state(
+            facts(
+                health={
+                    "state": "REFUSED",
+                    "code": "AUTHORITY_CLIENT_UNPROVEN",
+                    "event": "UserPromptSubmit",
+                }
+            )
+        )
+        self.assertEqual(state, HG.STATE_BROKEN)
+        self.assertIn("the last prompt was blocked", reasons[0])
 
     def test_a_hook_that_exists_is_not_a_healthy_host(self):
         # Installed and current, never observed: not healthy, and not broken.

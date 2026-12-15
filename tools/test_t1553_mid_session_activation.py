@@ -259,18 +259,23 @@ for (const item of request.cases) {
     }
     step.original = spec.text;
     step.delivered = output.text;
-    const expected = spawnSync(process.env.SAIPEN_CARRIER_PYTHON || "python",
-      [path.join(item.repo, "tools", "saipen.py"), "response", "digest",
-       "--project-root", item.project, "--reason", "final", "--json"],
-      { encoding: "utf8", timeout: 120000, windowsHide: true });
-    step.digest_status = expected.status;
-    try { step.canonical = JSON.parse(expected.stdout).text; }
-    catch (_e) { step.canonical = null; }
+    // Outcome-only steps still go through the real hook. Only delivery
+    // assertions need a second CLI process as an independent digest oracle.
+    if (!spec.outcome_only) {
+      const expected = spawnSync(process.env.SAIPEN_CARRIER_PYTHON || "python",
+        [path.join(item.repo, "tools", "saipen.py"), "response", "digest",
+         "--project-root", item.project, "--reason", "final", "--json"],
+        { encoding: "utf8", timeout: 120000, windowsHide: true });
+      step.digest_status = expected.status;
+      try { step.canonical = JSON.parse(expected.stdout).text; }
+      catch (_e) { step.canonical = null; }
+    }
     record.steps.push(step);
   }
 
   await systemStep();
-  fs.writeFileSync(item.ready, JSON.stringify({ hooks: record.hooks }));
+  fs.writeFileSync(item.ready + ".tmp", JSON.stringify({ hooks: record.hooks }));
+  fs.renameSync(item.ready + ".tmp", item.ready);
   const deadline = Date.now() + (item.wait_ms || 120000);
   while (!fs.existsSync(item.go)) {
     if (Date.now() > deadline) throw new Error("carrier handshake timed out");
@@ -290,21 +295,27 @@ process.stdout.write(JSON.stringify(results));
 """
 
 
-def _init_steps(free_form: str, valid: str) -> list[dict]:
-    return [
+def _init_steps(free_form: str, *, launcher: bool = False, first_only: bool = False) -> list[dict]:
+    steps = [
         {
             "kind": "tool",
             "input": {"tool": "bash", "sessionID": "ses_t1553"},
             "output": {"args": {"command": INIT_COMMAND}},
         },
-        {"kind": "init"},
-        {"kind": "text", "text": free_form},
-        {"kind": "text", "text": valid},
+        {"kind": "init-launcher" if launcher else "init"},
         {"kind": "text", "text": free_form},
     ]
+    # Prose-prefix cases only inspect the first delivery. Each full carrier
+    # separately checks valid output and the subsequent smuggling attempt.
+    if not first_only:
+        steps.extend([
+            {"kind": "text", "text": VALID_SURFACE, "outcome_only": True},
+            {"kind": "text", "text": free_form},
+        ])
+    return steps
 
 
-def _spawn_carrier(case: dict, workdir: Path, env: dict):
+def _spawn_carrier(case: dict, workdir: Path, env: dict, *, materialize: bool = False):
     ready = workdir / "ready.json"
     go = workdir / "go"
     driver = workdir / "driver.mjs"
@@ -322,21 +333,23 @@ def _spawn_carrier(case: dict, workdir: Path, env: dict):
         env=env,
     )
     try:
-        deadline = time.time() + 180
+        deadline = time.monotonic() + 180
         while not ready.exists():
             if proc.poll() is not None:
                 stdout, stderr = proc.communicate()
                 raise AssertionError(f"carrier exited before the handshake: {stdout!r} {stderr!r}")
-            if time.time() > deadline:
-                proc.kill()
+            if time.monotonic() > deadline:
                 raise AssertionError("carrier never reached the init handshake")
             time.sleep(0.1)
         before = json.loads(ready.read_text(encoding="utf-8"))
+        if materialize:
+            bootstrap_canonical_project(Path(case["project"]))
         go.write_text("go", encoding="utf-8")
         stdout, stderr = proc.communicate(timeout=600)
     finally:
         if proc.poll() is None:
             proc.kill()
+            proc.communicate()
     if proc.returncode != 0:
         raise AssertionError(f"carrier failed: {stderr}")
     return before, json.loads(stdout)[0]
@@ -379,14 +392,15 @@ class _PluginCarrier(unittest.TestCase):
             self.assertLessEqual(len(step["delivered"].splitlines()), 8)
             self.assertLessEqual(len(step["delivered"]), 1200)
 
-    def _run_carrier(self, steps: list[dict]):
+    def _run_carrier(self, steps: list[dict], *, materialize: bool = False):
         workdir = Path(tempfile.mkdtemp(prefix="saipen-t1553-carrier-"))
         self.addCleanup(lambda: shutil.rmtree(workdir, ignore_errors=True))
         project = workdir / "host-project"
         project.mkdir()
-        (project / "app.py").write_text("print('ordinary project')\n", encoding="utf-8")
+        if not materialize:
+            (project / "app.py").write_text("print('ordinary project')\n", encoding="utf-8")
         case = {
-            "id": "mid-session-init",
+            "id": "materialization-rebind" if materialize else "mid-session-init",
             "project": str(project),
             "repo": REPO.as_posix(),
             "agent": "test-agent",
@@ -394,7 +408,7 @@ class _PluginCarrier(unittest.TestCase):
             "launcher": str(LAUNCHER),
             "steps": steps,
         }
-        before, record = _spawn_carrier(case, workdir, _carrier_env())
+        before, record = _spawn_carrier(case, workdir, _carrier_env(), materialize=materialize)
         return before, record, project
 
     def assert_started_outside_saipen(self, before: dict, record: dict) -> None:
@@ -461,21 +475,8 @@ class RealLauncherInit(_PluginCarrier):
     the very next final response in that same session is gated.
     """
 
-    def _launcher_steps(self, free_form: str, valid: str) -> list[dict]:
-        return [
-            {
-                "kind": "tool",
-                "input": {"tool": "bash", "sessionID": "ses_t1553"},
-                "output": {"args": {"command": INIT_COMMAND}},
-            },
-            {"kind": "init-launcher"},
-            {"kind": "text", "text": free_form},
-            {"kind": "text", "text": valid},
-            {"kind": "text", "text": free_form},
-        ]
-
     def test_the_installed_launcher_init_gates_its_own_turn(self):
-        before, record, project = self._run_carrier(self._launcher_steps(FREE_FORM, VALID_SURFACE))
+        before, record, project = self._run_carrier(_init_steps(FREE_FORM, launcher=True))
         self.assert_started_outside_saipen(before, record)
 
         tool_step, init_step, first, valid, later = record["steps"][1:6]
@@ -490,7 +491,7 @@ class RealLauncherInit(_PluginCarrier):
         self.assertEqual((init_step.get("payload") or {}).get("code"), "INIT_COMPLETED")
         written = init_step["payload"]
         self.assertTrue(
-            Path(written["project_root"]) / ".saipen" / "STATE.md",
+            (Path(written["project_root"]) / ".saipen" / "STATE.md").is_file(),
             "the launcher must have written canonical STATE at the bound root",
         )
         self.assert_machine_delivery(first)
@@ -501,7 +502,8 @@ class RealLauncherInit(_PluginCarrier):
 
     def test_the_launcher_carrier_rejects_prose_before_status_too(self):
         escaped = "STATUS: done\n\n" + FREE_FORM
-        _before, record, _project = self._run_carrier(self._launcher_steps(escaped, VALID_SURFACE))
+        steps = _init_steps(escaped, launcher=True, first_only=True)
+        _before, record, _project = self._run_carrier(steps)
         first = record["steps"][3]
         self.assert_machine_delivery(first)
 
@@ -519,7 +521,7 @@ class RealInitSameTurn(_PluginCarrier):
     """
 
     def test_real_init_gates_the_final_response_of_its_own_turn(self):
-        before, record, project = self._run_carrier(_init_steps(FREE_FORM, VALID_SURFACE))
+        before, record, project = self._run_carrier(_init_steps(FREE_FORM))
         self.assert_started_outside_saipen(before, record)
 
         tool_step, init_step, first, valid, later = record["steps"][1:6]
@@ -562,7 +564,7 @@ class RealInitSameTurn(_PluginCarrier):
         steps = [
             {"kind": "init"},
             {"kind": "text", "text": FREE_FORM},
-            {"kind": "text", "text": VALID_SURFACE},
+            {"kind": "text", "text": VALID_SURFACE, "outcome_only": True},
         ]
         _before, record, _project = self._run_carrier(steps)
         _init, first, valid = record["steps"][1:4]
@@ -571,7 +573,7 @@ class RealInitSameTurn(_PluginCarrier):
 
     def test_prose_before_status_is_rejected_in_the_init_turn(self):
         escaped = "STATUS: done\n\n" + FREE_FORM
-        _before, record, _project = self._run_carrier(_init_steps(escaped, VALID_SURFACE))
+        _before, record, _project = self._run_carrier(_init_steps(escaped, first_only=True))
         first = record["steps"][3]
         self.assert_machine_delivery(first)
 
@@ -582,7 +584,7 @@ class RealInitSameTurn(_PluginCarrier):
         model request re-enters `experimental.chat.system.transform`, and the
         final response that follows it is still the init turn's response.
         """
-        steps = _init_steps(FREE_FORM, VALID_SURFACE)
+        steps = _init_steps(FREE_FORM)
         steps.insert(2, {"kind": "system"})
         _before, record, _project = self._run_carrier(steps)
         _tool, _init, model_step, first, valid, later = record["steps"][1:7]
@@ -600,7 +602,7 @@ class RealInitSameTurn(_PluginCarrier):
                 "output": {"args": {"command": INIT_COMMAND}},
             },
             {"kind": "init"},
-            {"kind": "text", "text": VALID_SURFACE},
+            {"kind": "text", "text": VALID_SURFACE, "outcome_only": True},
             {"kind": "system"},
             {"kind": "text", "text": FREE_FORM},
         ]
@@ -621,10 +623,18 @@ class MaterializationRebind(_PluginCarrier):
     about a real `saipen init` -- `RealLauncherInit` and `RealInitSameTurn` say that.
     """
 
-    def _run_materialized(self, free_form: str = FREE_FORM, valid: str | None = None):
-        # This materialized fixture is PLAN without an operator WAIT route.
-        # Only real canonical INIT owns VALID_SURFACE's required human action.
-        if valid is None:
+    def _run_materialized(self, free_form: str = FREE_FORM, *, first_only: bool = False):
+        steps = [
+            {
+                "kind": "tool",
+                "input": {"tool": "bash", "sessionID": "ses_t1553"},
+                "output": {"args": {"command": "saipen status"}},
+            },
+            {"kind": "text", "text": free_form},
+        ]
+        if not first_only:
+            # This PLAN fixture has no operator WAIT route. Only canonical
+            # INIT owns VALID_SURFACE's required human action.
             valid = _surface(
                 **{
                     "STATUS": "PLAN -- materialized",
@@ -632,63 +642,11 @@ class MaterializationRebind(_PluginCarrier):
                     "NEXT EXACT ACTION": "NONE",
                 }
             )
-        workdir = Path(tempfile.mkdtemp(prefix="saipen-t1553-materialized-"))
-        self.addCleanup(lambda: shutil.rmtree(workdir, ignore_errors=True))
-        project = workdir / "host-project"
-        project.mkdir()
-        case = {
-            "id": "materialization-rebind",
-            "project": str(project),
-            "repo": REPO.as_posix(),
-            "session": "ses_t1553",
-            "steps": [
-                {
-                    "kind": "tool",
-                    "input": {"tool": "bash", "sessionID": "ses_t1553"},
-                    "output": {"args": {"command": "saipen status"}},
-                },
-                {"kind": "text", "text": free_form},
+            steps.extend([
                 {"kind": "text", "text": valid},
                 {"kind": "text", "text": free_form},
-            ],
-        }
-        ready = workdir / "ready.json"
-        go = workdir / "go"
-        driver = workdir / "driver.mjs"
-        driver.write_text(DRIVER, encoding="utf-8")
-        request = workdir / "request.json"
-        request.write_text(
-            json.dumps({"cases": [{**case, "ready": str(ready), "go": str(go)}]}), encoding="utf-8"
-        )
-        env = _carrier_env()
-        proc = subprocess.Popen(
-            [NODE, str(driver), str(PLUGIN), str(request)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            env=env,
-        )
-        try:
-            deadline = time.time() + 180
-            while not ready.exists():
-                if proc.poll() is not None:
-                    stdout, stderr = proc.communicate()
-                    self.fail(f"carrier exited early: {stdout!r} {stderr!r}")
-                if time.time() > deadline:
-                    proc.kill()
-                    self.fail("carrier never reached the handshake")
-                time.sleep(0.1)
-            before = json.loads(ready.read_text(encoding="utf-8"))
-            # Test-authored bytes, NOT the canonical INIT effect.
-            bootstrap_canonical_project(project)
-            go.write_text("go", encoding="utf-8")
-            stdout, stderr = proc.communicate(timeout=600)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-        self.assertEqual(proc.returncode, 0, stderr)
-        return before, json.loads(stdout)[0], project
+            ])
+        return self._run_carrier(steps, materialize=True)
 
     def test_a_frozen_not_saipen_binding_upgrades_and_gates(self):
         before, record, _project = self._run_materialized()
@@ -701,7 +659,7 @@ class MaterializationRebind(_PluginCarrier):
 
     def test_prose_before_status_is_rejected(self):
         escaped = "STATUS: done\n\n" + FREE_FORM
-        _before, record, _project = self._run_materialized(free_form=escaped)
+        _before, record, _project = self._run_materialized(free_form=escaped, first_only=True)
         first = record["steps"][2]
         self.assert_machine_delivery(first)
 

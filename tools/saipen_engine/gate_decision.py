@@ -138,7 +138,9 @@ def _committed(root, receipt, binding, source, dependencies, history):
 
 def resolve(root, agent, receipt, *, dry_run=False, only_next_action=False):
     """Consume a captured decision; never authenticate a model's current text."""
-    root = Path(root)
+    from .paths import _win_long_path
+
+    root = _win_long_path(Path(root))
     try:
         snapshot = operations._read(root, observe=REPAIR_OBSERVABLE)
         docs, state, board, _tail = snapshot

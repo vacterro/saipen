@@ -266,16 +266,68 @@ def collect_facts(project_root) -> ProjectFacts:
     root = Path(project_root)
     paths: list[str] = []
     try:
-        completed = subprocess.run(
-            ["git", "-C", os.fspath(root), "ls-files", "-z", "--cached", "--others",
-             "--exclude-standard"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            check=False,
+        from .paths import _known_safe_directory, _remember_safe_directory, _scoped_safe_directory
+
+        known = _known_safe_directory(root)
+        git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+        cmd = ["git"]
+        if known is not None:
+            cmd.extend(["-c", f"safe.directory={known}"])
+        cmd.extend(
+            [
+                "-C",
+                os.fspath(root),
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--exclude=/.saipen",
+                "--",
+                ":(exclude).saipen",
+            ]
         )
+        completed = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30.0,
+            check=False,
+            env=git_env,
+        )
+        if (
+            completed.returncode != 0
+            and known is None
+            and b"dubious ownership" in (completed.stderr or b"").lower()
+        ):
+            safe_dir = _scoped_safe_directory(root)
+            if safe_dir:
+                _remember_safe_directory(root, safe_dir)
+                completed = subprocess.run(
+                    [
+                        "git",
+                        "-c",
+                        f"safe.directory={safe_dir}",
+                        "-C",
+                        os.fspath(root),
+                        "ls-files",
+                        "-z",
+                        "--cached",
+                        "--others",
+                        "--exclude-standard",
+                        "--exclude=/.saipen",
+                        "--",
+                        ":(exclude).saipen",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30.0,
+                    check=False,
+                    env=git_env,
+                )
         if completed.returncode == 0:
             paths = [p for p in completed.stdout.decode("utf-8", "replace").split("\0") if p]
-    except (OSError, ValueError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         paths = []
 
     if not paths:
@@ -291,6 +343,7 @@ def collect_facts(project_root) -> ProjectFacts:
     visual: list[str] = []
     gui: list[str] = []
     unknown: list[str] = []
+    py_candidates: list[str] = []
     for rel in paths:
         parts = rel.split("/")
         if any(part in EXCLUDED_DIRS for part in parts[:-1]):
@@ -300,11 +353,21 @@ def collect_facts(project_root) -> ProjectFacts:
             visual.append(rel)
             continue
         if suffix in _IMPORT_SUFFIXES:
-            state, detail = _probe_gui_imports(root / rel)
-            if state == _GUI_IMPORT:
-                gui.append(rel)
-            elif state == _INDETERMINATE:
-                unknown.append(f"{rel} ({detail})" if detail else rel)
+            py_candidates.append(rel)
+
+    if len(py_candidates) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(8, len(py_candidates))) as pool:
+            probe_results = list(pool.map(lambda r: _probe_gui_imports(root / r), py_candidates))
+    else:
+        probe_results = [_probe_gui_imports(root / r) for r in py_candidates]
+
+    for rel, (state, detail) in zip(py_candidates, probe_results):
+        if state == _GUI_IMPORT:
+            gui.append(rel)
+        elif state == _INDETERMINATE:
+            unknown.append(f"{rel} ({detail})" if detail else rel)
 
     return ProjectFacts(
         visual_paths=tuple(visual),
@@ -346,7 +409,11 @@ def _probe_gui_imports(path) -> tuple[str, str]:
         tree = ast.parse(raw)
     except (SyntaxError, ValueError) as exc:
         return _INDETERMINATE, f"unparseable: {type(exc).__name__}"
-    for node in ast.walk(tree):
+    # Walk only statement containers: in Python's grammar ast.Import and
+    # ast.ImportFrom are statements and can never appear inside expressions.
+    stack: list[ast.AST] = list(tree.body)
+    while stack:
+        node = stack.pop()
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if _import_root(alias.name) in GUI_TOOLKIT_ROOTS:
@@ -354,6 +421,11 @@ def _probe_gui_imports(path) -> tuple[str, str]:
         elif isinstance(node, ast.ImportFrom):
             if not node.level and _import_root(node.module or "") in GUI_TOOLKIT_ROOTS:
                 return _GUI_IMPORT, node.module or ""
+        else:
+            for attr in ("body", "orelse", "finalbody", "handlers", "cases"):
+                children = getattr(node, attr, None)
+                if children:
+                    stack.extend(children)
     return _NO_GUI, ""
 
 

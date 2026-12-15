@@ -35,15 +35,22 @@ SAIPEN_PY = TOOLS / "saipen.py"
 def _with_published_release(project: Path, version: str = "0.4.2") -> str:
     """Durable publication evidence (FINDING 3 authority): the implementation
     the verification-only ticket inherits was already released. Scenario setup,
-    not a closure shortcut."""
+    not a closure shortcut.
+
+    The canonical close artifact envelope (``operation: release_receipt``) is
+    what the release owner writes; a bare ``{commit, version, op_id}`` object is
+    the legacy shape the T-2040 publication oracle refuses to treat as an
+    operation receipt."""
     (project / ".saipen" / "kitchen").mkdir(parents=True, exist_ok=True)
     (project / ".saipen" / "kitchen" / "release_receipt.json").write_text(
         json.dumps(
             {
                 "schema_version": 2,
+                "operation": "release_receipt",
                 "op_id": "release-abc123",
                 "version": version,
                 "tag": f"v{version}",
+                "mode": "full",
                 "commit": "c0ffee",
             }
         ),

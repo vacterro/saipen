@@ -27,7 +27,7 @@ Claude Codeでは最初のプロンプトでローカル補助プロセスが起
 [![Release](https://img.shields.io/github/v/release/vacterro/saipen?sort=semver&label=release)](https://github.com/vacterro/saipen/releases)
 [![License: MIT](https://img.shields.io/github/license/vacterro/saipen?color=blue)](LICENSE)
 
-**v8.1.1** | [仕様](SPEC.md) | [ガイド](GUIDE.md) | [コア](saipen/CORE.md) | [メンテナンス](saipen/MAINTENANCE.md) | [スタイル](saipen/STYLE.md) | [UI](saipen/UI.md) | [適合性](saipen/CONFORMANCE.md) |MIT
+**v8.1.3** | [仕様](SPEC.md) | [ガイド](GUIDE.md) | [コア](saipen/CORE.md) | [メンテナンス](saipen/MAINTENANCE.md) | [スタイル](saipen/STYLE.md) | [UI](saipen/UI.md) | [適合性](saipen/CONFORMANCE.md) |MIT
 
 **ショートカット:** `cc` はコンテキストを収束まで継続し（実行中の目標があればそれを再開）、`sss` はコードを変更せず状況を表示し、`st` はチェックポイントを保存して停止する。[全19キーの一覧](saipen/RFC.md#110-command-surface)。キリル文字の同形キーも使える: `сс`, `ссс`, `аа`, `ее`, `еее`, `рр`。 `ff` → `focus`; `xx` → `cut`; `vv` → `build`; `zz` → `undo`.
 
@@ -173,8 +173,9 @@ CORE            continuation / state / checkpoint / validation       required
   ([メンテナンス § 2.1](saipen/MAINTENANCE.md#21-autonomous-transitions)).
 - **ゴールモード** — `/saipen goal <objective>`はボードを回転させ、
 目標をVERIFY/REVIEWを通して進行させ、自律的なメンテナンスに陥る
-まで、または実行が上限に達するまで(3波 / 20チケット,
-その後チェックポイントを設定し、報告する) ([メンテナンス § 2.4](saipen/MAINTENANCE.md#24-goal-mode-autonomous-execution)).
+まで継続します。実行上限は既定でOFFです。プロジェクトが明示的に有効化した場合だけ、
+従来の3波 / 20チケットではなくプロジェクト固有の上限が適用されます
+([メンテナンス § 2.4](saipen/MAINTENANCE.md#24-goal-mode-autonomous-execution))。
 - **強化**— バッチ入力は外科的な1つずつのチケットに解析される
   (CORE § 1.8); 未確定の作業を保持する dirty-tree の継続(CORE § 1.5);
 秘密のような値はログから削除される(`sk-***`) (CORE § 1.2).

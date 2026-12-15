@@ -106,7 +106,7 @@ class InjectorProfileOwnership(unittest.TestCase):
         script = self.base / "launcher-boundary.ps1"
         script.write_text(program, encoding="utf-8")
         result = subprocess.run(
-            [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(script)],
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
             env=self.environment(bash=False), cwd=self.base,
             stdin=subprocess.DEVNULL, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=120,

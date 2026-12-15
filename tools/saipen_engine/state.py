@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 from . import phases
-from .board import strict_iso_utc
+from .board import RECORD_SEPARATOR_NAMES, RECORD_SEPARATORS, record_separator_in, strict_iso_utc
 from .registry import load_registry, require_mapping, require_string_list
 
 
@@ -347,6 +347,22 @@ def safety_valve_resume_key(na: object) -> str | None:
 # instead of a stop.
 DONE_EMPTY_BRAKES = ("safety valve", "user brake", "markhunt")
 
+#: The converge-conformance stops a closure persists when its own STATE write
+#: invalidated the receipt before the route projection. ONE owner here (the
+#: WAIT grammar module) because the router, the route wrapper and the free-slot
+#: projection must recognise the same two texts (T-2261).
+CONVERGE_CREW_WAIT = (
+    "WAIT: blocked -- crew entry is refused by the conformance gate on the "
+    "current receipt; run the remediation that saipen status names and "
+    "refresh the receipt"
+)
+CONVERGE_CONTINUE_WAIT = (
+    "WAIT: blocked -- continuation is refused by the unaccepted conformance "
+    "red on the current receipt; run the remediation that saipen status "
+    "names and refresh the receipt"
+)
+CONVERGE_WAITS = (CONVERGE_CREW_WAIT, CONVERGE_CONTINUE_WAIT)
+
 
 def binding_wait(
     na: object, *, phase: object = None, empty_todo: bool = False, intent: object = None
@@ -361,13 +377,16 @@ def binding_wait(
       * anywhere else: every legal WAIT binds -- a user brake is a stop with
         one hundred workable tickets.
       * `phase: DONE` + empty `## TODO`: exactly the three fixed forms bind
-        (`safety valve`, `user brake`, the untriaged-MARKHUNT brake). The
-        safety valve must name the uniform resume key `cc`, since a pause
-        telling the user to run `saipen goal` sends them to a NEW objective
-        instead of continuing this one (T-###).
+        (`safety valve`, `user brake`, the untriaged-MARKHUNT brake), plus the
+        engine's two fixed converge-conformance stops (`CONVERGE_WAITS`,
+        T-1548b) whose premise the conformance gate re-asks. The safety valve
+        must name the uniform resume key `cc`, since a pause telling the user
+        to run `saipen goal` sends them to a NEW objective instead of
+        continuing this one (T-###).
 
-    Returns the brake name from `DONE_EMPTY_BRAKES` in the narrowed context,
-    the § 1.2 category elsewhere, and None when the WAIT does not bind.
+    Returns the brake name from `DONE_EMPTY_BRAKES` (or the converge stop's
+    category) in the narrowed context, the § 1.2 category elsewhere, and None
+    when the WAIT does not bind.
     """
     category = parse_wait(na)
     if category is None:
@@ -382,10 +401,21 @@ def binding_wait(
         return "markhunt"
     if category == "user brake":
         return "user brake"
+    if text in CONVERGE_WAITS:
+        # T-1548b: the engine's OWN converge-conformance stops. Their premise
+        # is measurable (the canonical conformance gate), not agent prose:
+        # while the red persists they are a legitimate hard stop, and
+        # `binding_brake` re-asks that gate so they stop binding the instant it
+        # accepts the route (T-2261). Leaving them out of this narrowed set
+        # made the engine's own stop fail core validation forever, with no
+        # command able to rewrite `next_action`.
+        return category
     return None
 
 
-def goal_valve_wait_is_proven(state: dict, goal_counters: dict | None) -> bool:
+def goal_valve_wait_is_proven(
+    state: dict, goal_counters: dict | None, *, root: Path | str | None = None
+) -> bool:
     """A budget WAIT needs exact counts reconstructed from canonical history.
 
     The caller owns that history snapshot. STATE or WAIT wording alone cannot
@@ -404,7 +434,7 @@ def goal_valve_wait_is_proven(state: dict, goal_counters: dict | None) -> bool:
     from .goal_authority import budget_exhausted
 
     waves, tickets = counts
-    if not budget_exhausted(state):
+    if not budget_exhausted(state, root):
         return False
     expected = (f"WAIT: safety valve reached ({waves} waves / {tickets} tickets) "
                 "-- run 'cc' to continue")
@@ -421,7 +451,9 @@ def safety_valve_wait_text(state: dict) -> str:
     )
 
 
-def binding_brake(state: dict, *, empty_todo: bool = False) -> tuple[str, str] | None:
+def binding_brake(
+    state: dict, *, empty_todo: bool = False, root: Path | str | None = None
+) -> tuple[str, str] | None:
     """The ONE authoritative hard-stop truth (T-1322).
 
     Both the continuation router (`router.route_next`) and the mutation
@@ -467,10 +499,59 @@ def binding_brake(state: dict, *, empty_todo: bool = False) -> tuple[str, str] |
         empty_todo=empty_todo,
         intent=state.get("execution_intent"),
     ):
-        return ("wait", f"persisted WAIT binds in this context: {na[:60]!r}")
+        from .goal_authority import budget_policy
+
+        # SAIHANDOFF 30.11.26: the converge-conformance WAIT's premise is the
+        # conformance gate REFUSING the crew entry -- a CURRENT_FAIL measured
+        # on the current receipt. Once the receipt is refreshed (CURRENT_PASS)
+        # or merely unproven (stale/not-run; the router's own rule: unproven
+        # statuses never stop a fresh project), the premise is false and the
+        # brake must not keep new authorized Work out. The router already
+        # routes the action this WAIT replaced (converge-wait-stale), so the
+        # brake and the route finally agree. A CURRENT_FAIL keeps binding.
+        if str(na).strip() in CONVERGE_WAITS and root is not None:
+            try:
+                from .conformance import (
+                    CONFORMANCE_DISPOSITION_REMEDIATION_REQUIRED,
+                    conformance_decision,
+                )
+
+                decision = conformance_decision(root, gate="core")
+                # T-1018: a narrow HISTORICAL_AUTHORITY_DEBT decision
+                # (blocks_unrelated_work False) also falsifies the premise:
+                # the gate itself says unrelated work proceeds. Without this
+                # the persisted WAIT kept binding while the router (fixed
+                # alike) routed past it forever -- admission and routing
+                # disagreeing is the exact T-2261 defect class.
+                if decision.get("historical_authority_debt_only"):
+                    return None
+                if (
+                    decision.get("disposition")
+                    != CONFORMANCE_DISPOSITION_REMEDIATION_REQUIRED
+                ):
+                    return None
+            except Exception:
+                # A decision that cannot be read proves nothing; keep the
+                # persisted brake rather than fail open.
+                pass
+
+        # T-2271: under `execution_intent: goal` a safety-valve WAIT states a
+        # BUDGET boundary. When the valve is switched OFF there is no budget to
+        # be at, so the stale line is not a premise and must not keep the
+        # project stopped: otherwise switching the cap off would leave every
+        # previously capped project permanently braked by text nobody owns.
+        # While the valve is ARMED the line binds exactly as before, whatever
+        # the counters say -- a WAIT is a WAIT. Outside goal intent the switch
+        # says nothing either.
+        if not (
+            state.get("execution_intent") == "goal"
+            and parse_wait(na) == "safety valve"
+            and not budget_policy(root)["enabled"]
+        ):
+            return ("wait", f"persisted WAIT binds in this context: {na[:60]!r}")
     from .goal_authority import budget_exhausted, persistent
 
-    if budget_exhausted(state) and not persistent(state):
+    if budget_exhausted(state, root) and not persistent(state):
         return (
             "wait",
             "safety valve budget exhausted without renewal: "
@@ -930,25 +1011,41 @@ def persisted_home_access(home: object) -> tuple[str, str | None]:
                 f"STATE.saipen_home {text!r} does not resolve to a directory on this machine",
             )
         boots = [path / "saipen" / "BOOT.md", path / "BOOT.md"]
-        if not any(candidate.is_file() for candidate in boots):
-            for candidate in boots:
-                # `is_file` reads a refusal as absence on some interpreters.
-                try:
-                    os.stat(candidate)
-                except PermissionError:
-                    return HOME_INACCESSIBLE, denied
-                except OSError:
-                    continue
+        boot = None
+        for candidate in boots:
+            # A presence probe is not a readability probe. On Windows the
+            # owner of a file keeps implicit attribute rights even under an
+            # explicit deny, so `is_file`/`os.stat` SUCCEED for an install
+            # this account may not read -- and a marker behind a denied
+            # ancestor stats as FileNotFoundError, indistinguishable from a
+            # genuinely missing one. Opening for read is the one honest
+            # probe: PermissionError is an accessibility fact (never rebound,
+            # T-1647), any other refusal is absence.
+            try:
+                with open(candidate, "rb"):
+                    boot = candidate
+                    break
+            except PermissionError:
+                return HOME_INACCESSIBLE, denied
+            except OSError:
+                continue
+        if boot is None:
             return (
                 HOME_DEAD,
                 f"STATE.saipen_home {text!r} has no saipen/BOOT.md -- the "
                 f"cold-start kernel is not there",
             )
-        missing = [
-            Path(*parts).as_posix()
-            for parts in HOME_LAYOUT_MARKERS
-            if not path.joinpath(*parts).is_file()
-        ]
+        missing = []
+        for parts in HOME_LAYOUT_MARKERS:
+            marker = path.joinpath(*parts)
+            try:
+                with open(marker, "rb"):
+                    continue
+            except PermissionError:
+                return HOME_INACCESSIBLE, denied
+            except OSError:
+                pass
+            missing.append(marker.as_posix())
     except PermissionError:
         return HOME_INACCESSIBLE, denied
     except OSError:
@@ -1020,12 +1117,18 @@ def home_refusal(home: object) -> tuple[str, str, str | None] | None:
         diagnosis = diagnose_install_mismatch(home)
         if diagnosis["status"] == STATUS_PERSISTED_HOME_UNREADABLE:
             return CODE_HOME_INACCESSIBLE, str(diagnosis["detail"]), None
-        if diagnosis["is_blocking"]:
-            return (
-                CODE_HOME_DEAD,
-                f"home-divergent: {diagnosis['detail']}",
-                HOME_REBIND_ROUTE,
-            )
+        # T-2292 / SRC-471:R001 (F01): a USABLE divergent home is NOT dead.
+        # The route this branch used to recommend (`rebind-home --auto`)
+        # answers HOME_STABLE for same-generation divergence, so refusing
+        # here sent every admission and ordinary mutation into a
+        # HOME_DEAD -> rebind --auto -> HOME_STABLE -> HOME_DEAD loop. The
+        # running engine's own provenance (install fingerprints, running vs
+        # named homes) stays on every evidence record through the install
+        # identity diagnosis, so attribution stays truthful while the binding
+        # keeps working. Only a strictly newer running generation moves the
+        # binding, through the gated convergence in _converge_home_binding
+        # -- never through a refusal loop.
+        return None
     return None
 
 
@@ -1120,6 +1223,21 @@ def _render_value(value) -> str:
     text = str(value)
     if text == "":
         return '""'
+    # A scalar must render as exactly one frontmatter LINE. Quoting is not a
+    # refuge here: `parse_frontmatter` splits the document on every boundary
+    # `str.splitlines()` honours (LF, CR, VT, FF, NEL, U+2028, U+2029), and the
+    # decoder collapses a quoted body only after that split, so a separator
+    # inside a value reopens the record no matter how it is quoted. The only
+    # honest answer is to refuse the value (T-1606).
+    separator = record_separator_in(text)
+    if separator is not None:
+        index = RECORD_SEPARATORS.index(separator)
+        raise ValueError(
+            f"STATE scalar carries a physical record separator "
+            f"({RECORD_SEPARATOR_NAMES[index]}); one STATE field must be one "
+            f"frontmatter line -- a separator would inject a field no writer "
+            f"set"
+        )
     would_retype = re.fullmatch(r"-?\d+", text) is not None or text in ("true", "false")
     needs_quote = (
         would_retype

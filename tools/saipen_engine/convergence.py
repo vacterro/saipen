@@ -454,6 +454,7 @@ def source_worktree_deltas(root: Path) -> list[str] | None:
                 ":(exclude).saipen",
             ],
             capture_output=True,
+            timeout=30.0,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -577,6 +578,98 @@ def attribution_problems(root: Path, receipt_snapshot=None) -> list[str]:
                 f"attributed path {rel} changed after its reviewed scope -- stale, refuse"
             )
     return problems
+
+
+def unclaimed_dirty_paths(root: Path | str, *, receipt_snapshot=None) -> list[dict]:
+    """Read-only scan of dirty paths in the workspace and direct nested Git product repos
+    that no active/reviewed Work scope claims (SRC-501 F5).
+
+    Never mutates any repository and never fails status when git is unavailable.
+    """
+    import subprocess
+
+    base = Path(root)
+    try:
+        claims, _problems = _attribution_snapshot(base, receipt_snapshot)
+    except Exception:
+        claims = {}
+    claimed_paths = set(claims.keys())
+
+    skip_dirs = {".git", ".saipen", "_work", "node_modules", ".venv", "__pycache__", ".pytest_cache"}
+    repos: list[tuple[str, Path]] = []
+    if (base / ".git").exists():
+        repos.append((".", base))
+    try:
+        for child in sorted(base.iterdir()):
+            if child.name in skip_dirs or child.name.startswith("."):
+                continue
+            if child.is_dir() and not child.is_symlink() and (child / ".git").exists():
+                repos.append((child.name, child))
+    except OSError:
+        pass
+
+    nested_names = {label for label, _ in repos if label != "."}
+    results: list[dict] = []
+    for label, repo_dir in repos:
+        try:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    f"safe.directory={repo_dir.as_posix()}",
+                    "-C",
+                    str(repo_dir),
+                    "status",
+                    "--porcelain=v1",
+                    "-uall",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode != 0:
+            continue
+        dirty: list[str] = []
+        for raw_line in proc.stdout.splitlines():
+            if len(raw_line) < 4:
+                continue
+            path_part = raw_line[3:].strip()
+            if " -> " in path_part:
+                path_part = path_part.split(" -> ", 1)[1].strip()
+            if path_part.startswith('"') and path_part.endswith('"'):
+                path_part = path_part[1:-1]
+            norm = path_part.replace("\\", "/")
+            while norm.startswith("./"):
+                norm = norm[2:]
+            if not norm:
+                continue
+            if label == "." and (
+                norm.startswith(".saipen/")
+                or norm == ".saipen"
+                or norm.startswith("_work/")
+                or norm.rstrip("/") in nested_names
+            ):
+                continue
+            full_rel = norm if label == "." else f"{label}/{norm}"
+            if full_rel in claimed_paths or norm in claimed_paths:
+                continue
+            dirty.append(norm)
+        if dirty:
+            dirty = sorted(set(dirty))
+            results.append(
+                {
+                    "repo": label,
+                    "count": len(dirty),
+                    "paths": dirty[:50],
+                    "truncated": len(dirty) > 50,
+                }
+            )
+    return results
 
 
 def _quick_hash(raw: bytes) -> str:

@@ -460,6 +460,12 @@ class PermissionsDiagnosticTests(_GitProject):
         # resolve_project_root refuses a directory with no .saipen/; the
         # diagnostic itself never reads canonical state.
         (self.root / ".saipen").mkdir()
+        (self.root / ".saipen" / "STATE.md").write_text(
+            "---\nphase: DONE\ntask: none\nnext_action: none\nblocker: none\n"
+            "agent: test-agent\nsaipen_version: 7\nschema_version: 3\n"
+            "mode: full\nupdated: 2026-09-12T00:01:00Z\n---\n",
+            encoding="utf-8",
+        )
 
     def _cli(self, *args: str) -> tuple[int, dict]:
         buffer = io.StringIO()

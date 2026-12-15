@@ -1195,15 +1195,20 @@ def state_report() -> list[str]:
     return lines
 
 
-def machine_runtime_drift(home: Path | None = None) -> str | None:
+def machine_runtime_drift(
+    home: Path | None = None,
+    *,
+    source_root: Path | str | None = None,
+) -> str | None:
     """`STALE: ...` when a machine runtime projected from this source is not
     this source's generation; None when it is, or when this source owns none.
     Read-only: the half `--check` may run."""
     home = HOME if home is None else home
+    tracked = Path(source_root) if source_root is not None else home
     try:
         from saipen_engine import machine_runtime
 
-        if not machine_runtime.follows(home):
+        if not machine_runtime.follows(tracked) and not machine_runtime.follows(home):
             return None
         status = machine_runtime.status(canonical=home)
     except Exception as exc:  # a report never fails the run that prints it
@@ -1213,7 +1218,11 @@ def machine_runtime_drift(home: Path | None = None) -> str | None:
     return f"STALE: machine runtime {status.get('root')} ({status.get('code')})"
 
 
-def converge_machine_runtime(home: Path | None = None) -> str | None:
+def converge_machine_runtime(
+    home: Path | None = None,
+    *,
+    source_root: Path | str | None = None,
+) -> str | None:
     """Refresh the machine runtime on the run that refreshes the agent homes.
 
     T-1647. The accounts that cannot read this install run its projection, so
@@ -1226,7 +1235,7 @@ def converge_machine_runtime(home: Path | None = None) -> str | None:
     try:
         from saipen_engine.host_integration import refresh_machine_runtime
 
-        step = refresh_machine_runtime(home)
+        step = refresh_machine_runtime(home, source_root=source_root)
     except Exception as exc:
         return f"machine runtime NOT refreshed: {exc}"
     if step is None:
@@ -1258,6 +1267,14 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="record this revision in the stamp (for a source tree with no git)",
     )
+    ap.add_argument(
+        "--source-root",
+        default=None,
+        help=(
+            "canonical repository root that a published snapshot represents "
+            "(anchors machine-runtime convergence without reading dirty clone bytes)"
+        ),
+    )
     args = ap.parse_args(argv)
 
     try:
@@ -1278,7 +1295,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # The machine runtime rides every run that may write, before any early
     # exit: it has no agent home of its own to be found stale by.
-    machine_line = machine_runtime_drift() if args.check else converge_machine_runtime()
+    machine_line = (
+        machine_runtime_drift(source_root=args.source_root)
+        if args.check
+        else converge_machine_runtime(source_root=args.source_root)
+    )
     if machine_line:
         print(machine_line)
 

@@ -277,14 +277,14 @@ if IS_WINDOWS:  # pragma: no cover - platform branch, exercised on Windows only
         buffer = ctypes.create_string_buffer(count)
         got = 0
         while got < count:
-            if time.monotonic() > deadline:
-                raise TransportError("timeout", "peer did not finish its frame")
             available_bytes = wintypes.DWORD(0)
             if not _KERNEL32.PeekNamedPipe(
                 handle, None, 0, None, ctypes.byref(available_bytes), None
             ):
                 raise TransportError("io", "peer closed the pipe")
             if available_bytes.value == 0:
+                if time.monotonic() > deadline:
+                    raise TransportError("timeout", "peer did not finish its frame")
                 time.sleep(_POLL_SECONDS)
                 continue
             chunk = min(count - got, available_bytes.value)

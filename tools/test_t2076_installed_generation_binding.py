@@ -1,4 +1,4 @@
-"""T-2076: an external closure binds the RECORDED installed generation.
+"""T-2076 / T-2239: an external closure binds the RECORDED installed generation.
 
 An EX receipt records the engine generation that EXECUTED the sealed
 verification, and revalidation is refused unless that executor is the install
@@ -8,14 +8,19 @@ from a release candidate reported "the dependency moved" for a checkout that
 moved nothing. This suite proves the repaired predicate:
 
   1 candidate checkout, receipt sealed against installed A  -> current
-  2 ACTUAL installed A -> C                                 -> stale, named
+  2 ACTUAL installed A -> C                                 -> drift REPORTED
   3 missing / incoherent / fingerprinted-out recorded home  -> fail closed
   4 standard run from the recorded install                  -> unchanged
-  5 legacy pointer (no absolute home)                       -> unchanged
+  5 legacy pointer (no absolute home)                        -> drift via running engine
   6 closure resolver and validator                          -> one verdict
 
-Run standalone:
-    python tools/test_t2076_installed_generation_binding.py
+T-2239 amends ONE half of that contract: a moved generation is RECORDED
+PROVENANCE, not invalidation. The receipt's subject is the external
+implementation it names; the engine is the instrument that ran the checks, and
+instrument bytes moving cannot make an external verification false. The move
+is still reported (`engine_generation_drift`, and a validator WARN), so no
+closure silently inherits old evidence, and an unprovable install still fails
+closed (case 3).
 """
 
 from __future__ import annotations
@@ -183,6 +188,14 @@ def _problems(root: Path) -> list[str]:
     return external_mod.resolution_problems(root, "T-030", _ticket(root))
 
 
+def _drift(root: Path) -> dict | None:
+    """The engine-generation diagnostic for the cited receipt, or None."""
+    receipt_id = board_mod.external_evidence(_ticket(root))
+    if not receipt_id:
+        return None
+    return external_mod.engine_generation_drift(root, external_mod.load_receipt(root, receipt_id))
+
+
 def _run_validator(root: Path) -> str:
     proc = subprocess.run(
         [
@@ -260,19 +273,22 @@ class InstalledGenerationBindingTests(unittest.TestCase):
         after = [path.read_bytes() for path in external_mod.existing_receipts(root)]
         self.assertEqual(after, before, "a read-only check must not rewrite the receipt")
 
-    # -- 2: an actual install move makes the same receipt stale ---------------
+    # -- 2: an install move is PROVENANCE, not invalidation (T-2239) ----------
 
-    def test_installed_generation_move_turns_the_same_receipt_stale(self):
+    def test_installed_generation_move_is_reported_as_provenance_drift(self):
         root = _project(self.base)
         _seal_receipt(root, identity=self.identity_a)
 
         _point_state(root, self.gen_b)
 
-        problems = _problems(root)
-        self.assertEqual(len(problems), 1, problems)
-        self.assertIn("installed generation", problems[0])
-        self.assertIn("dependency moved", problems[0])
-        self.assertIn(self.identity_b["engine_digest"][:23], problems[0])
+        # T-2239: the receipt's subject is the external implementation; the
+        # engine is the instrument. A move no longer falsifies the closure.
+        self.assertEqual(_problems(root), [])
+        drift = _drift(root)
+        self.assertIsNotNone(drift, "a move must still be REPORTED, never silent")
+        self.assertEqual(drift["recorded"], self.identity_a["engine_digest"])
+        self.assertEqual(drift["current"], self.identity_b["engine_digest"])
+        self.assertEqual(drift["where"], "installed generation")
 
     # -- 3: a declared home that cannot be authenticated fails closed ---------
 
@@ -311,24 +327,25 @@ class InstalledGenerationBindingTests(unittest.TestCase):
         _seal_receipt(root)
 
         self.assertEqual(_problems(root), [])
+        self.assertIsNone(_drift(root))
 
         _point_state(root, self.gen_b)
-        problems = _problems(root)
-        self.assertEqual(len(problems), 1, problems)
-        self.assertIn("dependency moved", problems[0])
+        # The closure survives; only the diagnostic appears (T-2239).
+        self.assertEqual(_problems(root), [])
+        self.assertIsNotNone(_drift(root))
 
     # -- 5: a legacy pointer keeps the running-engine comparison --------------
 
-    def test_legacy_pointer_keeps_the_running_engine_comparison(self):
+    def test_legacy_pointer_diagnoses_against_the_running_engine(self):
         root = _project(self.base)
         _seal_receipt(root, identity=self.identity_a)
 
         _point_state(root, "scheduled-source")
 
-        problems = _problems(root)
-        self.assertEqual(len(problems), 1, problems)
-        self.assertIn("running engine", problems[0])
-        self.assertIn("dependency moved", problems[0])
+        self.assertEqual(_problems(root), [])
+        drift = _drift(root)
+        self.assertIsNotNone(drift)
+        self.assertEqual(drift["where"], "running engine")
 
     # -- 6: the closure resolver and the validator share the ONE verdict ------
 
@@ -343,9 +360,10 @@ class InstalledGenerationBindingTests(unittest.TestCase):
 
         _point_state(root, self.gen_b)
         verdict = closure_mod.resolve_implementation_source(root, "T-030")
-        self.assertFalse(verdict.ok)
-        self.assertIn("dependency moved", verdict.detail)
-        self.assertIn("closure provenance does not resolve", _run_validator(root))
+        self.assertTrue(verdict.ok, verdict.detail)
+        report = _run_validator(root)
+        self.assertNotIn("closure provenance does not resolve", report)
+        self.assertIn("closure_provenance_drift", report)
 
 
 if __name__ == "__main__":

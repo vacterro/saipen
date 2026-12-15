@@ -26,11 +26,20 @@ class CredentialFinding:
         return f"{self.path}: {self.pattern} x{self.occurrences} sha256:{self.blob_sha256[:16]}"
 
 
+class ScanIncomplete(RuntimeError):
+    """An export member could not be inspected, so no PASS may be claimed."""
+
+    def __init__(self, path: str, reason: str) -> None:
+        self.path = path
+        self.reason = reason
+        super().__init__(f"incomplete credential scan for {path}: {reason}")
+
+
 # Shape detectors.  These deliberately require the surrounding assignment or
 # a non-fixture body so test fixtures such as `sk-live-SECRET-VALUE` and
 # `ghp_abcdefgh...` remain exportable.
 _PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
-    ("EXA_API_KEY_ASSIGNMENT", re.compile(rb"EXA_API_KEY\s*[:=]\s*[\"']?(?!exa-(?:SYNTHETIC|TEST|SENTINEL|EXAMPLE))[A-Za-z0-9_\-]{16,}")),
+    ("EXA_API_KEY_ASSIGNMENT", re.compile(rb"EXA_API_KEY[\"']?\s*[:=]\s*[\"']?(?!exa-(?:SYNTHETIC|TEST|SENTINEL|EXAMPLE))[A-Za-z0-9_\-]{16,}")),
     ("OPENAI_LIVE_KEY", re.compile(rb"\bsk-(?!live-|ant-|1234|test|dummy|example)[A-Za-z0-9]{20,}\b")),
     ("ANTHROPIC_LIVE_KEY", re.compile(rb"\bsk-ant-(?!SENTINEL|TEST|EXAMPLE)[A-Za-z0-9]{16,}\b")),
     ("GITHUB_LIVE_TOKEN", re.compile(rb"\bgh[pousr]_(?!abcdefgh|012345|test|dummy)[A-Za-z0-9]{20,}\b")),
@@ -42,13 +51,19 @@ _PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
 
 
 # The detector's own source and its synthetic test fixture necessarily contain
-# the pattern text. They are scanner code, not credentials.
-_SELF_SCAN_EXEMPT = ("export_security.py", "content_scan.py")
+# the pattern text. They are scanner code, not credentials. Exact relative
+# paths only: a substring rule would exempt any file whose name merely ends in
+# one of these names.
+_SELF_SCAN_EXEMPT = frozenset({
+    "tools/saipen_engine/export_security.py",
+    "tools/content_scan.py",
+})
 
 
 def scan_bytes(path: str, data: bytes) -> list[CredentialFinding]:
     """Return digest-only findings for one export member's bytes."""
-    if any(name in path for name in _SELF_SCAN_EXEMPT):
+    normalized = path.replace("\\", "/").lstrip("/")
+    if normalized in _SELF_SCAN_EXEMPT:
         return []
     digest = hashlib.sha256(data).hexdigest()
     findings: list[CredentialFinding] = []
@@ -65,9 +80,11 @@ def scan_export_members(project_root, members) -> list[CredentialFinding]:
     findings: list[CredentialFinding] = []
     for rel in members:
         target = root / rel
+        if target.is_dir():
+            continue
         try:
             data = target.read_bytes()
-        except OSError:
-            continue
+        except OSError as exc:
+            raise ScanIncomplete(str(rel), type(exc).__name__) from None
         findings.extend(scan_bytes(str(rel), data))
     return findings

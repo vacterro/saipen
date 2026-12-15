@@ -147,7 +147,7 @@ class Profiles(unittest.TestCase):
 
         if os.name == "nt":
             self.assertIsNotNone(POWERSHELL, "PowerShell runtime unavailable")
-            command = [POWERSHELL, "-NoProfile", "-NonInteractive", "-File",
+            command = [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
                        str(ROOT / "bootstrap" / "inject.ps1"), "-SkillHome", str(ROOT / "saipen"),
                        "-AdapterId", "claude"]
         else:

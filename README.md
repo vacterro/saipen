@@ -8,7 +8,7 @@
 
 Project memory lives beside the code in plain files, so a cold agent can resume from the persisted next action without relying on chat history or one vendor's memory.
 
-[![Version](https://img.shields.io/badge/version-8.1.0-D4B86A?style=flat-square)](VERSION)
+[![Version](https://img.shields.io/badge/version-8.1.3-D4B86A?style=flat-square)](VERSION)
 [![Validation](https://github.com/vacterro/saipen/actions/workflows/validate.yml/badge.svg)](https://github.com/vacterro/saipen/actions/workflows/validate.yml)
 [![Release](https://img.shields.io/github/v/release/vacterro/saipen?sort=semver&label=release&style=flat-square)](https://github.com/vacterro/saipen/releases)
 [![License](https://img.shields.io/github/license/vacterro/saipen?style=flat-square&color=blue)](LICENSE)
@@ -28,7 +28,7 @@ For Claude Code, a local helper starts on the first prompt and exits when idle w
 [![Release](https://img.shields.io/github/v/release/vacterro/saipen?sort=semver&label=release)](https://github.com/vacterro/saipen/releases)
 [![License: MIT](https://img.shields.io/github/license/vacterro/saipen?color=blue)](LICENSE)
 
-**v8.1.0** | [Spec](SPEC.md) | [Guide](GUIDE.md) | [Core](saipen/CORE.md) | [Maintenance](saipen/MAINTENANCE.md) | [Style](saipen/STYLE.md) | [UI](saipen/UI.md) | [Conformance](saipen/CONFORMANCE.md) | MIT
+**v8.1.3** | [Spec](SPEC.md) | [Guide](GUIDE.md) | [Core](saipen/CORE.md) | [Maintenance](saipen/MAINTENANCE.md) | [Style](saipen/STYLE.md) | [UI](saipen/UI.md) | [Conformance](saipen/CONFORMANCE.md) | MIT
 
 **Shortcut keys.** A shortcut is the whole message, never a prefix: `cc` continues, `sss` reports status, `st` stops; Cyrillic twins `сс`, `ссс`, `аа`, `ее`, `еее`, `рр` work too. [Full 19-key map](saipen/CORE.md#110-command-surface). `ff` → `focus`; `xx` → `cut`; `vv` → `build`; `zz` → `undo`.
 
@@ -239,8 +239,10 @@ is still a complete continuation protocol — a cold agent still resumes.
   ([Maintenance § 2.1](saipen/MAINTENANCE.md#21-autonomous-transitions)).
 - **Goal Mode** — `/saipen goal <objective>` pivots the board and runs the
   objective forward through VERIFY/REVIEW, falling into autonomous maintenance
-  until the completion rule fires or the run hits its cap (3 waves / 20 tickets,
-  then checkpoints and reports) ([Maintenance § 2.4](saipen/MAINTENANCE.md#24-goal-mode-autonomous-execution)).
+  until the completion rule fires. The goal execution budget is optional and
+  **off by default**; when a project or session arms it explicitly, the
+  configured checkpoint (shipped ceilings 3 waves / 20 tickets) makes the run
+  checkpoint and report ([Maintenance § 2.4](saipen/MAINTENANCE.md#24-goal-mode-autonomous-execution)).
 - **Hardening** — batch input is parsed into surgical one-by-one tickets
   (CORE § 1.8); dirty-tree continuation preserves uncommitted work (CORE § 1.5);
   secret-like values are redacted from logs (`sk-***`) (CORE § 1.2).
@@ -402,5 +404,5 @@ For reproducible bugs and durable feature requests, use [this repository's GitHu
 
 <!-- VACTERRO_SUPPORT:BEGIN -->
 ---
-<sub>If this project is useful to you, optional support: [Buy Me a Coffee](https://buymeacoffee.com/vacuum34) · [Boosty](https://boosty.to/vacuum34/donate) · [PayPal](https://paypal.me/AlexNelin) · [Revolut](https://revolut.me/alexnf7xb) · [other ways](https://github.com/vacterro/vacterro/blob/main/SUPPORT.md)</sub>
+<sub>If this project is useful to you, optional support: [Buy Me a Coffee](https://buymeacoffee.com/vacuum34) · [Boosty](https://boosty.to/vacuum34/donate) · [PayPal](https://paypal.me/AlexNelin) · [other ways](https://github.com/vacterro/vacterro/blob/main/SUPPORT.md)</sub>
 <!-- VACTERRO_SUPPORT:END -->

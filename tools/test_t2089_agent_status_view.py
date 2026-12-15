@@ -107,6 +107,8 @@ class AgentViewParity(unittest.TestCase):
             "board_errors",
         ):
             self.assertEqual(agent.get(key), full.get(key), key)
+        for field in ("disposition", "next_command", "operator_action_due", "reason_code"):
+            self.assertEqual(agent["automation"][field], full["automation"][field], field)
         # Every full-projection blocker group appears with the same class.
         full_groups = {
             g["shared_blocker_id"]: g for g in full.get("blocker_projection", {}).get("groups", [])

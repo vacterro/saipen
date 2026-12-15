@@ -67,6 +67,16 @@ CODE_FREEBUFF_PROVENANCE_MISSING = "FREEBUFF_OPERATOR_PROVENANCE_MISSING"
 #: An operator carrier exists for these bytes but this session cannot prove it
 #: delivered them. The safe failure: never promote another turn's envelope.
 CODE_HOST_PROVENANCE_UNAVAILABLE = "HOST_PROVENANCE_UNAVAILABLE"
+#: Diagnostic code when the actual execution host exposes no native user-submit
+#: hook callback capable of delivering authenticated operator origin.
+CODE_HOST_NATIVE_INGRESS_UNSUPPORTED = "HOST_NATIVE_INGRESS_UNSUPPORTED"
+
+#: Explicit provenance classifications (Campaign XXII: distinguish stale carrier,
+#: unverified new event, authenticated current session, and resumable Work).
+PROV_STALE_CARRIER = "STALE_CARRIER_NOT_REUSABLE"
+PROV_NEW_UNVERIFIED = "NEW_OPERATOR_EVENT_UNVERIFIED"
+PROV_CURRENT_AUTHENTICATED = "CURRENT_SESSION_AUTHENTICATED"
+PROV_EXISTING_RESUMABLE = "EXISTING_WORK_RESUMABLE"
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -98,6 +108,101 @@ def is_freebuff_host(env: dict | None = None) -> bool:
         if env.get(k):
             return True
     return env.get("AGENT_HOST") == "freebuff" or env.get("SAIPEN_HOST") == "freebuff"
+
+
+def host_runtime_diagnosis(
+    root: Path | str | None = None,
+    env: dict | None = None,
+    *,
+    pid: int | None = None,
+    chain=None,
+    signer_of=None,
+) -> dict:
+    """Truthful cross-host runtime diagnosis from OS ancestry first.
+
+    Never infers host identity from the opened project/workspace folder name
+    (e.g., Antigravity opened on workspace `_ZAICODE` is Antigravity, never
+    ZAICODE). Surfaces conflicting ambient environment markers explicitly so
+    machine-wide vars (`ZAICODE_HOME`, `SAIPEN_INGRESS_HOOK`) cannot cause a
+    false cross-host diagnosis.
+    """
+    from . import goal_authority
+    from . import host_authority_process as _proc
+
+    host_info = _proc.identify_actual_host(env=env, pid=pid, chain=chain, signer_of=signer_of)
+    actual_host = host_info["actual_host"]
+    cap = (
+        goal_authority.host_ingress_capability(host=actual_host, env=env)
+        if actual_host and actual_host != "unknown"
+        else None
+    )
+    if cap is None:
+        ingress_state = "unknown"
+        ingress_code = None
+    elif cap.get("host_prompt_available"):
+        ingress_state = "supported"
+        ingress_code = None
+    else:
+        ingress_state = "unsupported"
+        ingress_code = CODE_HOST_NATIVE_INGRESS_UNSUPPORTED
+    opened_project = None
+    if root is not None:
+        with suppress(OSError, ValueError):
+            opened_project = str(Path(root).resolve())
+    return {
+        "actual_host": actual_host,
+        "actual_host_source": host_info["source"],
+        "actual_host_pid": host_info["host_pid"],
+        "actual_host_image": host_info["host_image"],
+        "actual_host_signer": host_info["host_signer"],
+        "opened_project": opened_project,
+        "native_operator_ingress": ingress_state,
+        "native_ingress_code": ingress_code,
+        "host_capability": cap,
+        "misleading_env_markers": host_info["misleading_env_markers"],
+        "env_conflict": host_info["env_conflict"],
+    }
+
+
+def classify_ingress_boundary(
+    provenance: object,
+    authority: dict | None = None,
+    *,
+    existing_work: str | None = None,
+) -> dict:
+    """Explicit separation between admission, capture, candidate, preemption,
+    goal/budget pivots, and publication/external actions.
+
+    Prevents conflating data capture or local non-preempting candidate intake
+    with privileged operator seat claims, active-work preemption, or goal pivots.
+    """
+    prov = provenance if isinstance(provenance, dict) else {}
+    auth = authority if isinstance(authority, dict) else authority_for_provenance(prov)
+    classification = prov.get("provenance_classification")
+    if not classification:
+        if auth.get("user_explicit"):
+            classification = PROV_CURRENT_AUTHENTICATED
+        elif prov.get("code") == CODE_HOST_PROVENANCE_UNAVAILABLE:
+            classification = PROV_STALE_CARRIER
+        elif existing_work:
+            classification = PROV_EXISTING_RESUMABLE
+        else:
+            classification = PROV_NEW_UNVERIFIED
+    return {
+        "provenance_classification": classification,
+        "witness": auth.get("witness", WITNESS_MODEL),
+        "existing_work": existing_work,
+        "boundaries": {
+            "data_capture": bool(auth.get("capture", True)),
+            "local_work_candidate": bool(auth.get("local_work", True)),
+            "seat_claim": bool(auth.get("user_explicit")),
+            "active_work_preemption": bool(auth.get("preempt_active_work")),
+            "goal_or_budget_pivot": bool(
+                auth.get("goal_pivot") or auth.get("reset_bounded_authority")
+            ),
+            "publication_or_external": bool(auth.get("external_action", False)),
+        },
+    }
 
 
 def authority_for_provenance(
@@ -298,8 +403,136 @@ def _reachable_route(env: dict | None) -> str | None:
     return file_route(env.get(ENV_TASK_FILE))
 
 
+def _carrier_message_id(task_file: str | None) -> str | None:
+    """Extract the host delivery/message id from a deterministic carrier path.
+
+    ZAICODE and sibling hosts store exact per-message transport bytes at
+    ``<project>/.saipen/cache/operator-task/<message_id>/operator-task.txt``.
+    When a CLI caller passes ``--file <carrier>``, this binds the witness check
+    to that specific delivery instead of comparing against an unrelated earlier
+    pending ingress in the same session (SAIHANDOFF XXIV §4).
+    """
+    raw = str(task_file or "").strip()
+    if not raw:
+        return None
+    normalized = raw.replace("\\", "/")
+    marker = "/.saipen/cache/operator-task/"
+    idx = normalized.lower().rfind(marker)
+    if idx < 0:
+        return None
+    rest = normalized[idx + len(marker) :]
+    parts = [p for p in rest.split("/") if p]
+    if len(parts) == 2 and parts[1].lower() == "operator-task.txt":
+        return parts[0]
+    return None
+
+
+def _is_continuation_text(text: object) -> bool:
+    """True when ``text`` is a command or target-free natural-language resume."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    from .cold_recovery import is_continuation_command
+    from .entry import is_natural_continuation_text
+
+    return bool(is_continuation_command(text) or is_natural_continuation_text(text))
+
+
+def _same_path(left: str | None, right: str | None) -> bool:
+    if not left or not right:
+        return False
+    try:
+        return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(
+            str(Path(right).resolve())
+        )
+    except OSError:
+        return os.path.normcase(left.replace("\\", "/")) == os.path.normcase(
+            right.replace("\\", "/")
+        )
+
+
 def ingress_cache_dir(root: Path | str) -> Path:
     return Path(root) / ".saipen" / "cache" / "ingress"
+
+
+#: Host-owned authority fence written before an ingress receipt is revoked.
+#: The filename is sha256(message_id); the body repeats the id so corruption
+#: cannot be mistaken for a different message's fence. T-755 / MODE2-41 §3.
+INGRESS_REVOCATION_SCHEMA = 1
+INGRESS_REVOCATION_REASONS = ("cancelled", "superseded")
+MAX_INGRESS_REVOCATION_BYTES = 64 * 1024
+
+
+def ingress_revocation_fence_path(root: Path | str, message_id: str) -> Path:
+    import hashlib
+
+    digest = hashlib.sha256(str(message_id).encode("utf-8")).hexdigest()
+    return Path(root) / ".saipen" / "cache" / "ingress-revocations" / f"{digest}.json"
+
+
+def read_ingress_revocation_fence(root: Path | str, message_id: str) -> dict | None:
+    """The fence for this message, or None when no fence exists.
+
+    An existing but unreadable/invalid fence returns ``{"_unreadable": True}``.
+    Callers must treat that as a refusal: a damaged authority record cannot
+    prove that a receipt is still current.
+    """
+    message_id = str(message_id or "").strip()
+    if not message_id:
+        return None
+    path = ingress_revocation_fence_path(root, message_id)
+    if not path.is_file():
+        return None
+    try:
+        import json
+
+        raw = path.read_text(encoding="utf-8")
+        if len(raw.encode("utf-8")) > MAX_INGRESS_REVOCATION_BYTES:
+            return {"_unreadable": True}
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return {"_unreadable": True}
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != INGRESS_REVOCATION_SCHEMA
+        or str(data.get("message_id") or "").strip() != message_id
+        or data.get("reason") not in INGRESS_REVOCATION_REASONS
+    ):
+        return {"_unreadable": True}
+    return data
+
+
+def ingress_revocation_reason(root: Path | str, record: dict) -> str | None:
+    """Why this record must not be admitted, or None when it is still current.
+
+    Cancellation refuses every revision of the message. Supersession refuses a
+    record whose digest/revision differs from the fence's keep identity. A
+    pending fence (the Host writes it before cleanup) is already authoritative.
+    """
+    if not isinstance(record, dict):
+        return None
+    message_id = str(record.get("message_id") or record.get("delivery_id") or "").strip()
+    if not message_id:
+        return None
+    fence = read_ingress_revocation_fence(root, message_id)
+    if fence is None:
+        return None
+    if fence.get("_unreadable"):
+        return "operator ingress revocation fence is unreadable"
+    if fence.get("reason") == "cancelled":
+        return "message was cancelled before this ingress could be admitted"
+    keep_digest = str(fence.get("keep_digest") or "").strip()
+    keep_revision = str(fence.get("keep_revision_id") or "").strip()
+    if not keep_digest and not keep_revision:
+        return "message revision was superseded"
+    record_digest = str(record.get("request_digest") or record.get("file_digest") or "").strip()
+    record_revision = str(record.get("revision_id") or "").strip()
+    if keep_digest and record_digest != keep_digest:
+        return "message revision was superseded by a newer digest"
+    if keep_revision and record_revision and record_revision != keep_revision:
+        return "message revision was superseded by a newer revision id"
+    if keep_revision and not record_revision and not keep_digest:
+        return "message revision identity is missing"
+    return None
 
 
 def admit_host_ingress(
@@ -330,6 +563,27 @@ def admit_host_ingress(
     if ingress_data.get("request_digest") and ingress_data["request_digest"] != computed:
         return {"ok": False, "code": "INGRESS_TASK_MISMATCH", "detail": "request digest mismatch"}
 
+    # T-755: the Host's per-message fence is the authority boundary. A late or
+    # racing publish for a cancelled message, or an older revision of an edited
+    # message, must never write a receipt that SAIPEN could later consume. The
+    # fence body is the Host's record; this read does not invent authority.
+    revocation = ingress_revocation_reason(
+        root,
+        {
+            "message_id": ingress_data.get("message_id"),
+            "delivery_id": ingress_data.get("delivery_id"),
+            "request_digest": computed,
+            "revision_id": ingress_data.get("revision_id"),
+        },
+    )
+    if revocation:
+        return {
+            "ok": False,
+            "code": "INGRESS_REVOKED",
+            "detail": revocation,
+            "revoked": True,
+        }
+
     session_id = ingress_data.get("session_id")
     if event_session and session_id and session_id != event_session:
         return {
@@ -348,39 +602,60 @@ def admit_host_ingress(
             "detail": "ingress lineage mismatch",
         }
 
-    # File resolution: check if request references a file
+    # File resolution: preserve a hook-supplied file_path when its bytes match
+    # the sealed request digest (e.g. bare file-path drop sealed over exact file
+    # contents), otherwise check whether request_text references a file path.
     file_path = None
     file_digest = None
-    cleaned = request_text.strip().strip("\"'")
-    candidate_path = None
-    if cleaned.startswith("file:///"):
-        parsed = urllib.parse.urlparse(cleaned)
-        candidate_path = Path(urllib.parse.unquote(parsed.path).lstrip("/"))
-    elif "\n" not in cleaned and ("\\" in cleaned or "/" in cleaned) and len(cleaned) < 500:
-        candidate_path = Path(cleaned)
-    else:
-        m = re.search(
-            r'["\']?([A-Za-z]:\\[^"\'\r\n]+\.[A-Za-z0-9_-]+|\/[^"\'\r\n]+\.[A-Za-z0-9_-]+)["\']?',
-            request_text,
-        )
-        if m:
-            candidate_path = Path(m.group(1).strip().strip("\"'"))
-
-    if candidate_path:
+    supplied_file_path = ingress_data.get("file_path")
+    if isinstance(supplied_file_path, str) and supplied_file_path.strip():
         try:
-            resolved = (
-                candidate_path
-                if candidate_path.is_absolute()
-                else (root_path / candidate_path).resolve()
-            )
-            if resolved.is_file() and resolved.stat().st_size <= MAX_TASK_FILE_BYTES:
-                file_text = resolved.read_text(encoding="utf-8-sig")
-                file_path = str(resolved)
-                file_digest = ingress_digest(file_text)
+            resolved_supplied = Path(supplied_file_path.strip())
+            if not resolved_supplied.is_absolute():
+                resolved_supplied = (root_path / resolved_supplied).resolve()
+            if (
+                resolved_supplied.is_file()
+                and resolved_supplied.stat().st_size <= MAX_TASK_FILE_BYTES
+            ):
+                supplied_text = resolved_supplied.read_text(encoding="utf-8-sig")
+                if ingress_digest(supplied_text) == computed:
+                    file_path = str(resolved_supplied)
+                    file_digest = computed
         except (OSError, ValueError):
             pass
 
-    destination_op = "continue" if is_continuation_command(request_text) else "start"
+    if file_path is None:
+        cleaned = request_text.strip().strip("\"'")
+        candidate_path = None
+        if cleaned.startswith("file:///"):
+            parsed = urllib.parse.urlparse(cleaned)
+            candidate_path = Path(urllib.parse.unquote(parsed.path).lstrip("/"))
+        elif "\n" not in cleaned and ("\\" in cleaned or "/" in cleaned) and len(cleaned) < 500:
+            candidate_path = Path(cleaned)
+        else:
+            m = re.search(
+                r'["\']?([A-Za-z]:\\[^"\'\r\n]+\.[A-Za-z0-9_-]+|\/[^"\'\r\n]+\.[A-Za-z0-9_-]+)["\']?',
+                request_text,
+            )
+            if m:
+                candidate_path = Path(m.group(1).strip().strip("\"'"))
+
+        if candidate_path:
+            try:
+                resolved = (
+                    candidate_path
+                    if candidate_path.is_absolute()
+                    else (root_path / candidate_path).resolve()
+                )
+                if resolved.is_file() and resolved.stat().st_size <= MAX_TASK_FILE_BYTES:
+                    file_text = resolved.read_text(encoding="utf-8-sig")
+                    file_path = str(resolved)
+                    file_digest = ingress_digest(file_text)
+            except (OSError, ValueError):
+                pass
+
+    destination_op = "continue" if _is_continuation_text(request_text) else "start"
+    delivery_id = str(ingress_data.get("delivery_id") or ingress_data.get("message_id") or "").strip() or None
 
     ingress_dir = ingress_cache_dir(root_path)
     ingress_dir.mkdir(parents=True, exist_ok=True)
@@ -547,6 +822,7 @@ def admit_host_ingress(
     record = {
         "ingress_id": ingress_id,
         "message_id": ingress_data.get("message_id"),
+        "delivery_id": delivery_id,
         "request_text": request_text,
         "request_digest": computed,
         "file_path": file_path,
@@ -583,7 +859,11 @@ def admit_host_ingress(
 
 
 def active_host_ingress(
-    root: Path | str, session_id: str | None = None, *, include_consumed: bool = False,
+    root: Path | str,
+    session_id: str | None = None,
+    *,
+    include_consumed: bool = False,
+    include_revoked: bool = False,
 ) -> list[dict]:
     import json
 
@@ -591,10 +871,24 @@ def active_host_ingress(
     if not ingress_dir.is_dir():
         return []
     records = []
+    verdicts: dict[tuple[str, str, str], str | None] = {}
     for item in ingress_dir.glob("*.json"):
         try:
             data = json.loads(item.read_text(encoding="utf-8"))
             if isinstance(data, dict) and (include_consumed or not data.get("consumed")):
+                if not include_revoked:
+                    message_id = str(
+                        data.get("message_id") or data.get("delivery_id") or ""
+                    ).strip()
+                    verdict_key = (
+                        message_id,
+                        str(data.get("request_digest") or data.get("file_digest") or ""),
+                        str(data.get("revision_id") or ""),
+                    )
+                    if verdict_key not in verdicts:
+                        verdicts[verdict_key] = ingress_revocation_reason(root, data)
+                    if verdicts[verdict_key]:
+                        continue
                 if session_id and data.get("session_id") and data["session_id"] != session_id:
                     continue
                 records.append(data)
@@ -615,6 +909,10 @@ def consume_host_ingress(root: Path | str, ingress_id: str, consumed_by: str) ->
         data = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return False
+        if ingress_revocation_reason(root, data):
+            # A fenced receipt is never consumed into authority, even when a
+            # caller names its ingress id directly.
+            return False
         if data.get("consumed"):
             return data.get("consumed_by") == consumed_by
         data["consumed"] = True
@@ -626,12 +924,62 @@ def consume_host_ingress(root: Path | str, ingress_id: str, consumed_by: str) ->
         return False
 
 
+def consume_continuation_ingress(
+    root: Path | str,
+    *,
+    session_id: str | None = None,
+    consumed_by: str = "continue",
+) -> list[str]:
+    """Complete the lifecycle of unconsumed continuation ingresses for a session.
+
+    Ordinary continuations (including natural-language forms such as "Продолжи")
+    must not stay unconsumed and interfere with subsequent mid-turn directives
+    (SAIHANDOFF XXIV §6).
+    """
+    target_session = (session_id or "").strip() or None
+    consumed_ids: list[str] = []
+    for rec in active_host_ingress(root):
+        rec_session = str(rec.get("session_id") or "").strip() or None
+        if target_session is not None:
+            if rec_session not in (None, target_session):
+                continue
+        elif rec_session is not None:
+            continue
+        if rec.get("destination_op") == "continue" or _is_continuation_text(rec.get("request_text")):
+            iid = str(rec.get("ingress_id") or "").strip()
+            if iid and consume_host_ingress(root, iid, consumed_by):
+                consumed_ids.append(iid)
+    return consumed_ids
+
+
+def is_runtime_generated_goal_continuation(text: object) -> bool:
+    """True when the text is the host runtime's OWN goal continuation reminder.
+
+    Measured live (T-2329): ZAICODE sealed the reminder
+    "Continue working toward the active session goal" as an
+    ``operator_carrier`` envelope in ``.saipen/cache/ingress/``. A runtime
+    reminder is never an operator submission; spending that carrier would
+    fabricate operator authority for text no human wrote. The shape is the
+    reminder block itself, not the words inside a human request.
+    """
+    body = str(text or "")
+    if not body.strip():
+        return False
+    head = body.lstrip()[:400]
+    return head.startswith("<system-reminder>") and (
+        "Continue working toward the active session goal" in body[:4000]
+        or "The objective below is user-provided data" in body[:4000]
+    )
+
+
 def witness(
     text: str,
     *,
     obligation_met: bool = False,
     env: dict | None = None,
     root: Path | str | None = None,
+    message_id: str | None = None,
+    task_file: str | None = None,
 ) -> dict:
     """How this request's fidelity was established, or why it is refused.
 
@@ -640,6 +988,15 @@ def witness(
     text that arrived.
     """
     from .pending_ingress import ingress_digest
+
+    if is_runtime_generated_goal_continuation(text):
+        # A sealed carrier for the runtime's own reminder can never spend
+        # operator origin: ``authority_for_provenance`` maps the unknown
+        # witness kind to model-level, so no operator capability follows.
+        return {
+            "witness": "runtime_generated",
+            "note": "runtime goal continuation; not an operator submission",
+        }
 
     supplied = ingress_digest(text)
     record = declared(env)
@@ -705,56 +1062,257 @@ def witness(
         # with user_explicit true -- a replayed carrier earning the operator's
         # authority. Bind every matching envelope to the delivering session.
         delivering_session = host_session(env)
+        env_map = os.environ if env is None else env
+        explicit_delivery_id = (
+            str(message_id or "").strip()
+            or str(env_map.get("SAIPEN_MESSAGE_ID") or "").strip()
+            or str(env_map.get("SAIPEN_DELIVERY_ID") or "").strip()
+            or _carrier_message_id(task_file)
+            or None
+        )
         active_records = active_host_ingress(effective_root)
-        candidates = [
+
+        def _matches_delivery(rec: dict) -> bool:
+            if explicit_delivery_id:
+                rec_ids = {
+                    str(rec.get("message_id") or "").strip(),
+                    str(rec.get("delivery_id") or "").strip(),
+                }
+                rec_ids.discard("")
+                if explicit_delivery_id in rec_ids:
+                    return True
+            if task_file and rec.get("file_path") and _same_path(task_file, str(rec.get("file_path"))):
+                return True
+            return False
+
+        # SAIHANDOFF XXIV §4: when a specific delivery identity or host-owned
+        # carrier path is supplied, correlate to THAT delivery first.
+        # - If an ingress exists for that delivery with different bytes, refuse
+        #   with INGRESS_TASK_MISMATCH (modified operator-task bytes).
+        # - If NO ingress exists for that delivery, NEVER bind it to or compare
+        #   it against an unrelated earlier pending ingress in the same session.
+        delivery_records: list[dict] = []
+        if explicit_delivery_id or (task_file and _carrier_message_id(task_file)):
+            delivery_records = [
+                rec
+                for rec in active_records
+                if _matches_delivery(rec)
+                and (str(rec.get("session_id") or "").strip() or None)
+                in (None, delivering_session)
+            ]
+            if delivery_records:
+                digest_matched = [
+                    rec
+                    for rec in delivery_records
+                    if rec.get("request_digest") == supplied or rec.get("file_digest") == supplied
+                ]
+                if not digest_matched:
+                    expected_rec = delivery_records[0]
+                    expected_digest = (
+                        expected_rec.get("file_digest") or expected_rec["request_digest"]
+                    )
+                    route = file_route(expected_rec.get("file_path"))
+                    return {
+                        "code": CODE_MISMATCH,
+                        "detail": (
+                            f"delivery {explicit_delivery_id or expected_rec.get('message_id')} "
+                            f"registered sha256 {expected_digest} (declared by {DECLARED_HOST_INGRESS}) "
+                            f"but supplied bytes have digest {supplied}; operator-task bytes do not match "
+                            "the registered ingress."
+                        ),
+                        "declared_digest": expected_digest,
+                        "supplied_digest": supplied,
+                        "ingress_id": expected_rec.get("ingress_id"),
+                        "message_id": expected_rec.get("message_id"),
+                        "canonical_next_command": route,
+                        "operator_text_reachable": bool(route or expected_rec.get("file_path")),
+                    }
+                candidates = digest_matched
+            else:
+                # Check if another session owns this exact delivery id (wrong-session replay).
+                foreign_delivery = [rec for rec in active_records if _matches_delivery(rec)]
+                if foreign_delivery:
+                    first = foreign_delivery[0]
+                    return {
+                        "code": CODE_HOST_PROVENANCE_UNAVAILABLE,
+                        "reason": "delivery_session_mismatch",
+                        "detail": (
+                            f"delivery {explicit_delivery_id} belongs to session "
+                            f"{first.get('session_id') or 'unnamed'} and cannot be bound by "
+                            f"session {delivering_session or 'unnamed'}"
+                        ),
+                        "ingress_id": first.get("ingress_id"),
+                        "message_id": explicit_delivery_id,
+                        "carrier_session": first.get("session_id"),
+                        "delivering_session": delivering_session,
+                        "supplied_digest": supplied,
+                        "provenance_classification": PROV_STALE_CARRIER,
+                        "host_diagnosis": host_runtime_diagnosis(effective_root, env),
+                    }
+                return {
+                    "code": CODE_HOST_PROVENANCE_UNAVAILABLE,
+                    "reason": "missing_ingress_for_delivery",
+                    "missing_ingress": True,
+                    "detail": (
+                        f"no host ingress record exists for delivery {explicit_delivery_id} "
+                        f"(sha256 {supplied}); refusing to attach it to any earlier message's authority. "
+                        "Original operator-task bytes remain preserved on disk."
+                    ),
+                    "message_id": explicit_delivery_id,
+                    "carrier_path": task_file,
+                    "delivering_session": delivering_session,
+                    "supplied_digest": supplied,
+                    "canonical_next_command": None,
+                    "operator_text_reachable": bool(task_file and Path(task_file).is_file()),
+                    "provenance_classification": PROV_NEW_UNVERIFIED,
+                    "host_diagnosis": host_runtime_diagnosis(effective_root, env),
+                }
+        else:
+            candidates = [
+                rec
+                for rec in active_records
+                if rec.get("request_digest") == supplied or rec.get("file_digest") == supplied
+            ]
+
+        def _candidate_for(rec: dict) -> dict:
+            cand = {
+                "witness": WITNESS_CARRIER,
+                "compared_digest": supplied,
+                "declared_by": DECLARED_HOST_INGRESS,
+                "ingress_id": rec["ingress_id"],
+                "message_id": rec.get("message_id"),
+                "session_id": rec.get("session_id"),
+            }
+            if isinstance(rec.get("operator_origin"), dict):
+                cand["operator_origin"] = rec["operator_origin"]
+            return cand
+
+        session_matches = [
             rec
-            for rec in active_records
-            if rec.get("request_digest") == supplied or rec.get("file_digest") == supplied
+            for rec in candidates
+            if (str(rec.get("session_id") or "").strip() or None) in (None, delivering_session)
         ]
-        matching = None
-        for rec in candidates:
-            carrier_session = str(rec.get("session_id") or "").strip() or None
-            # An envelope that names no session is the legacy shape and stays
-            # admissible. One that names a DIFFERENT session is another turn's
-            # carrier: replaying it would hand this session words it never
-            # received, so it is refused rather than assumed (T-1822).
-            if carrier_session is None or carrier_session == delivering_session:
-                matching = rec
-                break
-        if matching is None and candidates and delivering_session is None:
-            # T-1868/SRC-297: a sealed origin is verified by the separated
-            # broker against the CALLER'S OS ancestry (`verify_operator_origin`
-            # -> `_worker`), which is a stronger fact than this string compare.
-            # The compare exists because a bare envelope file can be written by
-            # anyone; it must not outrank the broker when this engine has NO
-            # session identity to offer -- the shipped ZAICODE shape, where the
-            # host exports no SAIPEN_HOST_SESSION to its tools, and refusing on
-            # that absence refused the operator's own authenticated turn.
-            #
-            # The deferral is bounded by exactly that absence. A NAMED session
-            # that differs from the envelope is still another turn's carrier
-            # (T-1822): deferring for it let one native session's proof answer
-            # for a different session, measured by test_response_delivery's
-            # foreign-origin case -- that is the replay hole, not this fix.
-            sealed = next(
-                (rec for rec in candidates
-                 if isinstance(rec.get("operator_origin"), dict)),
-                None,
+
+        # Try ALL broker-sealed candidates that match this session (or all sealed
+        # candidates when delivering_session is None and the broker's OS worker
+        # ancestry decides ownership). Stopping at only the first sealed record
+        # let a stale sealed envelope from an earlier session poison a genuine
+        # verified sealed envelope for the same text in the current session.
+        sealed_pool = [
+            rec for rec in session_matches if isinstance(rec.get("operator_origin"), dict)
+        ]
+        if not sealed_pool and candidates and delivering_session is None:
+            sealed_pool = [
+                rec for rec in candidates if isinstance(rec.get("operator_origin"), dict)
+            ]
+
+        from .host_authority_client import verify_operator_origin_detailed
+
+        last_diag: dict | None = None
+        for rec in sealed_pool:
+            cand = _candidate_for(rec)
+            if authority_for_provenance(cand, root=effective_root)["user_explicit"]:
+                cand["provenance_classification"] = PROV_CURRENT_AUTHENTICATED
+                return cand
+            if last_diag is None:
+                last_diag = verify_operator_origin_detailed(
+                    cand.get("operator_origin"),
+                    project=effective_root,
+                    request_digest=cand["compared_digest"],
+                    session=cand.get("session_id") or delivering_session,
+                )
+
+        if sealed_pool:
+            # One or more sealed candidates existed, and NONE verified against
+            # the live broker/worker. Never consume them and never silently
+            # downgrade them into unsealed matches or cross-session replays.
+            # T-2328: classify deterministically from the broker's exact failed
+            # predicate rather than `delivering_session == carrier_sess` alone,
+            # so every launcher agrees on STALE_CARRIER_NOT_REUSABLE for
+            # expired or prior-broker-generation envelopes and names the
+            # truthful recovery route.
+            first = sealed_pool[0]
+            carrier_sess = str(first.get("session_id") or "").strip() or None
+            diag = last_diag or {}
+            failed_predicate = str(diag.get("failed_predicate") or "broker_refused")
+            expired = bool(diag.get("expired"))
+            stale_predicates = {
+                "expired",
+                "key_generation_mismatch",
+                "revoked",
+                "scope_mismatch",
+                "session_mismatch",
+                "reserved_campaign",
+                "reserved_goal",
+                "already_bound",
+            }
+            is_stale = failed_predicate in stale_predicates or expired
+            if is_stale:
+                classification = PROV_STALE_CARRIER
+            elif delivering_session is not None and carrier_sess == delivering_session:
+                classification = PROV_NEW_UNVERIFIED
+            else:
+                classification = PROV_STALE_CARRIER
+
+            file_path_rec = first.get("file_path")
+            fallback_file_route = (
+                file_route(file_path_rec)
+                if isinstance(file_path_rec, str) and file_path_rec and Path(file_path_rec).is_file()
+                else None
             )
-            if sealed is not None:
-                matching = sealed
-        if matching is None and candidates:
+            if classification == PROV_STALE_CARRIER:
+                recovery_action = (
+                    f"carrier {first['ingress_id']} failed '{failed_predicate}' and cannot be replayed; "
+                    "ask the operator to re-send the message in the active host session to mint a fresh carrier"
+                    + (
+                        f", or admit via '{fallback_file_route}'"
+                        if fallback_file_route
+                        else ", or admit an explicit operator handoff file via 'saipen start --file <handoff_path>'"
+                    )
+                )
+            else:
+                recovery_action = (
+                    f"carrier {first['ingress_id']} failed '{failed_predicate}' in the current session; "
+                    "verify the live authority broker and host worker ancestry, or re-send the message in a fresh turn"
+                )
+            return {
+                "code": CODE_HOST_PROVENANCE_UNAVAILABLE,
+                "detail": (
+                    f"the native operator-event proof could not be verified "
+                    f"(failed_predicate={failed_predicate}); the envelope was not consumed"
+                ),
+                "failed_predicate": failed_predicate,
+                "broker_detail": diag.get("detail"),
+                "carrier_kid": diag.get("carrier_kid"),
+                "live_kid": diag.get("live_kid"),
+                "expired": expired,
+                "recovery_action": recovery_action,
+                "canonical_next_command": fallback_file_route,
+                "ingress_id": first["ingress_id"],
+                "carrier_session": carrier_sess,
+                "delivering_session": delivering_session,
+                "supplied_digest": supplied,
+                "provenance_classification": classification,
+                "host_diagnosis": host_runtime_diagnosis(effective_root, env),
+            }
+
+        unsealed_match = next(
+            (rec for rec in session_matches if not isinstance(rec.get("operator_origin"), dict)),
+            None,
+        )
+        if unsealed_match is None and candidates:
             # The bytes match an envelope this session cannot prove it
             # delivered. Accepting it is the replay hole; choosing silently
             # between "stale" and "wrong session" would hide which happened.
+            first = candidates[0]
             return {
                 "code": CODE_HOST_PROVENANCE_UNAVAILABLE,
                 "detail": (
                     "this project holds an operator ingress for these exact bytes, but "
                     "it was delivered by "
                     + (
-                        "session " + str(candidates[0].get("session_id"))
-                        if candidates[0].get("session_id")
+                        "session " + str(first.get("session_id"))
+                        if first.get("session_id")
                         else "no named session"
                     )
                     + " and this session is "
@@ -768,47 +1326,32 @@ def witness(
                     "session words it never received. Ask the operator to send the "
                     "request again from this session."
                 ),
-                "ingress_id": candidates[0].get("ingress_id"),
-                "carrier_session": candidates[0].get("session_id"),
+                "ingress_id": first.get("ingress_id"),
+                "carrier_session": first.get("session_id"),
                 "delivering_session": delivering_session,
                 "supplied_digest": supplied,
+                "provenance_classification": PROV_STALE_CARRIER,
+                "host_diagnosis": host_runtime_diagnosis(effective_root, env),
             }
-        if matching:
-            candidate = {
-                "witness": WITNESS_CARRIER,
-                "compared_digest": supplied,
-                "declared_by": DECLARED_HOST_INGRESS,
-                "ingress_id": matching["ingress_id"],
-                "message_id": matching.get("message_id"),
-                "session_id": matching.get("session_id"),
-            }
-            if isinstance(matching.get("operator_origin"), dict):
-                candidate["operator_origin"] = matching["operator_origin"]
-            if not authority_for_provenance(candidate, root=effective_root)["user_explicit"]:
-                if "operator_origin" in candidate:
-                    # A transport/issuer fault must not spend the event before
-                    # authenticated verification can succeed on a safe retry.
-                    return {
-                        "code": CODE_HOST_PROVENANCE_UNAVAILABLE,
-                        "detail": (
-                            "the native operator-event proof could not be verified; "
-                            "the envelope was not consumed"
-                        ),
-                        "ingress_id": matching["ingress_id"],
-                    }
-                candidate["witness"] = WITNESS_MODEL
-                candidate["carrier_integrity"] = "MATCHED"
-                if is_freebuff_host(env):
-                    candidate.update(host_identity="freebuff", freebuff_provenance_missing=True,
-                                     diagnostic_code=CODE_FREEBUFF_PROVENANCE_MISSING)
-            if "operator_origin" not in candidate:
-                consume_host_ingress(effective_root, matching["ingress_id"], "witness")
+        if unsealed_match is not None:
+            candidate = _candidate_for(unsealed_match)
+            candidate["witness"] = WITNESS_MODEL
+            candidate["carrier_integrity"] = "MATCHED"
+            candidate["provenance_classification"] = PROV_NEW_UNVERIFIED
+            if is_freebuff_host(env):
+                candidate.update(
+                    host_identity="freebuff",
+                    freebuff_provenance_missing=True,
+                    diagnostic_code=CODE_FREEBUFF_PROVENANCE_MISSING,
+                )
+            consume_host_ingress(effective_root, unsealed_match["ingress_id"], "witness")
             return candidate
         start_pending = next(
             (
                 r
                 for r in active_records
                 if r.get("destination_op") == "start"
+                and not _is_continuation_text(r.get("request_text"))
                 and (
                     str(r.get("session_id") or "").strip() == delivering_session
                     if delivering_session
@@ -864,6 +1407,7 @@ def witness(
                 "source_receipt": prior["consumed_by"],
             }
             if authority_for_provenance(candidate, root=effective_root)["user_explicit"]:
+                candidate["provenance_classification"] = PROV_CURRENT_AUTHENTICATED
                 return candidate
     if raw_carrier is not None:
         return raw_carrier
@@ -932,13 +1476,14 @@ def unstarted(root: Path | str, env: dict | None = None) -> dict | None:
         return {"digest": record["digest"], "source": record["source"], "command": command}
 
     # Check unconsumed host ingress
-    delivering_session = (
+    delivering_session = host_session(env) or (
         (env.get("SAIPEN_SESSION_ID") or "") if env is not None else (os.environ.get("SAIPEN_SESSION_ID") or "")
     ).strip()
     active_starts = [
         r
         for r in active_host_ingress(root)
         if r.get("destination_op") == "start"
+        and not _is_continuation_text(r.get("request_text"))
         and (
             str(r.get("session_id") or "").strip() == delivering_session
             if delivering_session
@@ -976,11 +1521,17 @@ def unstarted(root: Path | str, env: dict | None = None) -> dict | None:
 
 __all__ = [
     "CODE_CARRIER_INVALID",
+    "CODE_HOST_NATIVE_INGRESS_UNSUPPORTED",
+    "CODE_HOST_PROVENANCE_UNAVAILABLE",
     "CODE_MISMATCH",
     "DECLARED_HOST_INGRESS",
     "ENV_TASK_FILE",
     "ENV_TASK_SHA256",
     "MAX_TASK_FILE_BYTES",
+    "PROV_CURRENT_AUTHENTICATED",
+    "PROV_EXISTING_RESUMABLE",
+    "PROV_NEW_UNVERIFIED",
+    "PROV_STALE_CARRIER",
     "WITNESSES",
     "WITNESS_CARRIER",
     "WITNESS_MODEL",
@@ -989,8 +1540,11 @@ __all__ = [
     "admit_host_ingress",
     "authority_for_provenance",
     "authority_for_receipt",
+    "classify_ingress_boundary",
+    "consume_continuation_ingress",
     "consume_host_ingress",
     "declared",
+    "host_runtime_diagnosis",
     "projection_priority",
     "unstarted",
     "witness",

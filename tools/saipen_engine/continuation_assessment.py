@@ -18,6 +18,7 @@ routing engine, and distinguishes exactly the 14 required classifications:
 - DISCOVERY_AVAILABLE
 - MAINTENANCE_AVAILABLE
 - QUIESCENT
+- INCOMPLETE_DISCOVERY
 - WAIT_EXTERNAL
 - WAIT_OPERATOR
 - WAIT_AUTHORITY
@@ -53,6 +54,7 @@ SOURCE_AVAILABLE = "SOURCE_AVAILABLE"
 DISCOVERY_AVAILABLE = "DISCOVERY_AVAILABLE"
 MAINTENANCE_AVAILABLE = "MAINTENANCE_AVAILABLE"
 QUIESCENT = "QUIESCENT"
+INCOMPLETE_DISCOVERY = "INCOMPLETE_DISCOVERY"
 WAIT_EXTERNAL = "WAIT_EXTERNAL"
 WAIT_OPERATOR = "WAIT_OPERATOR"
 WAIT_AUTHORITY = "WAIT_AUTHORITY"
@@ -70,6 +72,7 @@ CLASSIFICATIONS = frozenset(
         DISCOVERY_AVAILABLE,
         MAINTENANCE_AVAILABLE,
         QUIESCENT,
+        INCOMPLETE_DISCOVERY,
         WAIT_EXTERNAL,
         WAIT_OPERATOR,
         WAIT_AUTHORITY,
@@ -116,6 +119,11 @@ def assess_continuation(
     snap: Any = None,
     reconciled: dict | None = None,
     parsed_board: dict | None = None,
+    persistent_goals: list | dict | None = None,
+    source_evidence: dict | None = None,
+    publication_evidence=None,
+    source_generation: str | None = None,
+    discovery_dispatch: dict | None = None,
 ) -> dict:
     """Compute the authoritative read-only continuation assessment.
 
@@ -166,6 +174,23 @@ def assess_continuation(
             detail=f"BOARD parse error: {exc}",
         )
 
+    # A caller-supplied (or parsed) BOARD envelope is untrusted input: validate
+    # its type before ANY .get/iteration so a truthy malformed projection can
+    # not be consumed as evidence.
+    from .work_exhaustion import _ticket_inventory_valid
+
+    if (
+        not isinstance(board, dict)
+        or not _ticket_inventory_valid(board.get("tickets"))
+        or not isinstance(board.get("errors"), list)
+    ):
+        return _make_assessment(
+            INVALID_RUNTIME,
+            action="saipen status",
+            reason="board-malformed",
+            detail="BOARD envelope is malformed (tickets/errors have wrong types)",
+        )
+
     if board.get("errors"):
         return _make_assessment(
             INVALID_RUNTIME,
@@ -177,6 +202,41 @@ def assess_continuation(
     # Resolve agent
     acting_agent = current_agent if current_agent is not None else state.get("agent")
 
+    # Discovery owners run outside the pure router, with the same project root.
+    from .work_exhaustion import discovery_evidence
+
+    try:
+        evidence = discovery_evidence(
+            root_path, state=state, tickets=board.get("tickets") or {},
+            pending_ops=pending_ops, conflict_ops=conflict_ops, now=now,
+            publication_evidence=publication_evidence, source_identity=None, history=None,
+        )
+    except Exception as exc:
+        return _make_assessment(
+            INVALID_RUNTIME,
+            action="saipen recover",
+            reason="discovery-exception",
+            detail=f"discovery providers raised {type(exc).__name__}: {exc}",
+        )
+    # The discovery result is a typed envelope, never free-form: a non-object or
+    # a non-object source_evidence would be silently consumed by the router.
+    if not isinstance(evidence, dict) or not isinstance(evidence.get("source_evidence", {}), dict):
+        return _make_assessment(
+            INVALID_RUNTIME,
+            action="saipen status",
+            reason="discovery-invalid",
+            detail="discovery evidence must be an object with an object source_evidence",
+        )
+    if persistent_goals is not None:
+        evidence["persistent_goals"] = persistent_goals
+    # A caller-supplied override is untrusted input. Evidence-shape judgement
+    # belongs to the classifier (`classify_idle_work` records a malformed
+    # provider set as a certificate error and reads INCOMPLETE_DISCOVERY), so an
+    # invalid override is forwarded to it rather than turned into a second,
+    # competing runtime verdict here.
+    supplied_invalid = source_evidence is not None and not isinstance(source_evidence, dict)
+    if isinstance(source_evidence, dict):
+        evidence["source_evidence"].update(source_evidence)
     # Run the canonical router with all projections
     try:
         raw_route = route_next(
@@ -197,6 +257,17 @@ def assess_continuation(
             _state=state,
             _board=board,
             _state_error=state_error,
+            project_root=root_path,
+            persistent_goals=evidence.get("persistent_goals"),
+            source_evidence=(
+                source_evidence if supplied_invalid else evidence.get("source_evidence")
+            ),
+            continuous_maintenance_authorized=bool(
+                evidence.get("continuous_maintenance_authorized")
+            ),
+            publication_evidence=publication_evidence,
+            source_generation=evidence.get("source_generation"),
+            discovery_dispatch=evidence.get("discovery_dispatch"),
         )
     except Exception as exc:
         return _make_assessment(
@@ -293,9 +364,21 @@ def _classify_effective_route(
     *,
     now: _dt.datetime | None = None,
 ) -> dict:
+    # The effective route is owner-supplied evidence: a non-object (or a route
+    # whose primary blocker is not an object) is invalid input, never a route.
+    if not isinstance(routed, dict):
+        return _make_assessment(
+            INVALID_RUNTIME, action="saipen status", reason="routing-invalid",
+            detail="effective route must be an object",
+        )
     reason = str(routed.get("reason") or "")
     action = str(routed.get("action") or "") if routed.get("action") is not None else None
     code = str(routed.get("code") or "")
+    if routed.get("primary_blocker") is not None and not isinstance(routed["primary_blocker"], dict):
+        return _make_assessment(
+            INVALID_RUNTIME, action="saipen status", reason="routing-invalid",
+            detail="route primary_blocker must be an object",
+        )
     detail = str(routed.get("detail") or reason)
     ticket = routed.get("ticket")
 
@@ -329,6 +412,23 @@ def _classify_effective_route(
             "conformance-unhealthy",
             "conformance-unknown",
         ):
+            # Current-tree refinement (t1792): a validate route with a
+            # deferred or stale-recoverable conformance is RECOVERY, not a
+            # global stop.
+            from .conformance import stale_recoverable
+
+            if action == "saipen validate" and (
+                routed.get("deferred_conformance") is True
+                or stale_recoverable(routed)
+            ):
+                return _make_assessment(
+                    RECOVERY_AVAILABLE,
+                    action=action,
+                    reason=reason,
+                    detail=detail,
+                    effective_route=routed,
+                    raw_route=raw_route,
+                )
             return _make_assessment(
                 CONFORMANCE_STOP,
                 action=action or "saipen validate",
@@ -623,112 +723,71 @@ def _classify_effective_route(
             raw_route=raw_route,
         )
 
-    # 3. Idle boundaries: maintain and audit-inbox-unworkable
-    if reason in ("maintain", "audit-inbox-unworkable"):
-        # Proven continuous maintenance outranks idle board
-        if cm_proven:
-            return _make_assessment(
-                MAINTENANCE_AVAILABLE,
-                action="saipen continue",
-                reason=reason,
-                detail="continuous maintenance proven; discovery/improvement eligible",
-                effective_route=routed,
-                raw_route=raw_route,
-                continuous_maintenance_claimed=cm_claimed,
-                continuous_maintenance_proven=True,
-            )
-
-        # Unproven continuous maintenance claim was handled at gate_route; if somehow here:
-        if cm_claimed and not cm_proven:
-            return _make_assessment(
-                WAIT_AUTHORITY,
-                action="saipen status",
-                reason="continuous-maintenance-unproven",
-                detail="continuous maintenance claimed but unproven",
-                effective_route=routed,
-                raw_route=raw_route,
-                continuous_maintenance_claimed=True,
-                continuous_maintenance_proven=False,
-            )
-
-        # Non-continuous maintenance terminal/idle dispositions
-        idle_cls = str(routed.get("terminal_classification") or routed.get("idle_classification") or "")
-        stop_reason = str(routed.get("stop_reason") or "")
-
-        if idle_cls == "IDLE_OPERATOR_REQUIRED" or "OPERATOR" in idle_cls:
-            return _make_assessment(
-                WAIT_OPERATOR,
-                action=action or "saipen status",
-                reason=reason,
-                detail=detail,
-                effective_route=routed,
-                raw_route=raw_route,
-            )
-        if idle_cls == "IDLE_BLOCKED_EXTERNAL" or "EXTERNAL" in idle_cls:
-            return _make_assessment(
-                WAIT_EXTERNAL,
-                action=action or "saipen status",
-                reason=reason,
-                detail=detail,
-                effective_route=routed,
-                raw_route=raw_route,
-            )
-        if idle_cls == "IDLE_FUTURE_GATED":
-            return _make_assessment(
-                QUIESCENT,
-                action=action or "saipen status",
-                reason=reason,
-                detail=detail,
-                effective_route=routed,
-                raw_route=raw_route,
-            )
-        if stop_reason == "ALL_REQUIREMENTS_COMPLETE" or idle_cls == "ALL_WORK_COMPLETE":
-            return _make_assessment(
-                QUIESCENT,
-                action="saipen status",
-                reason=reason,
-                detail="all requirements complete; campaign quiescent",
-                effective_route=routed,
-                raw_route=raw_route,
-            )
-
-        # Default fallback for unworkable/maintain without active grant
-        primary_blocker = routed.get("primary_blocker") or {}
-        p_class = str(primary_blocker.get("blocker_class") or "")
-        if "OPERATOR" in p_class or "USER" in p_class:
-            return _make_assessment(
-                WAIT_OPERATOR,
-                action=action or "saipen status",
-                reason=reason,
-                detail=detail,
-                effective_route=routed,
-                raw_route=raw_route,
-            )
-        if "EXTERNAL" in p_class:
-            return _make_assessment(
-                WAIT_EXTERNAL,
-                action=action or "saipen status",
-                reason=reason,
-                detail=detail,
-                effective_route=routed,
-                raw_route=raw_route,
-            )
-
+    # Idle is certified evidence, not the absence of a recognized route.
+    if reason == "goal-waiting-authority":
         return _make_assessment(
-            QUIESCENT,
-            action=action or "saipen status",
-            reason=reason,
-            detail=detail,
-            effective_route=routed,
-            raw_route=raw_route,
+            WAIT_AUTHORITY, action="saipen status", reason=reason, detail=detail,
+            effective_route=routed, raw_route=raw_route,
         )
+    if reason in ("maintain", "audit-inbox-unworkable"):
+        from .work_exhaustion import discovery_dispatch_for, verified_quiescence
 
-    # Catch-all
+        certificate = routed.get("work_exhaustion") or raw_route.get("work_exhaustion")
+        idle_cls = str(routed.get("terminal_classification") or routed.get("idle_classification") or "")
+        # A bounded analysis hint is only executable under PROVEN native
+        # continuous-maintenance authority; an unproven grant is a WAIT.
+        hint = discovery_dispatch_for(certificate) if cm_proven else None
+        if cm_claimed and not cm_proven:
+            classification, detail = WAIT_AUTHORITY, "continuous maintenance claimed but unproven"
+        elif certificate is None and (
+            str(routed.get("stop_reason") or "") == "ALL_REQUIREMENTS_COMPLETE"
+            or idle_cls == "ALL_WORK_COMPLETE"
+        ):
+            # A PURE route (no evidence carrier) states the complete terminal
+            # surface. Every real CLI surface supplies the carriers, so the
+            # certificate branch below governs them; only the evidence-free
+            # synthetic route reaches this legacy branch.
+            classification = QUIESCENT
+        elif verified_quiescence(certificate):
+            classification = QUIESCENT
+        elif cm_proven and (routed.get("active_goals") or (
+            isinstance(certificate, dict) and certificate.get("status") == "WORK_ELIGIBLE"
+        )):
+            classification = MAINTENANCE_AVAILABLE
+        elif idle_cls == "GOAL_GAPS_ACTIONABLE":
+            classification = DISCOVERY_AVAILABLE
+        elif idle_cls in ("GOAL_WAITING_AUTHORITY", "BLOCKED_AUTHORITY"):
+            classification = WAIT_AUTHORITY
+        elif hint is not None:
+            classification = INCOMPLETE_DISCOVERY
+        elif "OPERATOR" in idle_cls:
+            classification = WAIT_OPERATOR
+        elif "EXTERNAL" in idle_cls:
+            classification = WAIT_EXTERNAL
+        else:
+            primary = routed.get("primary_blocker") or {}
+            blocker_class = str(primary.get("blocker_class") or "")
+            classification = (
+                WAIT_OPERATOR if "OPERATOR" in blocker_class or "USER" in blocker_class
+                else WAIT_EXTERNAL if "EXTERNAL" in blocker_class
+                else INCOMPLETE_DISCOVERY
+            )
+        result = _make_assessment(
+            classification,
+            action="saipen continue" if classification in EXECUTABLE_CLASSIFICATIONS else "saipen status",
+            reason=reason, detail=detail, effective_route=routed, raw_route=raw_route,
+            continuous_maintenance_claimed=cm_claimed,
+            continuous_maintenance_proven=cm_proven,
+        )
+        # A valid native-authorized bounded hint keeps the classification
+        # non-actionable (INCOMPLETE_DISCOVERY) while naming the ONE analysis
+        # action; the SAME hint object travels to the terminal consumers.
+        if hint is not None and classification == INCOMPLETE_DISCOVERY:
+            result["action"] = hint["action"]
+            result["discovery_dispatch"] = hint
+        return result
+
     return _make_assessment(
-        QUIESCENT,
-        action=action or "saipen status",
-        reason=reason or "quiescent",
-        detail=detail,
-        effective_route=routed,
-        raw_route=raw_route,
+        INCOMPLETE_DISCOVERY, action="saipen status", reason=reason or "unclassified-route",
+        detail=detail, effective_route=routed, raw_route=raw_route,
     )

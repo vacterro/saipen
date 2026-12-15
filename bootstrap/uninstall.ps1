@@ -391,7 +391,43 @@ function Remove-HookNative($adapter) {
     $data = [System.IO.File]::ReadAllText($config) | ConvertFrom-Json
     if ($data -isnot [System.Management.Automation.PSCustomObject]) { throw "hook config must be a JSON object: $config" }
     $hooks = $data.hooks
-    if ($hooks -is [System.Array]) {
+    if ($hostId -eq "antigravity") {
+      foreach ($hookName in @($data.PSObject.Properties.Name)) {
+        $block = $data.$hookName
+        if ($block -isnot [System.Management.Automation.PSCustomObject]) { continue }
+        $blockRemoved = 0
+        foreach ($evName in @($block.PSObject.Properties.Name)) {
+          $entries = $block.$evName
+          if ($entries -isnot [System.Array]) { continue }
+          if ($evName -in @("PreToolUse", "PostToolUse")) {
+            $keptGroups = @()
+            foreach ($group in $entries) {
+              if ($group -isnot [System.Management.Automation.PSCustomObject] -or $group.hooks -isnot [System.Array]) {
+                $keptGroups += $group
+                continue
+              }
+              $kept = @($group.hooks | Where-Object { -not (Test-OwnedHookEntry $_ $hostId $artifact) })
+              $own = $group.hooks.Count - $kept.Count
+              $blockRemoved += $own
+              if ($kept.Count -gt 0 -or $own -eq 0) {
+                $group.hooks = $kept
+                $keptGroups += $group
+              }
+            }
+            if ($keptGroups.Count -gt 0) { $block.$evName = $keptGroups } elseif ($blockRemoved -gt 0) { $block.PSObject.Properties.Remove($evName) }
+          } else {
+            $kept = @($entries | Where-Object { -not (Test-OwnedHookEntry $_ $hostId $artifact) })
+            $own = $entries.Count - $kept.Count
+            $blockRemoved += $own
+            if ($kept.Count -gt 0) { $block.$evName = $kept } elseif ($own -gt 0) { $block.PSObject.Properties.Remove($evName) }
+          }
+        }
+        $removed += $blockRemoved
+        if ($blockRemoved -gt 0 -and @($block.PSObject.Properties).Count -eq 0) {
+          $data.PSObject.Properties.Remove($hookName)
+        }
+      }
+    } elseif ($hooks -is [System.Array]) {
       # Kiro: one flat list of hook entries.
       $kept = @($hooks | Where-Object { -not (Test-OwnedHookEntry $_ $hostId $artifact) })
       $removed = $hooks.Count - $kept.Count

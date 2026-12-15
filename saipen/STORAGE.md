@@ -27,6 +27,38 @@ Stores with `REBOOT`, `PROJECT` or `PERMANENT` lifetime require `DURABLE`.
 `RUN` and `SESSION` stores may be ephemeral. Optional scratch failure does not
 block a project that can proceed without it or use a durable fallback.
 
+## Project sovereignty (PROJECT-SOVEREIGNTY-01)
+
+<!-- RULE-OWNER: PROJECT-SOVEREIGNTY-01 -->
+
+Defect class: unique engineering memory whose only authoritative copy lives in
+a Windows profile, `%LOCALAPPDATA%`, `%ProgramData%`, an installed runtime
+generation, a host session database or another machine-local path, so a profile
+reset, username change, system-disk replacement or repository move destroys it.
+
+All unique durable state required to understand, verify, recover and continue a
+project MUST live inside that project's portable boundary. The default canonical
+location is `<project_root>/.saipen/`; project-owned deliverables and large
+assets may stay project-local. Ecosystem-wide durable configuration (the
+RUST-FIRST policy, dependency pins and fleet retention policy) belongs in the
+canonical persistent SAIPEN home, not in one project and not only in an
+installed runtime.
+
+Machine-local paths may hold installed binaries, runtime projections,
+launchers, host hooks, broker/runtime locks, health telemetry, disposable
+caches, rebuildable indexes and temporary execution state. Losing that layer may
+require reinstalling infrastructure; it must never require reconstructing a
+project's engineering history. A runtime loss must not silently initialize a
+fresh project over existing `.saipen` state.
+
+An exception needs an explicit external-storage contract with a named owner and
+a demonstrable recovery strategy. A project-local `.saipen/` directory is
+necessary for portability but is not, by presence alone, proof that a backup is
+complete: the backup contract must name the operations state it preserves.
+Do not copy active locks, machine-bound credentials or broker signing material
+between installations as though they remained valid. `saipen_home` is a
+rebindable runtime locator, never the project's memory directory.
+
 ## Machine policy and project declarations
 
 The existing SAIPEN user configuration home owns `STORAGE_POLICY.json` with

@@ -201,6 +201,11 @@ def load_policy(
         if isinstance(doc, dict):
             source = POLICY_SOURCE_PROJECT
             for key, value in doc.items():
+                if key == "goal_budget":
+                    # The goal safety-valve switch, owned by
+                    # goal_authority.budget_policy (MAINTENANCE 2.4). It is a
+                    # budget convenience, not an effect level.
+                    continue
                 if key in EFFECTS and value in POLICY_LEVELS:
                     policy[key] = value
                     overrides.append(f"{key}={value}")

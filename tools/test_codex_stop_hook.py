@@ -377,6 +377,19 @@ class CodexStopHookTests(unittest.TestCase):
 class InstallAndPreservationTests(unittest.TestCase):
     """The canonical injector path installs the gate and preserves the host."""
 
+    #: An account that no longer exists on this machine. T-2246: hooks.json can
+    #: be replayed from an older Windows profile by a profile restore or a
+    #: deployment of absolute commands, and every invocation then names a dead
+    #: interpreter, a dead guard copy and a dead module root.
+    DEAD_PROFILE = "C:\\Users\\__saipen_absent_profile__"
+    DEAD_PYTHON = DEAD_PROFILE + "\\AppData\\Local\\Programs\\Python\\Python311\\python.exe"
+    DEAD_GUARD = DEAD_PROFILE + "\\.codex\\hooks\\saipen-guard.py"
+    DEAD_ROOT = DEAD_PROFILE + "\\AppData\\Local\\saipen\\scheduled-source"
+    BOOTSTRAP = (
+        "import os,runpy,sys;a=sys.argv[1];sys.argv=sys.argv[1:];"
+        "os.path.isfile(a) and runpy.run_path(a,run_name=__name__)"
+    )
+
     def _home(self) -> tuple[tempfile.TemporaryDirectory, Path]:
         tmp = tempfile.TemporaryDirectory()
         home = Path(tmp.name)
@@ -503,6 +516,126 @@ class InstallAndPreservationTests(unittest.TestCase):
         self.assertIsNone(after["health"])
         self.assertEqual(after["effective"], "UNKNOWN")
         self.assertEqual(CODEX_ADAPTER["declared_strength"], "ADVISORY")
+
+    def _stale_profile_home(self) -> tuple[tempfile.TemporaryDirectory, Path]:
+        """A hooks.json replayed from a Windows profile that is gone (T-2246)."""
+        tmp, home = self._home()
+        config = home / ".codex" / "hooks.json"
+        data = json.loads(config.read_text(encoding="utf-8"))
+        stale = {
+            "type": "command",
+            "command": (
+                f"'{self.DEAD_PYTHON}' -c '{self.BOOTSTRAP}' "
+                f"'{self.DEAD_GUARD}' --host codex --saipen-root '{self.DEAD_ROOT}'"
+            ),
+            "commandWindows": (
+                f'{self.DEAD_PYTHON} -c "{self.BOOTSTRAP}" '
+                f"{self.DEAD_GUARD} --host codex --saipen-root {self.DEAD_ROOT}"
+            ),
+            "timeout": 60,
+            "statusMessage": "SAIPEN EXEC-RESPONSE-01 final-response gate",
+        }
+        data["hooks"]["Stop"][0]["hooks"].append(stale)
+        config.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        return tmp, home
+
+    @staticmethod
+    def _stop_entries(config_path: Path) -> list[dict]:
+        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        return [hook for group in config["hooks"]["Stop"] for hook in group["hooks"]]
+
+    def test_a_dead_interpreter_is_named_in_the_check(self):
+        # The report already said the entry differs; it never said the
+        # interpreter no longer exists, so an operator was left to infer a
+        # Windows profile migration from "config-entry-differs".
+        from install_host_guard import install
+
+        tmp, home = self._stale_profile_home()
+        self.addCleanup(tmp.cleanup)
+        report = install("codex", home, ROOT, check=True)
+        self.assertFalse(report["configured"], report)
+        named = [p for p in report["problems"] if p.startswith("hook-interpreter-missing")]
+        self.assertTrue(named, report)
+        self.assertIn("__saipen_absent_profile__", named[0].replace("/", "\\"))
+
+    def test_a_stale_profile_is_repaired_in_both_spellings(self):
+        from install_host_guard import interpreter_missing, install
+
+        tmp, home = self._stale_profile_home()
+        self.addCleanup(tmp.cleanup)
+        config_path = home / ".codex" / "hooks.json"
+        result = install("codex", home, ROOT)
+        self.assertTrue(result["installed"], result)
+        self.assertTrue(result["configured"], result)
+        self.assertTrue(result["current"], result)
+        ours = [
+            entry
+            for entry in self._stop_entries(config_path)
+            if "saipen-guard" in str(entry.get("command", ""))
+            and "--saipen-root" in str(entry.get("command", ""))
+        ]
+        self.assertEqual(len(ours), 1, ours)
+        entry = ours[0]
+        guard = os.path.normcase(str(home / ".codex" / "hooks" / "saipen-guard.py"))
+        root = os.path.normcase(str(ROOT))
+        for key in ("command", "commandWindows"):
+            spelling = str(entry[key])
+            flat = os.path.normcase(spelling.replace("/", "\\"))
+            self.assertFalse(interpreter_missing(spelling), spelling)
+            self.assertIn(guard.replace("/", "\\"), flat)
+            self.assertIn(root.replace("/", "\\"), flat)
+            self.assertIn("--saipen-root", spelling)
+            self.assertNotIn("__saipen_absent_profile__", spelling)
+        user_stops = [
+            entry.get("command")
+            for entry in self._stop_entries(config_path)
+            if entry.get("command") == "echo user-stop"
+        ]
+        self.assertEqual(user_stops, ["echo user-stop"])
+        first = config_path.read_bytes()
+        install("codex", home, ROOT)
+        self.assertEqual(config_path.read_bytes(), first, "a re-install must be byte-stable")
+        after = install("codex", home, ROOT, check=True)
+        self.assertTrue(after["configured"], after)
+        self.assertTrue(after["root_current"], after)
+        self.assertFalse(after["problems"], after)
+
+    @unittest.skipUnless(os.name == "nt", "the commandWindows spelling is a Windows artifact")
+    def test_the_repaired_windows_command_runs_a_stop_payload(self):
+        # Shell-level proof: the bytes hooks.json now carries start Python and
+        # reach the guard, whatever the previous configuration named.
+        from install_host_guard import install
+
+        tmp, home = self._stale_profile_home()
+        self.addCleanup(tmp.cleanup)
+        install("codex", home, ROOT)
+        entry = next(
+            entry
+            for entry in self._stop_entries(home / ".codex" / "hooks.json")
+            if "saipen-guard" in str(entry.get("command", ""))
+            and "--saipen-root" in str(entry.get("command", ""))
+        )
+        payload = json.dumps(
+            {
+                "hook_event_name": "Stop",
+                "cwd": str(wait_project()),
+                "session_id": "codex-stale-profile-test",
+                "turn_id": "turn-1",
+                "stop_hook_active": True,
+                "last_assistant_message": "Auditi kontroll.",
+            }
+        )
+        proc = subprocess.run(
+            "cmd.exe /d /c " + str(entry["commandWindows"]),
+            input=payload,
+            capture_output=True,
+            text=True,
+            cwd=str(ROOT),
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        answer = json.loads(proc.stdout)
+        self.assertIn("CODEX_STOP_REENTRY_NO_FAIL_CLOSED", answer.get("systemMessage", ""))
 
     def test_preflight_detects_dual_hook_representation_without_mutation(self):
         from install_host_guard import install

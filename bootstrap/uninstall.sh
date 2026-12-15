@@ -205,9 +205,12 @@ ADAPTER_REGISTRY="$SAIPEN_ROOT/extensions/adapters/registry.json"
 
 json_reader() {
   local candidate
-  for candidate in "${PYTHON_BIN:-}" python3 python py; do
+  for candidate in "${SAIPEN_PYTHON:-}" "${PYTHON_BIN:-}" python3 python py; do
     [ -n "$candidate" ] || continue
-    command -v "$candidate" >/dev/null 2>&1 && { printf '%s\n' "$candidate"; return 0; }
+    if [ -f "$candidate" ] || command -v "$candidate" >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
   done
   return 1
 }

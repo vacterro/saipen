@@ -200,7 +200,15 @@ def probe_gpu(timeout: float = 5.0) -> dict | None:
     return None
 
 
+MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
 def _http(endpoint: str, path: str, payload: dict | None, timeout: float) -> dict:
+    import urllib.parse
+
+    parsed = urllib.parse.urlsplit(str(endpoint or ""))
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"unsupported GPU endpoint scheme: {parsed.scheme or 'missing'}")
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         endpoint.rstrip("/") + path,
@@ -209,7 +217,10 @@ def _http(endpoint: str, path: str, payload: dict | None, timeout: float) -> dic
         method="GET" if payload is None else "POST",
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+        raw = response.read(MAX_HTTP_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_HTTP_RESPONSE_BYTES:
+            raise ValueError("GPU backend response exceeded byte limit")
+        return json.loads(raw.decode("utf-8"))
 
 
 def probe_backend(config: dict, timeout: float = 3.0) -> dict:

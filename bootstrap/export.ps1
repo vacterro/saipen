@@ -99,23 +99,31 @@ try {
             $false
         )
         try {
-            $rootPrefix = $ownerRoot.TrimEnd([System.IO.Path]::DirectorySeparatorChar) +
-                [System.IO.Path]::DirectorySeparatorChar
-            $quarantinePrefix = (Join-Path $saipenDir "quarantine").TrimEnd(
-                [System.IO.Path]::DirectorySeparatorChar
-            ) + [System.IO.Path]::DirectorySeparatorChar
-            foreach ($file in Get-ChildItem -LiteralPath $saipenDir -Recurse -File) {
-                if ($file.FullName.StartsWith(
-                    $quarantinePrefix,
-                    [System.StringComparison]::OrdinalIgnoreCase
-                )) { continue }
-                $entryName = $file.FullName.Substring($rootPrefix.Length).Replace('\', '/')
-                [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                    $archive,
-                    $file.FullName,
-                    $entryName,
-                    [System.IO.Compression.CompressionLevel]::Optimal
-                ) | Out-Null
+            # Walk relative to $saipenDir rather than slicing $file.FullName by
+            # $ownerRoot.Length: on Windows, Resolve-Path preserves 8.3 short
+            # paths (e.g. C:\PROGRA~3\...) while Get-ChildItem -Recurse can
+            # expand to long paths, which broke both entry-name slicing and
+            # the quarantine prefix exclusion.
+            $pending = New-Object System.Collections.Generic.Stack[object]
+            $pending.Push([pscustomobject]@{ Dir = $saipenDir; Rel = ".saipen" })
+            while ($pending.Count -gt 0) {
+                $node = $pending.Pop()
+                foreach ($child in @(Get-ChildItem -LiteralPath $node.Dir -Force)) {
+                    $childRel = "$($node.Rel)/$($child.Name)"
+                    if ($child.PSIsContainer) {
+                        if ($node.Rel -eq ".saipen" -and $child.Name -ieq "quarantine") {
+                            continue
+                        }
+                        $pending.Push([pscustomobject]@{ Dir = $child.FullName; Rel = $childRel })
+                    } else {
+                        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                            $archive,
+                            $child.FullName,
+                            $childRel,
+                            [System.IO.Compression.CompressionLevel]::Optimal
+                        ) | Out-Null
+                    }
+                }
             }
         } finally {
             $archive.Dispose()

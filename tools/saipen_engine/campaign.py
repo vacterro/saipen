@@ -665,8 +665,11 @@ class CampaignController:
 
         # States in which another step cannot make progress on its own. The
         # loop stops BEFORE taking one of these as a step, so a driver never
-        # turns "waiting for an operator" into a busy loop.
+        # turns "waiting for an operator" into a busy loop. EXTERNAL_BLOCKED is
+        # deliberately absent: one bounded step re-reads the external evidence,
+        # and that recheck is exactly how a foreign blocker clears by itself.
         terminal = {COMPLETE, CANCELLED}
+        operator_blocked = {OPERATOR_BLOCKED, AUTHORITY_BLOCKED, PROPOSED}
         blocked = {
             OPERATOR_BLOCKED,
             AUTHORITY_BLOCKED,
@@ -694,11 +697,18 @@ class CampaignController:
                     "reason": f"campaign_{str(cur_state).lower()}",
                     "steps": steps,
                 }
-            if cur_state in blocked:
+            if cur_state in operator_blocked:
                 return {
                     "ok": True,
                     "status": "STOPPED",
                     "reason": f"campaign_{str(cur_state).lower()}_requires_operator",
+                    "steps": steps,
+                }
+            if cur_state in (SAFETY_STOP, CHECKPOINTING):
+                return {
+                    "ok": True,
+                    "status": "STOPPED",
+                    "reason": f"campaign_{str(cur_state).lower()}",
                     "steps": steps,
                 }
 
@@ -904,6 +914,20 @@ class CampaignController:
             # Continuation Assessment
             assessment = ca.assess_continuation(self.root)
             state["cycle_count"] = int(state.get("cycle_count", 0)) + 1
+            if not isinstance(assessment, dict) or not isinstance(
+                assessment.get("classification"), str
+            ):
+                # A malformed owner envelope is a refusal, never a traceback.
+                state["campaign_state"] = EXTERNAL_BLOCKED
+                state["next_action"] = "assessment_unreadable"
+                save_campaign_state(self.root, state)
+                return {
+                    "ok": False,
+                    "code": "ASSESSMENT_INVALID",
+                    "event": "ASSESSMENT_INVALID",
+                    "detail": "continuation assessment is not a typed verdict",
+                    "state": state,
+                }
             classification = assessment["classification"]
             state["next_action"] = assessment.get("next_action", "")
 
@@ -950,6 +974,45 @@ class CampaignController:
                     "state": state,
                 }
 
+            if classification == ca.INCOMPLETE_DISCOVERY:
+                dispatch = assessment.get("discovery_dispatch") or {}
+                runnable_dispatch = (
+                    isinstance(dispatch, dict)
+                    and isinstance(dispatch.get("action"), str)
+                    and bool(assessment.get("continuous_maintenance_proven"))
+                )
+                if not runnable_dispatch:
+                    # An unproven end-of-work is neither success nor a human
+                    # decision: the evidence this campaign would need to
+                    # conclude has not been checked. Park the campaign on that
+                    # external condition and name the bounded discovery
+                    # successor, so a restart rechecks evidence without asking
+                    # the operator or spinning on the same certificate.
+                    state["campaign_state"] = EXTERNAL_BLOCKED
+                    successor = assessment.get("action") or "saipen hunt"
+                    state["next_action"] = successor
+                    state["wake_condition"] = {"event": "discovery_evidence_changed"}
+                    save_campaign_state(self.root, state)
+                    return {
+                        "ok": False,
+                        "code": ca.INCOMPLETE_DISCOVERY,
+                        "event": ca.INCOMPLETE_DISCOVERY,
+                        "classification": classification,
+                        "reason": (
+                            assessment.get("detail")
+                            or "work exhaustion is not certified over current evidence"
+                        ),
+                        "detail": (
+                            "Discovery evidence is incomplete; the next bounded "
+                            f"action is {successor}"
+                        ),
+                        "next_exact_action": successor,
+                        "state": state,
+                    }
+                # A PROVEN bounded dispatch is executable work: fall through to
+                # the existing single-worker seam with the exact action.
+                state["next_action"] = dispatch["action"]
+
             if classification in (ca.SAFETY_STOP, ca.CONFORMANCE_STOP):
                 state["campaign_state"] = SAFETY_STOP
                 save_campaign_state(self.root, state)
@@ -975,7 +1038,13 @@ class CampaignController:
             # 3. Future Gate Discovery (NOT SAIPAL!)
             if classification == ca.DISCOVERY_AVAILABLE:
                 state["campaign_state"] = DISCOVERING
-                state["next_action"] = assessment.get("next_action") or "saipen future refresh"
+                # The assessment carries the ONE bounded successor in
+                # `action`; `next_action` is not part of that contract.
+                state["next_action"] = (
+                    assessment.get("action")
+                    or assessment.get("next_action")
+                    or "saipen future refresh"
+                )
                 save_campaign_state(self.root, state)
                 return {
                     "ok": True,
@@ -1102,6 +1171,21 @@ class CampaignController:
                         d_res = self.backend.deliver_finding_to_audit_inbox(
                             self.root, f, publication_authorized=pub_auth
                         )
+                        if not isinstance(d_res, dict):
+                            state["campaign_state"] = EXTERNAL_BLOCKED
+                            state["last_delivery_failure"] = {
+                                "status": backend_protocol.BACKEND_PROTOCOL_ERROR,
+                                "error": "delivery owner returned a non-object envelope",
+                            }
+                            state["next_action"] = "forensic_backend_recovery_required"
+                            save_campaign_state(self.root, state)
+                            return {
+                                "ok": False,
+                                "event": "DISCOVERY_DELIVERY_FAILED",
+                                "delivery_status": "BACKEND_PROTOCOL_ERROR",
+                                "detail": "delivery owner returned a non-object envelope",
+                                "state": state,
+                            }
                         delivered.append(d_res)
 
                     # W2-004: discovery success is NOT publication success. The
@@ -1218,10 +1302,18 @@ class CampaignController:
                         "state": state,
                     }
                 else:
-                    state["campaign_state"] = QUIESCENT_WAIT
+                    # "No new evidence" is not whole-campaign quiescence: the
+                    # analysis objective may still be unsatisfied, and only
+                    # verified quiescence may sleep the campaign.
+                    status = disc_res.get("status")
+                    state["campaign_state"] = (
+                        EXTERNAL_BLOCKED
+                        if status in (backend_protocol.NO_NEW_EVIDENCE, "UNKNOWN_SUCCESS")
+                        else QUIESCENT_WAIT
+                    )
                     save_campaign_state(self.root, state)
                     return {
-                        "ok": True,
+                        "ok": status not in (backend_protocol.NO_NEW_EVIDENCE, "UNKNOWN_SUCCESS"),
                         "event": "DISCOVERY_NO_NEW_FINDINGS",
                         "discovery": disc_res,
                         "state": state,
@@ -1250,8 +1342,12 @@ class CampaignController:
                     "state": state,
                 }
 
-            # 7. Executable Work (ACTIVE_WORK, QUEUED_WORK, RECOVERY_AVAILABLE)
-            if classification in (ca.ACTIVE_WORK, ca.QUEUED_WORK, ca.RECOVERY_AVAILABLE):
+            # 7. Executable Work (ACTIVE_WORK, QUEUED_WORK, RECOVERY_AVAILABLE,
+            #    and a PROVEN bounded INCOMPLETE_DISCOVERY dispatch)
+            if classification in (
+                ca.ACTIVE_WORK, ca.QUEUED_WORK, ca.RECOVERY_AVAILABLE,
+                ca.INCOMPLETE_DISCOVERY,
+            ):
                 execution_grant = _verify_state_grant(self.root, state, CAMPAIGN_EXECUTION)
                 if not execution_grant.get("valid"):
                     state["campaign_state"] = AUTHORITY_BLOCKED
@@ -1263,7 +1359,12 @@ class CampaignController:
                         "status": "SCOPE_UNAUTHORIZED",
                         "state": state,
                     }
-                if not callable(worker_func):
+                injected_executor = (
+                    callable(worker_func)
+                    or type(self)._execute_canonical_worker is not CampaignController._execute_canonical_worker
+                    or "_execute_canonical_worker" in self.__dict__
+                )
+                if not callable(worker_func) and not injected_executor:
                     tool_py = self.root / "tools" / "saipen.py"
                     if not tool_py.is_file():
                         return {

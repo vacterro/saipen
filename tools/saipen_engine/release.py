@@ -1732,11 +1732,21 @@ def _recovery_preflight(root: Path) -> None:
             + " -- resolve explicitly before releasing",
         )
     if conflicts:
+        # T-2294 R003: name the recovery route instead of a null next
+        # command, so a host reading the refusal can act on it.
+        from .reconcile import recovery_conflict_guidance
+
+        conflict_ids = [str(op.get("op_id", "?")) for op in conflicts]
+        guidance = recovery_conflict_guidance(root, conflict_ids)
         raise ReleaseRefusal(
             "RECOVERY_CONFLICT",
             "unresolved recovery conflict(s): "
             + ", ".join(str(op.get("op_id", "?")) for op in conflicts)
             + " -- recover before releasing",
+            next_command=(
+                guidance.get("next_command")
+                or ("saipen recover inspect " + conflict_ids[0] if conflict_ids else None)
+            ),
         )
     raise ReleaseRefusal(
         "RECOVERY_REQUIRED",
@@ -3450,6 +3460,9 @@ def _gate_command(root: Path, gate: str) -> list[str]:
     return command + ["--gate", gate]
 
 
+GATE_TIMEOUT_S = 600.0
+
+
 def _run_gate(root: Path, gate: str) -> dict:
     # T-1829: a focused result never proves the complete family, so the
     # publication boundary is consulted before the external validator spends
@@ -3461,13 +3474,17 @@ def _run_gate(root: Path, gate: str) -> dict:
         problem = focused_unit.publication_gate(root)
         if problem:
             return {"ok": False, "detail": f"FAIL: core-unit publication -- {problem}"}
-    result = subprocess.run(
-        _gate_command(root, gate),
-        cwd=str(root),
-        capture_output=True,
-        text=True, encoding="utf-8",
-        errors="replace",
-    )
+    try:
+        result = subprocess.run(
+            _gate_command(root, gate),
+            cwd=str(root),
+            capture_output=True,
+            text=True, encoding="utf-8",
+            errors="replace",
+            timeout=GATE_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "detail": f"FAIL: gate {gate} failed to complete -- {exc}"}
     if result.returncode != 0:
         return {"ok": False, "detail": _format_gate_failure(result.stdout, result.stderr)}
     return {"ok": True}
@@ -4350,15 +4367,36 @@ def _push_urls(root: Path) -> list[str]:
     return [_sanitize_push_url(u) for u in result.stdout.splitlines() if u.strip()]
 
 
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/'\"]+@([^\s/'\"]+)")
+
+
 def _sanitize_push_url(url: str) -> str:
     url = url.strip()
     if "://" in url:
         scheme, rest = url.split("://", 1)
-        rest = rest.split("@", 1)[-1]
-        return f"{scheme}://{rest.replace(chr(92), '/')}"
+        rest_norm = rest.replace(chr(92), "/")
+        authority, sep, path = rest_norm.partition("/")
+        if "@" in authority:
+            authority = authority.rsplit("@", 1)[-1]
+        return f"{scheme}://{authority}{sep}{path}"
     if "@" in url:
-        return url.split("@", 1)[-1].replace(chr(92), "/")
+        prefix, sep, tail = url.partition(":")
+        if "@" in prefix and sep:
+            return f"{prefix.rsplit('@', 1)[-1]}:{tail.replace(chr(92), '/')}"
+        return url.rsplit("@", 1)[-1].replace(chr(92), "/")
     return url.replace(chr(92), "/")
+
+
+def _sanitize_remote_text(text: str, *, raw_url: str = "", safe_url: str = "") -> str:
+    """Strip embedded URL credentials and known secret shapes from remote diagnostics."""
+    cleaned = str(text or "")
+    if raw_url and safe_url and raw_url != safe_url:
+        cleaned = cleaned.replace(raw_url, safe_url)
+        stripped_raw = raw_url.rstrip("/")
+        if stripped_raw:
+            cleaned = cleaned.replace(stripped_raw, safe_url.rstrip("/"))
+    cleaned = _URL_USERINFO_RE.sub(r"\1\2", cleaned)
+    return codec.redact_credentials(cleaned)
 
 
 def _head_relation(root: Path, remote_tip: str) -> str:
@@ -5651,3 +5689,366 @@ def release_verdict(root: Path | str, crew_epoch: str | None = None, receipt_sna
     except _ReceiptSelectionError as exc:
         return {"status": exc.status, "reason": exc.reason}
     return _verify_receipt(root, record)
+
+
+# ---------------------------------------------------------------------------
+# T-2180: Single-request safe branch sync (`saipen push --sync [REMOTE]`)
+# ---------------------------------------------------------------------------
+
+
+def _git_bytes(root: Path, *args: str, timeout: float | None = None) -> tuple[int, bytes, str]:
+    if timeout is None:
+        timeout = _LOCKED_GIT_BOUND.get()
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, b"", f"git {' '.join(args)} timed out after {timeout}s"
+    return result.returncode, result.stdout, result.stderr.decode("utf-8", errors="replace").strip()
+
+
+def _resolve_sync_remote(root: Path, requested: str | None) -> str:
+    if requested is not None and requested.startswith("-"):
+        raise ReleaseRefusal(
+            "VALIDATION_FAILED",
+            f"remote name {requested!r} is invalid (must not start with '-')",
+        )
+    listed = _git(root, "remote")
+    if not listed.ok:
+        raise ReleaseRefusal("VALIDATION_FAILED", f"not a readable git repository: {listed.stderr}")
+    remotes = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+    if not remotes:
+        raise ReleaseRefusal("VALIDATION_FAILED", "no git remotes configured for push sync")
+    if requested:
+        if requested not in remotes:
+            raise ReleaseRefusal(
+                "VALIDATION_FAILED",
+                f"remote {requested!r} is not configured (available: {', '.join(remotes)})",
+            )
+        selected = requested
+    elif "github-backup" in remotes:
+        selected = "github-backup"
+    elif "origin" in remotes:
+        selected = "origin"
+    elif len(remotes) == 1:
+        selected = remotes[0]
+    else:
+        raise ReleaseRefusal(
+            "VALIDATION_FAILED",
+            f"multiple git remotes configured ({', '.join(remotes)}); name one explicitly with `saipen push --sync <remote>`",
+        )
+    if selected.startswith("-"):
+        raise ReleaseRefusal(
+            "VALIDATION_FAILED",
+            f"remote name {selected!r} is invalid (must not start with '-')",
+        )
+    return selected
+
+
+def _scan_outgoing_blobs(
+    root: Path,
+    local_head: str,
+    remote_head: str | None,
+) -> list:
+    from .export_security import scan_bytes
+
+    if remote_head and remote_head == local_head:
+        return []
+
+    findings = []
+    seen_blobs: set[tuple[str, str]] = set()
+    max_blob_bytes = 2 * 1024 * 1024
+
+    def _incomplete(detail: str) -> ReleaseRefusal:
+        return ReleaseRefusal(
+            "VALIDATION_FAILED",
+            f"outgoing security scan incomplete: {detail}; refusing publication",
+        )
+
+    def _scan_blob(blob_oid: str, rel_path: str) -> None:
+        key = (blob_oid, rel_path)
+        if key in seen_blobs:
+            return
+        seen_blobs.add(key)
+        size_res = _git(root, "cat-file", "-s", blob_oid)
+        if not size_res.ok:
+            raise _incomplete(
+                f"git cat-file -s failed for blob {blob_oid[:12]} ({rel_path})"
+            )
+        try:
+            size = int(size_res.stdout.strip())
+        except ValueError:
+            raise _incomplete(
+                f"unparsable size for blob {blob_oid[:12]} ({rel_path})"
+            ) from None
+        if size > max_blob_bytes:
+            raise _incomplete(
+                f"blob {blob_oid[:12]} ({rel_path}) exceeds the {max_blob_bytes}-byte "
+                "bounded scan limit"
+            )
+        rc, raw, err = _git_bytes(root, "cat-file", "blob", blob_oid)
+        if rc != 0:
+            raise _incomplete(
+                f"git cat-file blob failed for blob {blob_oid[:12]} ({rel_path}): {err}"
+            )
+        findings.extend(scan_bytes(rel_path, raw))
+
+    revspec = f"{remote_head}..{local_head}" if remote_head else local_head
+    rc, raw_log, err = _git_bytes(
+        root,
+        "-c",
+        "core.quotepath=false",
+        "log",
+        "-m",
+        "--format=",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "--diff-filter=AM",
+        "-z",
+        revspec,
+    )
+    if rc != 0:
+        raise ReleaseRefusal(
+            "VALIDATION_FAILED",
+            f"could not enumerate outgoing commits for {revspec}: {err}",
+        )
+    parts = raw_log.split(b"\x00")
+    idx = 0
+    while idx + 1 < len(parts):
+        header = parts[idx].lstrip(b"\r\n")
+        if not header or not header.startswith(b":"):
+            idx += 1
+            continue
+        rel_path = parts[idx + 1].decode("utf-8", errors="replace")
+        idx += 2
+        fields = header[1:].decode("ascii", errors="replace").split()
+        if len(fields) < 5:
+            raise _incomplete(f"unparsable outgoing diff header for {rel_path}")
+        _old_mode, new_mode, _old_oid, new_oid, _status = fields[:5]
+        if new_mode == "160000" or not new_oid or set(new_oid) == {"0"}:
+            continue
+        _scan_blob(new_oid, rel_path)
+    return findings
+
+
+def sync_push(
+    root: Path | str,
+    *,
+    remote: str | None = None,
+    dry_run: bool = False,
+    current_capability: str | None = None,
+) -> dict:
+    """Single-request safe branch sync (`saipen push --sync [REMOTE]`).
+
+    Syncs the current branch fast-forward-only to a configured remote (default:
+    `github-backup`, else `origin`, else the sole remote) without requiring a
+    versioned release (`VERSION` / `SHIP` / tag), while preserving all SAIPEN
+    safety boundaries:
+      * refuses `read-only` and `no-publish` sessions before any network call;
+      * refuses when any active or pending-publication ticket declares
+        `publication: forbidden`;
+      * refuses detached HEAD, unborn branch, or non-fast-forward history
+        (never force-pushes, never stages/commits dirty files, never pushes tags);
+      * scans every outgoing git blob (including historical/deleted blobs in the
+        pushed range) with `export_security.scan_bytes` (digest-only refusal,
+        zero secret values emitted);
+      * sanitizes remote URLs and git error output before returning or recording;
+      * verifies the remote branch tip matches `HEAD` after pushing.
+    """
+    root = Path(root)
+    if current_capability == "read-only":
+        raise ReleaseRefusal(
+            "CAPABILITY_READ_ONLY",
+            "read-only session may not push to a remote",
+        )
+    _state_text, state = _read_state(root)
+    _board_text, board = _read_board(root)
+    mode = _read_mode(state, current_capability)
+    if mode == "no-publish" or str(state.get("mode") or "").strip() == "no-publish":
+        raise ReleaseRefusal(
+            "NO_PUBLISH_MODE",
+            "no-publish mode forbids remote pushes; nothing was pushed",
+        )
+
+    # Check ticket-scoped publication prohibitions before any remote query.
+    tickets = board.get("tickets") or {}
+    checked_ids: list[str] = []
+    state_task = str(state.get("task") or "").strip()
+    if state_task and state_task != "none":
+        checked_ids.append(state_task)
+    for tid, t in tickets.items():
+        section = t.get("section")
+        fields = t.get("fields") or {}
+        if section == "## DOING" or (
+            section == "## DONE"
+            and str(fields.get("publication_state") or "").strip().lower() == "pending"
+        ):
+            if tid not in checked_ids:
+                checked_ids.append(tid)
+    forbidden = _publication_forbidden(board, checked_ids)
+    if forbidden is not None:
+        raise _publication_forbidden_refusal(forbidden, checked_ids)
+
+    branch_res = _git(root, "symbolic-ref", "--short", "HEAD")
+    if not branch_res.ok or not branch_res.stdout:
+        raise ReleaseRefusal(
+            "VALIDATION_FAILED",
+            "detached HEAD cannot be synced; check out a named branch before `saipen push --sync`",
+        )
+    branch = branch_res.stdout.splitlines()[0].strip()
+
+    head_res = _git(root, "rev-parse", "--verify", "HEAD")
+    if not head_res.ok or not head_res.stdout:
+        raise ReleaseRefusal(
+            "VALIDATION_FAILED",
+            "current branch has no commits yet; commit locally before `saipen push --sync`",
+        )
+    local_head = head_res.stdout.splitlines()[0].strip()
+
+    target_remote = _resolve_sync_remote(root, remote)
+    url_res = _git(root, "remote", "get-url", "--push", "--", target_remote)
+    if not url_res.ok or not url_res.stdout:
+        raise ReleaseRefusal(
+            "VALIDATION_FAILED",
+            f"remote {target_remote!r} has no push URL configured",
+        )
+    push_url = url_res.stdout.splitlines()[0].strip()
+    if push_url.startswith("-"):
+        raise ReleaseRefusal(
+            "VALIDATION_FAILED",
+            f"remote {target_remote!r} push URL is invalid (must not start with '-')",
+        )
+    safe_push_url = _sanitize_push_url(push_url)
+
+    ref_name = f"refs/heads/{branch}"
+    snap = _remote_snapshot(root, push_url)
+    if not snap.query_ok:
+        safe_err = _sanitize_remote_text(
+            snap.stderr or "unreachable", raw_url=push_url, safe_url=safe_push_url
+        )
+        raise ReleaseRefusal(
+            "RELEASE_FAILED",
+            f"could not query remote {target_remote!r} ({safe_push_url}): {safe_err}",
+        )
+    remote_head = snap.refs.get(ref_name)
+    up_to_date = remote_head == local_head
+
+    ahead_commits = 0
+    if not up_to_date:
+        if remote_head:
+            ff = _git(root, "merge-base", "--is-ancestor", remote_head, local_head)
+            if not ff.ok:
+                raise ReleaseRefusal(
+                    "VALIDATION_FAILED",
+                    f"non-fast-forward push refused for {target_remote}/{branch} "
+                    f"(remote {remote_head[:12]} is not an ancestor of local {local_head[:12]}); "
+                    "fetch/rebase first -- force-push is forbidden",
+                )
+            cnt = _git(root, "rev-list", "--count", f"{remote_head}..{local_head}")
+            if cnt.ok and cnt.stdout.isdigit():
+                ahead_commits = int(cnt.stdout)
+        else:
+            cnt = _git(root, "rev-list", "--count", local_head)
+            if cnt.ok and cnt.stdout.isdigit():
+                ahead_commits = int(cnt.stdout)
+
+        findings = _scan_outgoing_blobs(root, local_head, remote_head)
+        if findings:
+            diag = "; ".join(item.diagnostic() for item in findings[:5])
+            raise ReleaseRefusal(
+                "VALIDATION_FAILED",
+                f"push sync blocked by export credential gate (digest-only, {len(findings)} finding(s)): {diag}",
+            )
+        # The scan is bound to a specific local object and remote tip. Recheck
+        # both immediately before the push so no unscanned commit or changed
+        # remote can slip between verification and publication.
+        current_head = _git(root, "rev-parse", "--verify", "HEAD")
+        if not current_head.ok or current_head.stdout.splitlines()[0].strip() != local_head:
+            raise ReleaseRefusal(
+                "VALIDATION_FAILED",
+                "local HEAD changed during the outgoing security scan; rebuild the plan",
+            )
+        before_push = _remote_snapshot(root, push_url)
+        if not before_push.query_ok or before_push.refs.get(ref_name) != remote_head:
+            raise ReleaseRefusal(
+                "VALIDATION_FAILED",
+                f"remote tip for {target_remote}/{branch} changed during the outgoing "
+                "security scan; nothing was pushed",
+            )
+
+    if dry_run:
+        return {
+            "ok": True,
+            "code": "DRY_RUN_PLAN",
+            "mode": "sync",
+            "remote": target_remote,
+            "push_url": safe_push_url,
+            "branch": branch,
+            "local_head": local_head,
+            "remote_head": remote_head,
+            "ahead_commits": ahead_commits,
+            "up_to_date": up_to_date,
+            "security_scan": "PASS",
+            "writes": 0,
+        }
+
+    if up_to_date:
+        return {
+            "ok": True,
+            "code": "PUSH_SYNC_UP_TO_DATE",
+            "mode": "sync",
+            "remote": target_remote,
+            "push_url": safe_push_url,
+            "branch": branch,
+            "local_head": local_head,
+            "remote_head": remote_head,
+            "ahead_commits": 0,
+            "up_to_date": True,
+            "security_scan": "PASS",
+            "verified": True,
+        }
+
+    pushed = _git(
+        root,
+        "push",
+        "--",
+        target_remote,
+        f"{local_head}:{ref_name}",
+        timeout=REMOTE_GIT_TIMEOUT,
+    )
+    if not pushed.ok:
+        safe_push_err = _sanitize_remote_text(
+            pushed.stderr or pushed.stdout, raw_url=push_url, safe_url=safe_push_url
+        )
+        raise ReleaseRefusal(
+            "RELEASE_FAILED",
+            f"git push {target_remote} {local_head[:12]}:{ref_name} failed: {safe_push_err}",
+        )
+
+    after = _remote_snapshot(root, push_url)
+    if not after.query_ok or after.refs.get(ref_name) != local_head:
+        raise ReleaseRefusal(
+            "RELEASE_FAILED",
+            f"post-push remote verification failed for {target_remote}/{branch}: "
+            f"expected {local_head[:12]}, observed {(after.refs.get(ref_name) or 'absent')[:12]}",
+        )
+
+    return {
+        "ok": True,
+        "code": "PUSH_SYNCED",
+        "mode": "sync",
+        "remote": target_remote,
+        "push_url": safe_push_url,
+        "branch": branch,
+        "local_head": local_head,
+        "previous_remote_head": remote_head,
+        "remote_head": local_head,
+        "ahead_commits": ahead_commits,
+        "up_to_date": False,
+        "security_scan": "PASS",
+        "verified": True,
+    }

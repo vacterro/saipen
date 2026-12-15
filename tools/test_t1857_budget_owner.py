@@ -10,6 +10,8 @@ TOOLS = Path(__file__).resolve().parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
+from test_hermetic_env import arm_goal_budget  # noqa: E402
+
 PROBE = r'''import json, sys, time
 from pathlib import Path
 start = time.perf_counter()
@@ -24,6 +26,12 @@ print(json.dumps({"proof":proof, "writer_engine_loaded":"saipen_engine.operation
                   "module_count":len(modules), "represented_source_bytes":represented,
                   "elapsed_seconds":time.perf_counter()-start, "modules":modules}))
 '''
+
+
+def setUpModule() -> None:
+    # T-2271: this module's fixtures assert the ARMED goal-valve contract, while
+    # the shipped registry default is off; pin the session switch for the module.
+    arm_goal_budget()
 
 class BudgetOwnerTests(unittest.TestCase):
     def test_boundary_matrix_preserves_bounded_goal_semantics(self):

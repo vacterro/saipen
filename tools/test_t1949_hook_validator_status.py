@@ -22,6 +22,7 @@ LAST validator instead of the worst one would still be caught.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,9 @@ class HookValidatorStatusTests(unittest.TestCase):
             hook = project / ".git" / "hooks" / "pre-commit"
             self.assertTrue(hook.is_file(), "installer wrote no hook")
 
+            py_dir = str(Path(sys.executable).resolve().parent)
+            run_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+            run_env["PATH"] = py_dir + os.pathsep + run_env.get("PATH", "")
             run = subprocess.run(
                 ["git", "hook", "run", "pre-commit"],
                 cwd=project,
@@ -79,7 +83,7 @@ class HookValidatorStatusTests(unittest.TestCase):
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                env=run_env,
             )
             return run.returncode, run.stdout + run.stderr
 

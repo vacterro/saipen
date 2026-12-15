@@ -207,8 +207,12 @@ class OneSourceIdentityPerStatusProjectionTests(unittest.TestCase):
         self.addCleanup(setattr, freshness, "compute_source_identity", self._real)
         rc, payload = _emitted(lambda: CLI._status(self.root, True))
         self.assertEqual(rc, 0, payload)
+        # Audit VI / SAIHANDOFF VII: `source_identity` is now also threaded
+        # through `router.gate_route` -> `conformance_idle_gate`, so the entire
+        # status projection performs a single source-identity walk (1x, down
+        # from 2x before Audit VI and 4x before T-1544).
         self.assertEqual(
-            len(self.calls), 2, f"status recomputed the source identity {len(self.calls)}x"
+            len(self.calls), 1, f"status recomputed the source identity {len(self.calls)}x"
         )
         for walked in self.calls:
             self.assertEqual(walked.resolve(), self.root.resolve(), self.calls)

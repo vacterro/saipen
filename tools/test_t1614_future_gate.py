@@ -11,6 +11,7 @@ assertion here is a mechanical consequence of it.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import io
 import json
@@ -28,6 +29,7 @@ ROOT = TOOLS.parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 from test_fixture_support import CURRENT_STYLE_CONTRACT  # noqa: E402
+from test_hermetic_env import force_rmtree  # noqa: E402
 
 from saipen_engine import future_gate as gates  # noqa: E402
 from saipen_engine.board import parse_board  # noqa: E402
@@ -39,6 +41,7 @@ from saipen_engine.router import (  # noqa: E402
     future_gate_projection,
     route_next,
 )
+from test_hermetic_env import arm_goal_budget  # noqa: E402
 
 #: The normative owner. Read here so the coverage contract can prove a check
 #: actually consumes the document the rules are published in.
@@ -47,8 +50,20 @@ FUTURE_OWNER = ROOT / "saipen" / "FUTURE.md"
 BOARD_PREAMBLE = "## DOING\n## TODO\n## DONE\n## BLOCKED\n"
 
 
+_CREATED_TMPDIRS: list[Path] = []
+
+
+def _cleanup_t1614_tmpdirs() -> None:
+    while _CREATED_TMPDIRS:
+        force_rmtree(_CREATED_TMPDIRS.pop())
+
+
+atexit.register(_cleanup_t1614_tmpdirs)
+
+
 def _project(phase="DONE", task="none", intent="normal", waves=0, tickets=0):
     base = Path(tempfile.mkdtemp(prefix="saipen-t1614-"))
+    _CREATED_TMPDIRS.append(base)
     project = base / "project"
     (project / ".saipen").mkdir(parents=True)
     text = (
@@ -166,13 +181,19 @@ def _route(project: Path, **kwargs) -> dict:
     )
 
 
+
+def setUpModule() -> None:
+    # T-2271: this module's fixtures assert the ARMED goal-valve contract, while
+    # the shipped registry default is off; pin the session switch for the module.
+    arm_goal_budget()
+
 class FutureGateMatrixTests(unittest.TestCase):
     def setUp(self):
         self._tmp = []
 
     def tearDown(self):
         for base in self._tmp:
-            shutil.rmtree(base, ignore_errors=True)
+            force_rmtree(base)
 
     def _proj(self, **kwargs):
         base, project = _project(**kwargs)
@@ -355,8 +376,12 @@ class FutureGateMatrixTests(unittest.TestCase):
         _write_gate(project, "gate.md", _gate_doc("FG-0001"))
         gates.refresh(project)
         routed = _route(project)
-        self.assertEqual(routed["action"], "saipen continue")
-        self.assertEqual(routed["reason"], "maintain")
+        self.assertEqual(
+            routed["action"],
+            "WAIT: safety valve reached (3 waves / 0 tickets) -- run 'cc' to continue",
+        )
+        self.assertEqual(routed["reason"], "wait")
+        self.assertNotEqual(routed["reason"], "future-gate-promotion")
 
     def test_J_goal_mode_below_the_cap_still_promotes(self):
         """J: a closed valve is the only thing that defers a gate."""
@@ -698,7 +723,7 @@ class FutureGateAutoDiscoveryTests(unittest.TestCase):
 
     def tearDown(self):
         for base in self._tmp:
-            shutil.rmtree(base, ignore_errors=True)
+            force_rmtree(base)
 
     def _proj(self, **kwargs):
         base, project = _project(**kwargs)

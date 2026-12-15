@@ -283,6 +283,27 @@ def allocate_cycle_id(project_root: Path, project_key: str, now: str | None = No
     return f"{prefix}-{highest + 1}"
 
 
+_PATH_SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+_SUBMIT_TOKEN_FALLBACK = "SAIPEN"
+
+
+def submit_project_token(report_ident) -> str:
+    """Path-safe ``<PROJECT>`` argument for an advertised ``improve submit``.
+
+    The roster's report basename is the canonical spelling
+    (``saipen_improve_<NAME>.md``). The portable project_identity may begin
+    with a character the shared safeid grammar refuses (``_zaicoder``,
+    ``_ffs``), and resolve_report_path validates the caller's token BEFORE
+    consulting the roster -- so advertising the identity verbatim made the
+    printed route unusable (T-196). Derive the token from the basename the
+    roster already records; a name that still fails the grammar falls back to
+    the stable placeholder rather than advertising another refusal.
+    """
+    stem = Path(str(report_ident)).stem
+    name = stem[len("saipen_improve_"):] if stem.startswith("saipen_improve_") else stem
+    return name if _PATH_SAFE_ID_RE.fullmatch(name) else _SUBMIT_TOKEN_FALLBACK
+
+
 def resolve_report_path(project_root: Path, cycle_id: str, seat_id: str, project_name: str) -> Path:
     """Canonical report path for a Core seat, proven inside the owner root.
 
@@ -606,6 +627,29 @@ def _disposed_ids(sweep_text: str, report_ident: str | None = None) -> list[str]
     return disposed
 
 
+def _coverage_complete(parsed: ReportRuns, expected: set, missing: list[str]) -> bool:
+    """Is every finding the report needs disposed of, disposed of (T-1507)?
+
+    An honest completed audit may have ZERO findings, and `bool(expected)`
+    made that the one correct answer the state machine could never reward:
+    coverage was vacuously complete and still resolved to `complete`, so the
+    cycle could not finish.
+
+    Empty coverage is granted only to a report that really IS a terminal
+    audit, never from shape-free text: at least one explicit `## RUN N`
+    section must exist, EVERY declared run must carry the explicit
+    NO_FINDINGS marker, and the structural parse must have found no error. A
+    blank or arbitrary body has no runs; a half-written run has a run without
+    the marker; a report with findings still needs a disposition for each one.
+    """
+    terminal_empty = (
+        bool(parsed.runs)
+        and frozenset(parsed.runs) == parsed.no_findings_runs
+        and not parsed.errors
+    )
+    return (bool(expected) or terminal_empty) and not missing
+
+
 def derive_status(
     report_ident: str,
     roster_text: str,
@@ -652,7 +696,7 @@ def derive_status(
         for f in parsed.findings
         if (f.run, f.imp) not in disposed
     )
-    fully_swept = bool(expected) and not missing
+    fully_swept = _coverage_complete(parsed, expected, missing)
     if availability == "unavailable":
         visible = "unavailable"
     elif availability == "superseded":
@@ -759,7 +803,17 @@ def _header_repair_errors(report_text: str) -> list[str]:
         return errors
     run_heads = {head for _number, head, _tree in identities}
     run_trees = {tree for _number, _head, tree in identities}
-    if header_head in run_heads and header_tree in run_trees:
+    if header_head not in run_heads and header_tree not in run_trees:
+        # Neither side was ever recorded: the classic hand edit (T-2040).
+        pass
+    elif (header_head, header_tree) in {
+        (head, tree) for _number, head, tree in identities
+    }:
+        # T-2040: the identity PAIR must come from ONE recorded RUN. A header
+        # combining a head from one RUN with a tree from another is a mixed
+        # generation -- completing it would bind authority to a state no run
+        # ever measured. Set-membership per side silently laundered exactly
+        # this mix (the header_cannot_mix_head_and_tree regression).
         return errors
     newest_number, newest_head, newest_tree = identities[-1]
     errors.append(
@@ -1703,6 +1757,7 @@ def validate_bound_report(
     require_fresh: bool = False,
     cycle_active: bool = True,
     current_source=None,
+    require_current_analysis: bool = False,
 ) -> list[str]:
     """The ONE shared bound proof bar for a strict seat report (T-638/§6).
 
@@ -1726,6 +1781,25 @@ def validate_bound_report(
     tools/validate.py's ACTIVE strict scan -- ONE bar, not per-consumer copies.
     """
     errors: list[str] = []
+    if require_current_analysis:
+        # A sealed report may be valid history without proving today's analysis.
+        # Keep that distinction in this shared owner, not individual consumers.
+        require_runs, require_fresh, cycle_active = True, True, True
+        header = parse_report(report_text).header
+        if header.get("report_status") != "complete":
+            errors.append("current analysis requires a COMPLETE report")
+        if current_source is None:
+            errors.append("current analysis requires the captured source identity")
+        else:
+            for key in ("source_head", "source_tree_fingerprint", "discovery_model"):
+                if header.get(key) != getattr(current_source, key, None):
+                    errors.append(f"current analysis {key} differs from captured source identity")
+            identities = _run_provenance_identities(report_text)
+            runs = parse_report(report_text).runs
+            if not runs or not identities or identities[-1] != (
+                runs[-1], current_source.source_head, current_source.source_tree_fingerprint,
+            ):
+                errors.append("current analysis newest RUN lacks the exact captured HEAD/tree binding")
     if not seat_id:
         errors.append("bound report validation requires a roster seat_id")
         return errors
@@ -1739,6 +1813,10 @@ def validate_bound_report(
         errors.append("invalid cycle manifest: " + "; ".join(_manifest_errors[:3]))
         return errors
     strict = _schema_of(roster_text) == "strict"
+    if require_current_analysis and (
+        not strict or _field(roster_text, "project_identity") != portable_project_key(_project_root_of(cycle_dir))
+    ):
+        errors.append("current analysis requires the exact strict project manifest binding")
     block = _seat_block(roster_text, seat_id)
     if block is None:
         errors.append(f"seat {seat_id} is not registered on the roster")
@@ -1814,6 +1892,7 @@ def portable_project_key(project_root: Path) -> str:
             ["git", "-C", str(root), "remote", "get-url", "origin"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            timeout=15.0,
             check=False,
         )
         if result.returncode == 0:
@@ -1821,12 +1900,25 @@ def portable_project_key(project_root: Path) -> str:
     except (OSError, subprocess.SubprocessError):
         remote = ""
     if remote:
-        base = remote.rstrip("/")
+        import urllib.parse
+
+        if "://" in remote:
+            base = urllib.parse.urlsplit(remote).path.rstrip("/")
+        elif (
+            ":" in remote
+            and not remote.startswith("/")
+            and not (len(remote) >= 2 and remote[1] == ":" and remote[0].isalpha())
+        ):
+            base = remote.split(":", 1)[1].rstrip("/")
+        else:
+            base = remote.rstrip("/")
         if base.endswith(".git"):
             base = base[:-4]
         parts = [p for p in base.split("/") if p]
-        tail = "/".join(parts[-2:]) if len(parts) >= 2 else base
+        tail = "/".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else "")
     else:
+        tail = root.name or "project"
+    if not tail:
         tail = root.name or "project"
     safe = re.sub(r"[^A-Za-z0-9_.-]", "-", tail)
     return safe.strip("-.").lower() or "project"
@@ -2290,7 +2382,10 @@ def prepare_audit_seat(
                     "resumed": False,
                     "detail": f"cannot verify source freshness before "
                     f"resume: {exc}; refuse to bind a DRAFT to "
-                    "an unverifiable source",
+                    "an unverifiable source; restore a verifiable source "
+                    "identity with `saipen validate` and retry, or retire "
+                    f"the seat with `saipen improve retire {active_cycle} "
+                    f"{seat} --reason <CODE>`",
                 }
             # T-1406: a DRAFT with ZERO committed RUN sections is an
             # assignment, not evidence. When its mechanical identity header

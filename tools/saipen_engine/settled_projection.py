@@ -370,24 +370,34 @@ def _read_segment(root: Path, segment_id: str):
     return segment_id, members, root_value
 
 
+_HEAD_PAYLOAD_KEYS = (
+    "schema_version",
+    "lineage",
+    "seg_bound",
+    "sealed_count",
+    "settled_count",
+    "settled_dir_mtime_ns",
+    "active_root",
+    "latest_sealed_id",
+    "latest_sealed_root",
+    "prev_root",
+)
+#: T-2363: current heads also bind the locator key set. The legacy tuple is
+#: still tried second so a projection published before the binding stays a
+#: readable (authentic) head; its missing set makes the bounded reader fall
+#: back to the strict scan and the next settlement rebuild it.
+_HEAD_PAYLOAD_KEYS_V4 = (*_HEAD_PAYLOAD_KEYS, "locator_keys")
+
+
 def _read_head(root: Path):
     """Read the compact authenticated head, or None (absent OR untrusted)."""
-    result = _read_authenticated(
-        _index_path(root, HEAD_REL),
-        (
-            "schema_version",
-            "lineage",
-            "seg_bound",
-            "sealed_count",
-            "settled_count",
-            "settled_dir_mtime_ns",
-            "active_root",
-            "latest_sealed_id",
-            "latest_sealed_root",
-            "prev_root",
-        ),
-        _ROOT_DOMAIN,
-    )
+    result = None
+    for payload_keys in (_HEAD_PAYLOAD_KEYS_V4, _HEAD_PAYLOAD_KEYS):
+        result = _read_authenticated(
+            _index_path(root, HEAD_REL), payload_keys, _ROOT_DOMAIN
+        )
+        if result is not None:
+            break
     if result is None:
         return None
     payload, head_root = result
@@ -430,6 +440,7 @@ def _write_head(
     latest_sealed_id: str | None,
     latest_sealed_root: str | None,
     prev_root: str | None,
+    locator_keys: list[str],
 ) -> str:
     from .paths import safe_atomic_write_bytes
 
@@ -444,6 +455,11 @@ def _write_head(
         "latest_sealed_id": latest_sealed_id,
         "latest_sealed_root": latest_sealed_root,
         "prev_root": prev_root,
+        # T-2363: the exact operation-key set of the locator directory, bound
+        # into the authenticated head. Without it a settlement cannot tell a
+        # first-ever operation (locator legitimately absent) from a LOST
+        # locator, and a fold would overwrite the binding with a partial one.
+        "locator_keys": sorted(set(locator_keys)),
     }
     head_root = _content_root(_ROOT_DOMAIN, payload)
     document = dict(payload)
@@ -605,6 +621,23 @@ def rebuild_projection(root: Path) -> dict:
     # answer from the receipts until the next settlement rebuilds.
     for operation, entries in locator_entries.items():
         _write_locator(root, operation, entries)
+    # A locator whose operation has NO settled membership any more is stale
+    # authority: readers trust it for that operation, and its advertised names
+    # resolve to no segment, so every query fails closed forever ("locator
+    # advertises names the segment does not carry") with no receipt left to
+    # blame. Receipt retention can empty an operation after the last rebuild;
+    # the one deep rebuild is where the index catches up with the namespace.
+    live_locators = {_locator_key(operation) for operation in locator_entries}
+    locator_dir = _index_path(root, f"{INDEX_DIR_REL}/loc")
+    try:
+        stale_locators = list(locator_dir.glob("*.json"))
+    except OSError:
+        stale_locators = []
+    for stale in stale_locators:
+        if stale.stem in live_locators:
+            continue
+        with contextlib.suppress(OSError):
+            stale.unlink()
     head_root = _write_head(
         root,
         lineage=lineage,
@@ -615,6 +648,7 @@ def rebuild_projection(root: Path) -> dict:
         latest_sealed_id=latest_sealed_id,
         latest_sealed_root=latest_sealed_root,
         prev_root=prev_root,
+        locator_keys=sorted(live_locators),
     )
     # The one pass that decodes every receipt also publishes the decode memo,
     # so the whole-history snapshot never has to decode them a second time.
@@ -706,6 +740,27 @@ def advance_after_settlement(
     if tail_root != payload.get("active_root"):
         return rebuild_projection(root)
 
+    # T-2363: the head's locator key set is the authority that separates "this
+    # operation never settled" from "its locator was lost". A head without a
+    # valid set (a projection published by an older engine) or a locator
+    # directory that disagrees with it cannot be folded incrementally -- the
+    # canonical rebuild re-establishes both.
+    head_keys = payload.get("locator_keys")
+    if (
+        not isinstance(head_keys, list)
+        or not all(isinstance(key, str) and key for key in head_keys)
+        or len(set(head_keys)) != len(head_keys)
+    ):
+        return rebuild_projection(root)
+    head_keys = set(head_keys)
+    locator_dir = _index_path(root, f"{INDEX_DIR_REL}/loc")
+    try:
+        disk_keys = {path.stem for path in locator_dir.glob("*.json")}
+    except OSError:
+        return rebuild_projection(root)
+    if disk_keys != head_keys:
+        return rebuild_projection(root)
+
     # Targeted reads of EXACTLY the named moved receipts; a name the tail
     # already carries was folded by an interrupted earlier advance and is
     # never folded twice.
@@ -760,6 +815,7 @@ def advance_after_settlement(
             latest_sealed_id=payload.get("latest_sealed_id"),
             latest_sealed_root=payload.get("latest_sealed_root"),
             prev_root=payload.get("prev_root"),
+            locator_keys=sorted(head_keys),
         )
         return {
             "ok": True,
@@ -776,6 +832,21 @@ def advance_after_settlement(
         # fresh tail so no sealed segment ever exceeds the bound. Only the
         # operations present in the just-sealed tail need their locators
         # relocated -- bounded by SEG_BOUND, never a historical scan.
+        # T-2363: sealing rewrites the ACTIVE reference of every operation in
+        # this tail; an absent or corrupt locator here would be silently left
+        # behind while the new head still claimed a complete set. Prove the
+        # bindings before the seal.
+        for operation in sorted(
+            {
+                member.get("operation")
+                for member in tail_members
+                if isinstance(member.get("operation"), str) and member.get("operation")
+            }
+        ):
+            if _read_locator(root, operation) is None:
+                return rebuild_projection(root)
+            if _locator_key(operation) not in head_keys:
+                return rebuild_projection(root)
         segment_id = f"seg-{sealed_count:04d}"
         latest_sealed_id = segment_id
         latest_sealed_root = _write_segment(root, segment_id, tail_members)
@@ -795,15 +866,34 @@ def advance_after_settlement(
     if token is None:
         return rebuild_projection(root)
     # Locators first, head last: the head is the commit point (see
-    # `rebuild_projection`). An operation that settles for the first time has
-    # no locator yet, and a head published before its locator would let a
-    # reader trust a projection in which that receipt cannot be found.
+    # `rebuild_projection`). T-2363: before touching a locator, prove the
+    # operation still has its binding. An unreadable file, an absent file
+    # whose key the head names (lost locator), or an orphan file the head does
+    # not name is corruption, and the fold must never publish a partial
+    # replacement -- the canonical rebuild is the only honest repair. A
+    # genuinely first-ever operation (no file, no key) gets its locator
+    # created and its key appended to the head's set.
     folded = [name for name in moved_names or [] if name not in projected_tail_names]
     folded_operations = {
         member["name"]: member.get("operation")
         for member in new_members
         if isinstance(member.get("operation"), str)
     }
+    new_locator_keys: set[str] = set()
+    checked_operations: set[str] = set()
+    for name in folded:
+        operation = folded_operations.get(name)
+        if not isinstance(operation, str) or not operation or operation in checked_operations:
+            continue
+        checked_operations.add(operation)
+        key = _locator_key(operation)
+        if _locator_path(root, operation).exists():
+            if _read_locator(root, operation) is None or key not in head_keys:
+                return rebuild_projection(root)
+        elif key in head_keys:
+            return rebuild_projection(root)
+        else:
+            new_locator_keys.add(key)
     for name in folded:
         operation = folded_operations.get(name)
         if isinstance(operation, str) and operation:
@@ -818,6 +908,7 @@ def advance_after_settlement(
         latest_sealed_id=latest_sealed_id,
         latest_sealed_root=latest_sealed_root,
         prev_root=payload.get("prev_root"),
+        locator_keys=sorted(head_keys | new_locator_keys),
     )
     # One bounded document: the tail's memo plus what this advance decoded.
     tail_names = {member.get("name") for member in tail_members}
@@ -920,11 +1011,14 @@ def validate_projection_deep(root: Path) -> tuple[bool, list[str]]:
     if names is None:
         return False, ["settled namespace unreadable"]
     seen: dict[str, dict] = {}
+    segment_cache: dict[str, tuple | None] = {}
     segment_count = payload.get("sealed_count") or 0
     for index in range(segment_count):
-        segment = _read_segment(root, f"seg-{index:04d}")
+        segment_id = f"seg-{index:04d}"
+        segment = _read_segment(root, segment_id)
+        segment_cache[segment_id] = segment
         if segment is None:
-            errors.append(f"seg-{index:04d}.json: untrusted segment")
+            errors.append(f"{segment_id}.json: untrusted segment")
             continue
         for member in segment[1]:
             name = member.get("name")
@@ -932,6 +1026,7 @@ def validate_projection_deep(root: Path) -> tuple[bool, list[str]]:
                 errors.append(f"{name}: duplicate membership across segments")
             seen[name] = member
     tail = _read_segment(root, ACTIVE_ID)
+    segment_cache[ACTIVE_ID] = tail
     if tail is None:
         errors.append(f"{ACTIVE_ID}.json: untrusted active tail")
     else:
@@ -976,6 +1071,89 @@ def validate_projection_deep(root: Path) -> tuple[bool, list[str]]:
         )
         if progress_digest != member.get("progress_sha256"):
             errors.append(f"{entry.name}: progress digest disagrees with the projection")
+    # T-2357: locators are the hot path's ONLY map from an operation to its
+    # members. A projection can carry a valid head, valid segments and every
+    # receipt byte and still answer wrong: a locator advertising a name no
+    # segment carries makes every query for that operation fail closed, and an
+    # ABSENT locator for an operation that HAS settled receipts answers a
+    # silent zero matches -- false-negative evidence this validator exists to
+    # refuse. Prove both directions against the final membership.
+    membership: dict[str, set[str]] = {}
+    for name, member in seen.items():
+        operation = member.get("operation")
+        if isinstance(operation, str) and operation:
+            membership.setdefault(operation, set()).add(name)
+    locator_ops: set[str] = set()
+    try:
+        locator_files = sorted(_index_path(root, f"{INDEX_DIR_REL}/loc").glob("*.json"))
+    except OSError:
+        locator_files = []
+    for path in locator_files:
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            errors.append(f"loc/{path.name}: unreadable locator")
+            continue
+        operation = document.get("operation") if isinstance(document, dict) else None
+        if not isinstance(operation, str) or not operation:
+            errors.append(f"loc/{path.name}: locator names no operation")
+            continue
+        locator_ops.add(operation)
+        entries = _read_locator(root, operation)
+        if entries is None:
+            errors.append(f"loc/{path.name}: untrusted locator for {operation!r}")
+            continue
+        advertised: set[str] = set()
+        for entry in entries:
+            loc = entry["loc"]
+            segment = segment_cache.get(loc)
+            if segment is None:
+                errors.append(f"loc/{path.name}: locator names untrusted segment {loc}")
+                continue
+            carried = {
+                member.get("name")
+                for member in segment[1]
+                if member.get("operation") == operation
+            }
+            advertised.update(entry["names"])
+            stale = sorted(set(entry["names"]) - carried)
+            if stale:
+                errors.append(
+                    f"loc/{path.name}: locator advertises names the segment "
+                    f"does not carry: {stale[:3]}"
+                )
+        expected = membership.get(operation, set())
+        if advertised != expected:
+            errors.append(
+                f"loc/{path.name}: locator membership diverges "
+                f"(missing {sorted(expected - advertised)[:3]}, "
+                f"extra {sorted(advertised - expected)[:3]})"
+            )
+    for operation in sorted(membership):
+        if operation not in locator_ops:
+            errors.append(
+                f"loc/{_locator_key(operation)}.json: locator missing for "
+                f"settled operation {operation!r}"
+            )
+    # T-2363: the head binds the exact locator key set; prove it against the
+    # directory in both directions so the head can never claim a locator that
+    # is gone or hide one that exists.
+    head_keys = payload.get("locator_keys")
+    if (
+        not isinstance(head_keys, list)
+        or not all(isinstance(key, str) and key for key in head_keys)
+        or len(set(head_keys)) != len(head_keys)
+    ):
+        errors.append(f"{HEAD_REL}: locator key set is absent or malformed")
+    else:
+        disk_keys = {path.stem for path in locator_files}
+        missing_keys = sorted(set(head_keys) - disk_keys)
+        extra_keys = sorted(disk_keys - set(head_keys))
+        if missing_keys or extra_keys:
+            errors.append(
+                f"{HEAD_REL}: locator key set diverges "
+                f"(missing {missing_keys[:3]}, extra {extra_keys[:3]})"
+            )
     return not errors, errors
 
 
@@ -1036,6 +1214,37 @@ def operation_receipts_bounded(root: Path, operation: str):
         return [], (
             f"{HEAD_REL}: projection stale (settled namespace token mismatch); "
             f"canonical settlement rebuilds it",
+        ), True
+
+    # T-2363: the head binds the exact locator key set. A head published by an
+    # older engine carries none: answer from the strict whole-history scan
+    # (honest, slower; the next settlement rebuilds). A head whose bound set
+    # disagrees with the directory is corruption -- fail closed, never answer
+    # a silent subset of the receipts the operation actually has.
+    head_keys = payload.get("locator_keys")
+    if head_keys is None:
+        return [], (), False
+    if (
+        not isinstance(head_keys, list)
+        or not all(isinstance(key, str) and key for key in head_keys)
+        or len(set(head_keys)) != len(head_keys)
+    ):
+        return [], (
+            f"{HEAD_REL}: locator key set is malformed; refusing bounded trust",
+        ), True
+    try:
+        disk_keys = {
+            path.stem
+            for path in _index_path(root, f"{INDEX_DIR_REL}/loc").glob("*.json")
+        }
+    except OSError:
+        return [], ("locator directory unreadable; refusing bounded trust",), True
+    if disk_keys != set(head_keys):
+        missing = sorted(set(head_keys) - disk_keys)
+        extra = sorted(disk_keys - set(head_keys))
+        return [], (
+            f"{HEAD_REL}: locator key set diverges from the head "
+            f"(missing {missing[:3]}, extra {extra[:3]})",
         ), True
 
     records: list[dict] = []

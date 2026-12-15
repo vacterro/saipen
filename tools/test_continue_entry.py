@@ -88,8 +88,12 @@ class OpenCodeEntryTests(unittest.TestCase):
             (skill / "tools").mkdir(parents=True)
             (skill / "tools/saipen.py").write_text(
                 'import json, sys\n'
-                'print(json.dumps({"code": "NOT_SAIPEN_PROJECT"}) '
-                'if "guard" in sys.argv else "CURRENT_CLI")\n', encoding="utf-8",
+                'if "guard" not in sys.argv: print("CURRENT_CLI"); sys.exit()\n'
+                'event = json.loads(sys.stdin.read() or "{}")\n'
+                'if event.get("tool_name") == "read":\n'
+                '    print(json.dumps({"code":"NOT_SAIPEN_PROJECT"})); sys.exit()\n'
+                'print(json.dumps({"code":"OWNERSHIP_CONFLICT","admitted":False}))\n'
+                'sys.exit(1)\n', encoding="utf-8",
             )
             current_bin = skill / "bin"
             current_bin.mkdir()
@@ -152,10 +156,11 @@ process.stdout.write(JSON.stringify(results));
 ''', stale=True)
         for tool in ("read", "skill", "grep", "todowrite"):
             self.assertEqual(out[tool], "ALLOWED", out)
+        # Freshness degrades, but the explicit ownership refusal must survive.
         # SRC-185: Question is a control handback, so stale STRICT cannot
         # bypass its authority gate by classifying it as a diagnostic read.
         for tool in ("question", "edit", "bash", "task", "mcp__x__read", "plugin.skill"):
-            self.assertIn("PLUGIN_RESTART_REQUIRED", out[tool], out)
+            self.assertIn("OWNERSHIP_CONFLICT", out[tool], out)
 
     def test_current_launcher_precedes_competing_command_and_preserves_path(self):
         out = self._probe(r'''

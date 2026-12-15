@@ -447,7 +447,10 @@ class CurrentBlockTests(unittest.TestCase):
         import hashlib
 
         owner = block_owner()
-        pinned = {1: "1f7d5cc9cc7f9c029da4a4e859a802b091322a467ea600b5b3a7d0e576181c6d"}
+        pinned = {
+            1: "1f7d5cc9cc7f9c029da4a4e859a802b091322a467ea600b5b3a7d0e576181c6d",
+            2: "fab5bda9c47b194a559e21d28648da7961849d85633d1350c55afd4d1412014a",
+        }
         digest = hashlib.sha256(owner.current_block(b"\n")).hexdigest()
         self.assertEqual(pinned.get(owner.BLOCK_REVISION), digest)
         self.assertIn(

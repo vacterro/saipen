@@ -18,6 +18,7 @@ class AudapackContentGateTests(unittest.TestCase):
     # Synthetic values. No real credential is read or emitted by this test.
     LIVE_BODIES = (
         ("leak.env", b"EXA_API_KEY=exa-FaKeL1v3Value0123456789abcdefXYZ\n"),
+        ("kitchen_family.json", b'{"env": {"EXA_API_KEY": "exa-FaKeL1v3Json0123456789abcdefXYZ"}}\n'),
         ("openai.json", b'{"api_key": "sk-REALSHAPEabcdefghijklmnopqrstuvwxyz"}\n'),
         ("github.txt", b"token = ghp_aBcDeF1234567890gHjKlMnOpQrStUvWxYz01\n"),
         ("aws.json", b"AWS_ACCESS_KEY_ID=AKIAIOSFODNN7SYNTHETIC\n"),
@@ -27,6 +28,7 @@ class AudapackContentGateTests(unittest.TestCase):
     # Fixture/sentinel shapes used by the project's own tests must stay allowed.
     SAFE_BODIES = (
         b'body = "api_key = sk-live-SECRET-VALUE-FOR-TEST"\n',
+        b'{"env": {"EXA_API_KEY": "exa-SYNTHETIC0123456789abcdef"}}\n',
         b'cred_objective = "fix the ghp_abcdefghijklmnopqrstuvwxyz012345 leak"\n',
         b'SECRET = "sk-ant-SENTINEL-NOT-A-REAL-KEY"\n',
         b'sk-123456789012345678901234567890\n',

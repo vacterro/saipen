@@ -23,12 +23,19 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
 from test_fixture_support import CURRENT_STYLE_CONTRACT  # noqa: E402
+from test_hermetic_env import arm_goal_budget  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
 # CORE-001 -- reconciliation counters must never silently CLEAN drift
 # ---------------------------------------------------------------------------
 
+
+
+def setUpModule() -> None:
+    # T-2271: this module's fixtures assert the ARMED goal-valve contract, while
+    # the shipped registry default is off; pin the session switch for the module.
+    arm_goal_budget()
 
 class Core001CounterReconciliation(unittest.TestCase):
     """CORE-001: an ahead counter under the cap is reconciled DOWNWARD to

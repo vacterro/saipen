@@ -545,6 +545,65 @@ def host_command_body(text: str | None) -> str | None:
 #: constant here because both this module and the ZAICODE hook read it.
 GOAL_ROUTE = "saipen goal"
 
+#: Subcommands under `saipen goal <verb>` that inspect or manage goals rather
+#: than entering a new goal objective (T-2023/SRC-393). Never treat any of
+#: these as a goal pivot or seal them as `action="goal"`.
+GOAL_MANAGEMENT_VERBS = frozenset(
+    {"propose", "status", "list", "eval", "replenish", "pause", "resume", "add"}
+)
+
+
+def _unwrap_goal_command(text: str | None) -> tuple[bool, bool, str, list[str]] | None:
+    """Parse a single-line potential goal command into (canonical, aliased, head, rest)."""
+    raw = str(text or "")
+    lines = raw.splitlines()
+    if len([line for line in lines if line.strip()]) > 1:
+        return None
+    compact = " ".join(raw.split())
+    if not compact:
+        return None
+    aliased = compact.startswith("/")
+    body = compact[1:].strip() if aliased else compact
+    if not body:
+        return None
+    lowered = body.lower()
+    for wrapper in _HOST_COMMAND_WRAPPERS:
+        if lowered == wrapper:
+            return None
+        if lowered.startswith(wrapper + " "):
+            body = body[len(wrapper) :].strip()
+            aliased = True
+            break
+    if not body:
+        return None
+    tokens = body.split()
+    canonical = False
+    if tokens[0].lower() == "saipen":
+        tokens = tokens[1:]
+        canonical = True
+        if not tokens:
+            return None
+    head, rest = tokens[0], tokens[1:]
+    if not rest:
+        return None
+    return canonical, aliased, head, rest
+
+
+def goal_management_command(text: str | None) -> str | None:
+    """Canonical `saipen goal <verb> ...` string for a management command, or None.
+
+    T-2023/SRC-393: management commands (`propose`, `status`, `list`, `eval`,
+    `replenish`, `pause`, `resume`, `add`) are distinct from both new goal
+    objectives and `authorize` grant capsules.
+    """
+    parsed = _unwrap_goal_command(text)
+    if parsed is None:
+        return None
+    canonical, aliased, head, rest = parsed
+    if head.lower() == "goal" and (canonical or aliased) and rest[0].lower() in GOAL_MANAGEMENT_VERBS:
+        return "saipen goal " + " ".join(rest)
+    return None
+
 
 def goal_objective_text(text: str | None, *, protocol_dir: Path | str | None = None) -> str | None:
     """The OBJECTIVE a native goal entry declared, or None when it is not one.
@@ -576,46 +635,17 @@ def goal_objective_text(text: str | None, *, protocol_dir: Path | str | None = N
     `saipen start`/`user-request` and a receipt instead. One trailing newline is
     not a document -- it is how a terminal ends a line.
     """
-    raw = str(text or "")
-    lines = raw.splitlines()
-    if len([line for line in lines if line.strip()]) > 1:
+    parsed = _unwrap_goal_command(text)
+    if parsed is None:
+        # Bare `gg` / `saipen goal`, multiline documents, or empty text are
+        # never goal entries.
         return None
-    compact = " ".join(raw.split())
-    if not compact:
-        return None
-    aliased = compact.startswith("/")
-    body = compact[1:].strip() if aliased else compact
-    if not body:
-        return None
-    lowered = body.lower()
-    for wrapper in _HOST_COMMAND_WRAPPERS:
-        if lowered == wrapper:
-            return None
-        if lowered.startswith(wrapper + " "):
-            body = body[len(wrapper):].strip()
-            aliased = True
-            break
-    if not body:
-        return None
-    tokens = body.split()
-    canonical = False
-    if tokens[0].lower() == "saipen":
-        tokens = tokens[1:]
-        canonical = True
-        if not tokens:
-            return None
-    head, rest = tokens[0], tokens[1:]
-    if not rest:
-        # Bare `gg` / `saipen goal` is the protocol's own zero-write refusal
-        # ("Use: gg <objective>"), never a goal entry.
-        return None
+    canonical, aliased, head, rest = parsed
     if head.lower() == "goal" and (canonical or aliased):
-        # `saipen goal authorize --file <capsule>` is the CLI's own documented
-        # authorization spelling. Measured 2026-10-27: this parser returned
-        # "authorize --file <path>" as an OBJECTIVE, so the operator's genuine
-        # grant was sealed as a new goal named after the flag string and the
-        # capsule was never verified. It is an authorization, never an entry.
-        if rest[0].lower() == "authorize":
+        # `saipen goal authorize --file <capsule>` is the CLI's authorization
+        # spelling, and GOAL_MANAGEMENT_VERBS are goal-management subcommands
+        # (T-2023/SRC-393). Neither is ever a new goal objective.
+        if rest[0].lower() in (GOAL_MANAGEMENT_VERBS | {"authorize"}):
             return None
         return " ".join(rest)
     from .commands import load_shortcut_table, resolve_shortcut
@@ -689,11 +719,26 @@ def agent_incarnation(carrier: dict | None) -> str | None:
 
 
 def is_continuation_command(text: str | None) -> bool:
-    """True when the whole message IS the continuation command."""
+    """True when the whole message IS the continuation command.
+
+    Audit IV §7: the ONE owner is `commands.resume_policy()` (REGISTRY
+    `commands.resume.operator_inputs`, Cyrillic twins expanded there).
+    The local `_CONTINUE_SPELLINGS` set drifted from it (`continue` and
+    `saipen continue all` were declared operator inputs the ingress
+    classifier called NEW), so this reads the registry policy and keeps
+    only the local grammar guards (prose refusal, host-command body,
+    shortcut resolution) around it.
+    """
     compact = " ".join(str(text or "").split())
     if not compact:
         return False
-    if compact.lower() in _CONTINUE_SPELLINGS:
+    from .commands import resume_policy
+
+    try:
+        declared = {str(item).lower() for item in resume_policy()["operator_inputs"]}
+    except Exception:
+        declared = set()
+    if compact.lower() in declared or compact.lower() in _CONTINUE_SPELLINGS:
         return True
     from .commands import is_prose_or_handoff, resolve_shortcut
 
@@ -906,7 +951,7 @@ def auto_recall(root, carrier: dict | None = None) -> dict:
         and section == "## DOING"
         and phase not in _NON_EXECUTING_PHASES
         and not wait
-        and (binding_brake(state) is None or checkpoint)
+        and (binding_brake(state, root=root) is None or checkpoint)
     )
     previous = str(carrier.get("previous_incarnation") or "").strip() or None
     incarnation = base["agent_incarnation"]

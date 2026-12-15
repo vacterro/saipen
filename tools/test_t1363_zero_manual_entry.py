@@ -46,13 +46,13 @@ from test_fixture_support import CURRENT_STYLE_CONTRACT  # noqa: E402
 from saipen_engine import codec  # noqa: E402
 from saipen_engine.board import MAX_LIVE_RECORD_CHARS, parse_board  # noqa: E402
 from saipen_engine.paths import identity_file_content, new_project_lineage  # noqa: E402
-from test_hermetic_env import isolate_host_session  # noqa: E402
+from test_hermetic_env import force_rmtree, isolate_host_session  # noqa: E402
 
 CLI = REPO / "tools" / "saipen.py"
 PLUGIN = REPO / "extensions" / "adapters" / "opencode" / "saipen-guard.js"
 BOOT = REPO / "saipen" / "BOOT.md"
 NODE = shutil.which("node")
-PYTHON = shutil.which("python") or shutil.which("python3") or sys.executable
+PYTHON = sys.executable
 
 
 def setUpModule() -> None:
@@ -147,7 +147,7 @@ def project(
 ) -> Path:
     root = Path(tempfile.mkdtemp(prefix="t1363-"))
     if case is not None:
-        case.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        case.addCleanup(lambda: force_rmtree(root))
     # STATE's freshness marker must equal the LOG tail, so derive it from the
     # log this fixture actually writes. A fixture whose marker is stale
     # measures the freshness repair instead of the gate under test.
@@ -329,7 +329,7 @@ def cli(
     from test_operator_origin_support import cold_command
 
     command = cold_command(
-        root, [PYTHON, str(CLI), "--project-root", str(root), "--agent", agent, *args],
+        root, [PYTHON, "-B", str(CLI), "--project-root", str(root), "--agent", agent, *args],
         env, operator_text=operator_text,
     )
     proc = subprocess.run(
@@ -1059,6 +1059,16 @@ class ReauthProducerMatrixTests(unittest.TestCase):
                 if result.get("ok"):
                     self.skipTest(f"{name} reconciles clean on this tree")
                 command = result.get("canonical_next_command")
+                if result.get("remediation") == "SAFETY_VALVE_TRIPPED" and command is None:
+                    # T-2106: bounded consumer valves require native operator_carrier cc,
+                    # never an agent-replayable CLI command.
+                    self.assertEqual(result.get("required_ingress"), "operator_carrier", result)
+                    self.assertTrue(
+                        isinstance(result.get("operator_action"), str)
+                        and bool(result["operator_action"].strip()),
+                        f"{name} omitted operator_action: {result}",
+                    )
+                    continue
                 self.assertTrue(
                     isinstance(command, str) and command.startswith("saipen "),
                     f"{name} named no command: {result}",

@@ -12,6 +12,7 @@ Verifies:
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -79,7 +80,8 @@ class InstallIdentityDoctorTests(unittest.TestCase):
         (saipen / "STATE.md").write_text("\n".join(fields) + "\n", encoding="utf-8")
         (saipen / "BOARD.md").write_text(
             "## DOING\n"
-            "- [/] T-1 [P1] work | verify: the fixture change is demonstrated\n"
+            "- [/] T-1 [P1] work | verify: the fixture change is demonstrated "
+            "| owner: test-agent | claim_time: 2026-09-20T00:00:00Z\n"
             "\n## TODO\n\n## DONE\n\n## BLOCKED\n",
             encoding="utf-8",
         )
@@ -190,8 +192,14 @@ class InstallIdentityDoctorTests(unittest.TestCase):
             diag_divergent["running_fingerprint"], diag_divergent["persisted_fingerprint"]
         )
 
-    def test_mutating_operations_refuse_when_home_is_divergent(self):
-        """Mutating operations refuse before journaling when STATE.saipen_home is divergent."""
+    def test_mutating_operations_work_over_a_usable_divergent_home(self):
+        """A usable divergent home executes productively (SRC-471:R001 / F01).
+
+        The old refusal demanded `rebind-home --auto`, which answers HOME_STABLE
+        for same-generation divergence -- a dead loop, not stability. Ordinary
+        mutation now proceeds; the running engine's identity stays on the
+        journal as the acting engine.
+        """
         divergent_home = self.root / "divergent_home"
         (divergent_home / "saipen").mkdir(parents=True)
         (divergent_home / "tools").mkdir(parents=True)
@@ -212,13 +220,24 @@ class InstallIdentityDoctorTests(unittest.TestCase):
         project = self._make_project(divergent_home.resolve().as_posix())
 
         res = operations.checkpoint(project, "test-agent", "RUN", "T-1", "test check")
-        self.assertFalse(res.ok)
-        self.assertEqual(res.code, "HOME_REQUIRED")
-        self.assertIn("home-divergent", res.message)
-        self.assertEqual(res.to_dict().get("next_action"), "saipen rebind-home --auto")
+        self.assertTrue(res.ok, res.to_dict())
+        # The binding keeps naming the usable divergent home...
+        state_text = (project / ".saipen" / "STATE.md").read_text(encoding="utf-8")
+        self.assertIn(divergent_home.resolve().as_posix(), state_text)
+        # ...and the journal attributes the act to the RUNNING engine, not the
+        # named one (truthful attribution is the product of divergence).
+        self.assertNotIn("HOME_REQUIRED", json.dumps(res.to_dict()))
+        self.assertIsNone(res.to_dict().get("next_action"))
 
-    def test_rebind_home_auto_converges_when_home_differed_from_running(self):
-        """rebind_home_auto converges saipen_home onto running engine when they differ."""
+    def test_rebind_home_auto_keeps_a_usable_same_generation_binding(self):
+        """rebind_home_auto refuses to converge a healthy same-generation binding.
+
+        The old expectation here -- take the running engine whenever the two
+        differ -- is the exact E-25434/E-25437/E-25523 oscillation the
+        binding-stability work removed (SRC-471:R001). A usable same-version
+        divergent home is HOME_STABLE; only a strictly newer REGISTERED
+        generation upgrades it, and a dead home still recovers.
+        """
         other_home = self._full_home("other_home")
 
         project = self._make_project(other_home.resolve().as_posix())
@@ -229,32 +248,37 @@ class InstallIdentityDoctorTests(unittest.TestCase):
         self.assertEqual(state.persisted_home_access(other_home)[0], state.HOME_USABLE)
 
         result = operations.rebind_home_auto(project, "test-agent")
-        self.assertTrue(result.ok, result.to_dict())
-        self.assertEqual(result.code, "HOST_BINDING_CONVERGED")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "HOME_STABLE")
 
-        # Verify STATE was updated to running
+        # The binding is exactly where the project recorded it.
         state_text = (project / ".saipen" / "STATE.md").read_text(encoding="utf-8")
-        self.assertIn(running, state_text)
+        self.assertIn(other_home.resolve().as_posix(), state_text)
 
-        # Idempotent second call returns HOME_ALREADY_BOUND
-        second = operations.rebind_home_auto(project, "test-agent")
-        self.assertTrue(second.ok, second.to_dict())
-        self.assertEqual(second.code, "HOME_ALREADY_BOUND")
+    def test_shared_home_gate_allows_a_usable_divergent_engine(self):
+        """A usable divergent home is not a refusal (SRC-471:R001 / F01).
 
-    def test_shared_home_gate_refuses_the_divergent_engine(self):
+        The old verdict was HOME_REQUIRED with the route `rebind-home
+        --auto` -- the command HOME_STABLE now declines for same-generation
+        divergence, which made this a dead loop. Divergence is an
+        attribution fact; the binding keeps working.
+        """
         home = self._full_home("shared-home-gate")
         refusal = state.home_refusal(home)
-        self.assertIsNotNone(refusal)
-        self.assertEqual(refusal[0], "HOME_REQUIRED")
-        self.assertIn("home-divergent", refusal[1])
-        self.assertEqual(refusal[2], "saipen rebind-home --auto")
+        self.assertIsNone(refusal)
 
-    def test_tool_admission_refuses_the_same_divergent_engine(self):
+    def test_tool_admission_works_over_the_same_divergent_engine(self):
+        """Admission proceeds over a usable divergent home (SRC-471:R001).
+
+        The snapshot carries the install identity for attribution instead of
+        refusing the whole project onto a loop whose route HOME_STABLE can
+        no longer satisfy.
+        """
         home = self._full_home("tool-admission")
         project = self._make_project(home.as_posix())
         snapshot = admission.protocol_snapshot(project, actor="test-agent")
-        self.assertEqual(snapshot["block"], "HOME_REQUIRED", snapshot)
-        self.assertEqual(snapshot.get("route"), "saipen rebind-home --auto")
+        self.assertNotEqual(snapshot.get("block"), "HOME_REQUIRED", snapshot)
+        self.assertIsNone(snapshot.get("route"))
 
     def test_a_partially_unreadable_home_is_not_a_proven_divergence(self):
         home = self._full_home("partially-unreadable")
@@ -323,7 +347,7 @@ class InstallIdentityDoctorTests(unittest.TestCase):
         with mock.patch.object(state, "running_home", return_value=left):
             self.assertIsNone(state.running_home_mismatch_error(right))
 
-    def test_continue_converges_a_divergent_home_before_resuming_work(self):
+    def test_continue_resumes_work_over_a_divergent_home_without_converging(self):
         import json
         import subprocess
         import sys
@@ -355,10 +379,16 @@ class InstallIdentityDoctorTests(unittest.TestCase):
             timeout=60,
         )
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
-        self.assertTrue(json.loads(process.stdout)["ok"])
+        answer = json.loads(process.stdout)
+        self.assertTrue(answer["ok"], answer)
         fields, error = state.parse_frontmatter(checkpoint.read_text(encoding="utf-8"))
         self.assertIsNone(error)
-        self.assertEqual(Path(fields["saipen_home"]), REPO)
+        # SRC-471:R001 (F01): a usable divergent home is stable, not
+        # something to silently adopt. Continue RESUMES the work through the
+        # running engine without flipping the binding onto it (the measured
+        # E-25434/E-25437/E-25523 oscillation) and without refusing the
+        # project into a HOME_DEAD -> rebind --auto -> HOME_STABLE loop.
+        self.assertEqual(Path(fields["saipen_home"]), home)
         self.assertEqual(
             original, {p.relative_to(home): p.read_bytes() for p in home.rglob("*") if p.is_file()}
         )
@@ -373,6 +403,11 @@ class InstallIdentityDoctorTests(unittest.TestCase):
             with self.subTest(variant=variant):
                 home = self._full_home(variant)
                 project = self._make_project(home.as_posix())
+                original = {
+                    p.relative_to(home): p.read_bytes()
+                    for p in home.rglob("*")
+                    if p.is_file()
+                }
                 checkpoint = project / ".saipen" / "STATE.md"
                 text = checkpoint.read_text(encoding="utf-8").replace(
                     "mode: full\n",
@@ -404,10 +439,23 @@ class InstallIdentityDoctorTests(unittest.TestCase):
                     timeout=60,
                     env=env,
                 )
-                self.assertFalse(json.loads(process.stdout)["ok"], process.stdout)
+                self.assertNotIn(
+                    "HOME_REQUIRED",
+                    process.stdout,
+                    "a brake must never fall back into the home-dead loop",
+                )
+                answer = json.loads(process.stdout)
+                self.assertNotEqual(answer.get("code"), "HOME_REQUIRED", answer)
                 fields, error = state.parse_frontmatter(checkpoint.read_text(encoding="utf-8"))
                 self.assertIsNone(error)
+                # SRC-471:R001 (F01): every brake keeps the recorded install
+                # byte-identical and the binding where the project put it.
                 self.assertEqual(Path(fields["saipen_home"]), home)
+                self.assertEqual(
+                    {p.relative_to(home): p.read_bytes() for p in home.rglob("*") if p.is_file()},
+                    original,
+                    "no brake may rewrite the recorded install",
+                )
 
     def test_continue_chain_route_classification(self):
         """classify_route classifies saipen rebind-home --auto as APPLY_REBIND_HOME."""
@@ -440,8 +488,15 @@ class InstallIdentityDoctorTests(unittest.TestCase):
             self.assertIn("running_fingerprint", diag)
             self.assertIn("persisted_fingerprint", diag)
 
-    def test_validate_reports_rebind_required_on_mismatch(self):
-        """saipen validate reports REBIND_REQUIRED and rebind-home --auto on install mismatch."""
+    def test_validate_stays_valid_over_a_usable_mismatched_home(self):
+        """saipen validate reports the mismatch as attribution, not refusal.
+
+        SRC-471:R001 (F01): the old INSTALL_IDENTITY_MISMATCH verdict here
+        refused conformance over a USABLE divergent home while its own
+        remediation (`rebind-home --auto`) answers HOME_STABLE -- a dead
+        loop. The verdict now stays VALID and carries both fingerprints on
+        `install_identity` so the receipt remains attributable.
+        """
         import json
         import subprocess
         import sys
@@ -465,13 +520,16 @@ class InstallIdentityDoctorTests(unittest.TestCase):
             errors="replace",
             timeout=60,
         )
-        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         payload = json.loads(proc.stdout)
-        self.assertFalse(payload["ok"])
-        self.assertEqual(payload["code"], "INSTALL_IDENTITY_MISMATCH")
-        self.assertEqual(payload.get("repair_status"), "REBIND_REQUIRED")
-        self.assertEqual(payload.get("canonical_next_command"), "saipen rebind-home --auto")
-        self.assertEqual(payload.get("diagnostic"), "INSTALL_IDENTITY_MISMATCH")
+        self.assertTrue(payload["ok"], payload)
+        self.assertEqual(payload["code"], "VALID")
+        identity = payload.get("install_identity") or {}
+        self.assertNotEqual(
+            identity.get("install_fingerprint"),
+            identity.get("persisted_fingerprint"),
+            "the divergent home must stay VISIBLE on the receipt",
+        )
 
 
 if __name__ == "__main__":

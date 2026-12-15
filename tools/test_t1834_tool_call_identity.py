@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import unittest
 from unittest import mock
 
 from saipen_engine import core_unit, verification_cache as cache
@@ -45,3 +46,32 @@ class ToolCallIdentity(CoreUnitFixture):
                                           "SAIPEN_TEST_MODE": "B"}):
             self.assertFalse(cache.compatible(self.project, identity))
             self.assertIsNone(core_unit.reusable_record(self.project, fingerprint))
+
+
+class UnreadableToolIdentity(unittest.TestCase):
+    """T-2256: an unopenable tool entry must not abort the capture.
+
+    Measured live on 2026-11-28: the Microsoft Store `pwsh` App Execution Alias
+    is a PATH name that cannot be opened as a file (Errno 22, EINVAL), and the
+    whole verification capture aborted, so focused evidence and the SHIP
+    identity check failed with "this verification environment cannot be
+    captured" until the real package directory was forced onto PATH.
+    """
+
+    def test_an_unopenable_tool_is_a_deterministic_named_identity(self):
+        alias = r"C:\Users\someone\AppData\Local\Microsoft\WindowsApps\pwsh.EXE"
+
+        def unopenable(path):
+            raise OSError(22, "Invalid argument", str(path))
+
+        with mock.patch.object(cache, "file_identity", unopenable):
+            first = cache._tool_identity("pwsh", alias, {})
+            second = cache._tool_identity("pwsh", alias, {})
+        self.assertEqual(first, second, "the same unreadable entry is the same environment")
+        self.assertTrue(first["exists"])
+        self.assertEqual(first["unreadable"], "OSError")
+        self.assertEqual(first["errno"], 22)
+        self.assertIn("pwsh.EXE", first["path"])
+        with mock.patch.object(cache, "file_identity", unopenable):
+            other = cache._tool_identity("pwsh", r"C:\other\pwsh.EXE", {})
+        self.assertNotEqual(first, other, "a different entry names a different candidate")

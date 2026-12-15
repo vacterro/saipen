@@ -16,6 +16,7 @@ from saipen_engine import automation
 from saipen_engine.board import parse_board
 from saipen_engine.router import route_next
 from saipen_engine.state import parse_state_or_error
+from test_hermetic_env import arm_goal_budget  # noqa: E402
 
 WAIT = (
     "WAIT: blocked -- T-260 residual W2-002 complete per E-3002 evidence; "
@@ -50,6 +51,12 @@ def captured_board() -> str:
         f"## DONE\n## BLOCKED\n{blocked}"
     )
 
+
+
+def setUpModule() -> None:
+    # T-2271: this module's fixtures assert the ARMED goal-valve contract, while
+    # the shipped registry default is off; pin the session switch for the module.
+    arm_goal_budget()
 
 class WaitBoundary(AutomationFixture):
     def evaluate(self, text=None, board_text=None, *, convergence=None, capability=None):

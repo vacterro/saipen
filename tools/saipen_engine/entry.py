@@ -59,8 +59,76 @@ def _refuse(code: str, detail: str, **fields) -> dict:
     return {"ok": False, "code": code, "detail": detail, **fields}
 
 
+def _presentation_block() -> dict | None:
+    """The compiled style/language contract beside the first action.
+
+    T-2310: an ordinary continuation enters through `start`, and the old
+    bootstrap made two document reads a prerequisite for it. The same compiled
+    contract the route payload carries travels with START's answer, so the
+    first operational action never waits on a cosmetic read. Absent or invalid
+    style authority still fails the chat text; it does not block engineering.
+    """
+    from .chat_style import presentation_summary
+
+    return presentation_summary()
+
+
 def _normalized_request(text: str) -> str:
     return " ".join(str(text or "").split()).strip().lower()
+
+
+def is_natural_continuation_text(text: str | None) -> bool:
+    """True when ``text`` is a complete target-free natural-language continuation.
+
+    Single canonical grammar shared by ``continuation_work`` and host-ingress
+    routing (SAIHANDOFF XXIV §6). Complete matches only: a continuation carrying
+    a concrete target, handoff or new directive is never matched.
+    """
+    normalized = _normalized_request(text or "")
+    if not normalized:
+        return False
+    english = (
+        r"(?:please[, ]+)?(?:continue|resume|carry on|go on|keep going|proceed|"
+        r"keep improving|go further)"
+        r"(?: please)?"
+        r"(?: (?:improving|working on|with))?"
+        r"(?: (?:the )?(?:current work|current goal|previous task|previous work|"
+        r"last task|started work|protocol|protocol logic))?"
+        r"(?: and (?:closing|close|fixing|fix) (?:the )?holes)?"
+        r"(?: to the end)?[.!]?"
+    )
+    english_resume = (
+        r"(?:finish|complete|resume|continue)"
+        r"(?: the)?(?: previous| last| current| started| unfinished)"
+        r"(?: task| work| job| objective)[.!]?"
+    )
+    russian = (
+        r"(?:хорошо[, ]+)?(?:продолжи|продолжай|продолжите)(?: пожалуйста)?(?: дальше)?"
+        r"(?: улучшать (?:логику протокола|протокол))?"
+        r"(?: и закрывать (?:мерзкие )?дыры)?(?: до конца)?"
+        r"(?:, опус)?(?: :\))?[.!]?"
+    )
+    russian_resume = (
+        r"(?:доделай(?: начатое| работу| всё| все)?|"
+        r"агент остановился[, ]+продолжи(?: пожалуйста)?)[.!]?"
+    )
+    # SRC-474 R003: continuation intent is language-independent. The operator
+    # writes Estonian too, and a target-free resume must not become a new
+    # request merely because its verb is not English or Russian. Every form
+    # stays target-free: a concrete target or remainder is still a new request.
+    estonian = (
+        r"(?:jätka|jatka|jätkake)(?: (?:tööd|tööga|parandamist))?"
+        r"(?: ja (?:sulge|lõpeta|paranda) (?:augud|puudujäägid|vead))?"
+        r"(?: lõpuni)?[.!]?"
+    )
+    estonian_resume = (
+        r"(?:tee (?:lõpuni|töö lõpuni)|"
+        r"(?:jätka|jatka) sealt[, ]?kus pooleli jäi)[.!]?"
+    )
+    return any(
+        re.fullmatch(pattern, normalized)
+        for pattern in (english, english_resume, russian, russian_resume, estonian, estonian_resume)
+    )
 
 
 def continuation_work(
@@ -75,33 +143,25 @@ def continuation_work(
     """Recognize only complete target-free continuation forms, never a prefix.
 
     Semantic classification remains agent-owned (OPS). This bounded convenience
-    grammar catches the measured SRC-143 form and generic resume language; any
+    grammar catches the measured SRC-143 form and ordinary resume language; any
     concrete target or unrecognized remainder stays a new explicit request.
     No current executable goal means there is nothing to resume.
+
+    T-2309: continuation is not a `goal`-only mode. The project's own
+    `converge` execution intent resumes the same active Work, so the grammar
+    applies to both. The forms stay COMPLETE matches: a continuation request
+    carrying a new handoff, directive or objective has a remainder, is not a
+    full match, and is therefore preserved as a new explicit request rather
+    than silently swallowing the handoff. No substring matcher is used.
     """
     if verify or needs or supersedes:
         return None  # independent acceptance/dependency metadata is not target-free
-    if not state or state.get("execution_intent") != "goal":
+    if not state or state.get("execution_intent") not in {"goal", "converge"}:
         return None
     work = state.get("task")
     if state.get("phase") not in _WORK_PHASES or tickets.get(work, {}).get("section") != "## DOING":
         return None
-    normalized = _normalized_request(text)
-    english = (
-        r"(?:please[, ]+)?(?:continue|keep improving|go further)"
-        r"(?: (?:improving|working on|with))?"
-        r"(?: (?:the )?(?:current work|current goal|protocol|protocol logic))?"
-        r"(?: and (?:closing|close|fixing|fix) (?:the )?holes)?"
-        r"(?: to the end)?[.!]?"
-    )
-    russian = (
-        r"(?:хорошо[, ]+)?продолжи(?: пожалуйста)?(?: дальше)?"
-        r"(?: улучшать (?:логику протокола|протокол))?"
-        r"(?: и закрывать (?:мерзкие )?дыры)?(?: до конца)?"
-        r"(?:, опус)?(?: :\))?[.!]?"
-    )
-    matched = any(re.fullmatch(pattern, normalized) for pattern in (english, russian))
-    return work if matched else None
+    return work if is_natural_continuation_text(text) else None
 
 
 def existing_work_for_request(root: Path, tickets: dict, text: str) -> str | None:
@@ -449,6 +509,9 @@ def start_work(
     verify: str | None = None,
     dry_run: bool = False,
     supersede_ingress: bool = False,
+    task_file: str | None = None,
+    message_id: str | None = None,
+    attachment: dict | None = None,
 ) -> dict:
     from .operations import (
         USER_REQUEST_VERIFY,
@@ -507,6 +570,8 @@ def start_work(
         text,
         obligation_met=bool(obligation) and not obligation.get("malformed"),
         root=root,
+        message_id=message_id,
+        task_file=task_file,
     )
     if "code" in provenance:
         return _refuse(provenance.pop("code"), provenance.pop("detail"), **provenance)
@@ -579,6 +644,7 @@ def start_work(
             "code": "PLAN",
             "operation": "start",
             "dry_run": True,
+            "presentation": _presentation_block(),
             **identity,
             "existing_receipt": (
                 intake.find_by_body(
@@ -623,7 +689,11 @@ def start_work(
     captured_receipt = None
     if not _pending_touches_intake(root):
         captured = intake.capture(
-            root, body, source_kind="user_instruction", request_provenance=provenance
+            root,
+            body,
+            source_kind="user_instruction",
+            request_provenance=provenance,
+            attachment=attachment,
         )
         if not captured.get("ok"):
             return _refuse(
@@ -658,7 +728,11 @@ def start_work(
         )
     if captured_receipt is None:
         captured = intake.capture(
-            root, body, source_kind="user_instruction", request_provenance=provenance
+            root,
+            body,
+            source_kind="user_instruction",
+            request_provenance=provenance,
+            attachment=attachment,
         )
         if not captured.get("ok"):
             return _refuse(
@@ -719,7 +793,9 @@ def start_work(
     state, board, problem = _snapshot(root)
     from .goal_authority import budget_exhausted
 
-    if state is not None and authority["reset_bounded_authority"] and budget_exhausted(state):
+    if state is not None and authority["reset_bounded_authority"] and budget_exhausted(
+        state, root
+    ):
         # A valve already stating its own WAIT reconciles CLEAN; the new task
         # is still the reauthorization it waits for.
         reauth = reauthorize_valve(root, actor, operator_authority_source=captured_receipt)
@@ -854,6 +930,7 @@ def start_work(
             needs=needs,
             supersedes=supersedes,
         )
+        matched_continuation = existing is not None
         if existing is None:
             existing = existing_work_for_request(root, tickets, text)
         if existing is not None:
@@ -864,6 +941,12 @@ def start_work(
                     f"{bound.get('code')} {bound.get('detail') or ''}".strip(),
                     existing,
                     bound,
+                )
+            if matched_continuation:
+                operator_task.consume_continuation_ingress(
+                    root,
+                    session_id=operator_task.host_session(),
+                    consumed_by=captured_receipt or existing,
                 )
             ticket = existing
     if ticket is None:
@@ -973,6 +1056,7 @@ def start_work(
             "next_action": state.get("next_action"),
             "parked": None,
             "work_claimed": True,
+            "presentation": _presentation_block(),
         }
     if seat.status == ownership.FOREIGN_LIVE:
         detail, resume = _foreign_seat_route(
@@ -1008,9 +1092,11 @@ def start_work(
                 ),
                 "detail": (
                     f"user request recorded as {ticket} ({captured_receipt}); "
-                    f"unrelated active Work {seat.active_ticket} is not preempted; "
-                    f"execute next_action for {seat.active_ticket}"
+                    f"active Work {seat.active_ticket} retains the execution seat and is not preempted; "
+                    f"execute next_action for {seat.active_ticket} "
+                    f"(to bind this receipt to {seat.active_ticket}, run `saipen source link {captured_receipt} {seat.active_ticket}`)"
                 ),
+                "bind_to_active_command": f"saipen source link {captured_receipt} {seat.active_ticket}",
                 "action": state.get("next_action"),
                 "next_action": state.get("next_action"),
                 "parked": None,
@@ -1093,6 +1179,7 @@ def start_work(
             ),
             "parked": None,
             "preempted": False,
+            "presentation": _presentation_block(),
         }
     claimed = _call(
         apply_claim,
@@ -1119,6 +1206,7 @@ def start_work(
         "event_id": claimed.get("event_id"),
         "parked": parked,
         "work_claimed": True,
+        "presentation": _presentation_block(),
     }
 
 

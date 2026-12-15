@@ -89,7 +89,7 @@ def _delivery_inventory(project: Path) -> set[str]:
         sys.exit(1)
     untracked = {entry for entry in u.stdout.split("\0") if entry.strip()}
     return {
-        rel for rel in tracked | untracked if not is_non_exportable_path(rel)
+        rel for rel in tracked | untracked if not is_non_exportable_path(rel, project_root=project)
     }
 
 

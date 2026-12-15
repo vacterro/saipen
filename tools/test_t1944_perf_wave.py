@@ -17,6 +17,7 @@ instrumented seams, never estimated.
 
 from __future__ import annotations
 
+import atexit
 import io
 import json
 import sys
@@ -30,13 +31,25 @@ REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 
 from saipen_engine import audit_enqueue, saipal_report_stream  # noqa: E402
+from test_hermetic_env import force_rmtree  # noqa: E402
 
 # T-1947: the producer-specific backend lives outside the neutral engine.
 from producer_backends import saipal_adapter  # noqa: E402
 
+_CREATED_TMPDIRS: list[Path] = []
+
+
+def _cleanup_created_tmpdirs() -> None:
+    while _CREATED_TMPDIRS:
+        force_rmtree(_CREATED_TMPDIRS.pop())
+
+
+atexit.register(_cleanup_created_tmpdirs)
+
 
 def _project(prefix: str = "t1944-perf-") -> Path:
     root = Path(tempfile.mkdtemp(prefix=prefix))
+    _CREATED_TMPDIRS.append(root)
     (root / ".saipen" / "campaign").mkdir(parents=True, exist_ok=True)
     (root / ".saipen" / "BOARD.md").write_text(
         "## DOING\n## TODO\n## BLOCKED\n## DONE\n", encoding="utf-8"
@@ -774,6 +787,10 @@ class PERF005CursorPersistenceIsLinear(unittest.TestCase):
             f"40 pages wrote {walk['cumulative']} cursor bytes, no better than the "
             f"pre-fix baseline the audit measured",
         )
+
+
+def tearDownModule() -> None:
+    _cleanup_created_tmpdirs()
 
 
 if __name__ == "__main__":

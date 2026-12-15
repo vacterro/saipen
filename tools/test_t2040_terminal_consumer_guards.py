@@ -221,7 +221,7 @@ class TerminalConsumerGuards(unittest.TestCase):
         persistent_goal.save_goal(self.root, goal)
         for kwargs, classification in (
             ({"blocker": "BLOCKED_EXTERNAL -- current boundary"}, CA.WAIT_EXTERNAL),
-            ({"next_action": '"WAIT: user brake operator stopped work"'}, CA.WAIT_OPERATOR),
+            ({"next_action": '"WAIT: user brake -- operator stopped work"'}, CA.WAIT_OPERATOR),
         ):
             with self.subTest(classification=classification):
                 self.write_state(**kwargs)

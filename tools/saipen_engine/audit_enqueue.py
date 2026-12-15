@@ -366,6 +366,38 @@ def _verify_internal_chain(raw: bytes) -> tuple[list[dict], str]:
     return entries, previous or ""
 
 
+#: Verified journal prefix cache keyed by `(resolved_journal_path, absorbed)`.
+#: Entries are append-only: if the bytes currently on disk start with the exact
+#: previously-verified byte prefix (`raw.startswith(cached_raw)`), folding the
+#: appended suffix from `cached_last` is mathematically identical to re-hashing
+#: the whole file, while any mutation, truncation, or foreign edit in the prefix
+#: misses immediately and runs full verification from scratch.
+_VERIFIED_JOURNAL_CACHE: dict[tuple[str, str], tuple[bytes, list[dict], str, str]] = {}
+_VERIFIED_JOURNAL_CACHE_LIMIT = 16
+_VERIFIED_JOURNAL_LOCK = threading.Lock()
+
+
+def _journal_cache_key(path: Path, absorbed: str) -> tuple[str, str]:
+    try:
+        resolved = str(path.resolve())
+    except OSError:
+        resolved = str(path)
+    return (resolved, absorbed)
+
+
+def _journal_cache_put(
+    key: tuple[str, str], raw: bytes, entries: list[dict], last_chain: str, state: str
+) -> None:
+    if state != _JOURNAL_OK:
+        return
+    with _VERIFIED_JOURNAL_LOCK:
+        if key in _VERIFIED_JOURNAL_CACHE:
+            del _VERIFIED_JOURNAL_CACHE[key]
+        elif len(_VERIFIED_JOURNAL_CACHE) >= _VERIFIED_JOURNAL_CACHE_LIMIT:
+            del _VERIFIED_JOURNAL_CACHE[next(iter(_VERIFIED_JOURNAL_CACHE))]
+        _VERIFIED_JOURNAL_CACHE[key] = (raw, list(entries), last_chain, state)
+
+
 def _journal_entries(
     root: Path, absorbed: str = ""
 ) -> tuple[list[dict], str, str]:
@@ -394,6 +426,41 @@ def _journal_entries(
     except OSError:
         return [], "", _JOURNAL_CORRUPT
 
+    if not raw.strip():
+        return [], "", _JOURNAL_OK
+
+    cache_key = _journal_cache_key(path, absorbed)
+    with _VERIFIED_JOURNAL_LOCK:
+        cached = _VERIFIED_JOURNAL_CACHE.get(cache_key)
+    if cached is not None:
+        cached_raw, cached_entries, cached_last, cached_state = cached
+        if raw == cached_raw:
+            return list(cached_entries), cached_last, cached_state
+        if (
+            cached_state == _JOURNAL_OK
+            and len(raw) > len(cached_raw)
+            and raw.startswith(cached_raw)
+        ):
+            try:
+                added, new_last = _verify_journal_chain(
+                    raw[len(cached_raw) :], cached_last
+                )
+            except ValueError:
+                pass
+            else:
+                merged = list(cached_entries) + added
+                _journal_cache_put(cache_key, raw, merged, new_last, _JOURNAL_OK)
+                return merged, new_last, _JOURNAL_OK
+
+    if absorbed:
+        try:
+            tail, tail_last = _verify_journal_chain(raw, absorbed)
+        except ValueError:
+            pass
+        else:
+            _journal_cache_put(cache_key, raw, tail, tail_last, _JOURNAL_OK)
+            return tail, tail_last, _JOURNAL_OK
+
     whole: list[dict] | None = None
     whole_last = ""
     try:
@@ -405,6 +472,7 @@ def _journal_entries(
         if not whole:
             return [], "", _JOURNAL_OK
         if not absorbed:
+            _journal_cache_put(cache_key, raw, whole, whole_last, _JOURNAL_OK)
             return whole, whole_last, _JOURNAL_OK
         chains = [entry.get("chain") for entry in whole]
         if absorbed in chains:
@@ -416,14 +484,10 @@ def _journal_entries(
         return whole, whole_last, _JOURNAL_PARTIAL
 
     try:
-        tail, tail_last = _verify_journal_chain(raw, absorbed)
+        internal, internal_last = _verify_internal_chain(raw)
     except ValueError:
-        try:
-            internal, internal_last = _verify_internal_chain(raw)
-        except ValueError:
-            return [], "", _JOURNAL_CORRUPT
-        return internal, internal_last, _JOURNAL_PARTIAL
-    return tail, tail_last, _JOURNAL_OK
+        return [], "", _JOURNAL_CORRUPT
+    return internal, internal_last, _JOURNAL_PARTIAL
 
 
 def _fold_journal(root: Path, doc: dict) -> tuple[dict, str]:
@@ -712,9 +776,17 @@ def _reconcile(root: Path, doc: dict) -> dict:
       this allocator exists rather than a first-free-gap search.
     """
     highest = 0
-    for item in audit_inbox.scan_layers(root):
-        if item["layer"] is not None:
-            highest = max(highest, item["layer"])
+    directory = audit_inbox.audit_dir(root)
+    try:
+        prove_owned_dir_chain(directory, kind="audit inbox", ownership_root=root)
+        if directory.is_dir():
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    layer = audit_inbox.layer_number(entry.name)
+                    if layer is not None and layer > highest:
+                        highest = layer
+    except (OSError, ValueError):
+        pass
     for record in doc["operations"].values():
         layer = record.get("layer")
         if isinstance(layer, int) and not isinstance(layer, bool):

@@ -243,6 +243,42 @@ def contract_summary(contract: StyleContract) -> dict:
     }
 
 
+#: T-2309: one compact presentation block for the normal routing bootstrap.
+#: Stable configuration is cached by the STYLE.md token it was compiled from;
+#: an edit changes the token and therefore the cache key, so a cached block can
+#: never outlive the bytes it describes. Cosmetic configuration is never allowed
+#: to gate engineering: an unreadable STYLE.md yields None, not a refusal.
+_PRESENTATION_CACHE: dict[str, dict] = {}
+
+
+def presentation_summary() -> dict | None:
+    """The effective style/language contract beside a normal routing answer.
+
+    Callers (start/continue/next payloads) use this so the first output
+    contract travels with the first action instead of costing a separate
+    `saipen response style` call before any engineering. The full document
+    rendering stays in `saipen response style`.
+    """
+    from .state import running_style_text
+
+    try:
+        contract = compile_style_contract(running_style_text() or "")
+    except (StyleContractError, OSError, ValueError):
+        return None
+    cached = _PRESENTATION_CACHE.get(contract.source_token)
+    if cached is not None:
+        return dict(cached)
+    summary = {
+        "style_contract": contract.source_token,
+        "reply_language": contract.reply_language,
+        "reply_language_setting": contract.reply_language_setting,
+        "chat_line_budget": contract.line_budget,
+        "source": "STYLE.md",
+    }
+    _PRESENTATION_CACHE[contract.source_token] = summary
+    return dict(summary)
+
+
 def _split_fenced(text: str) -> tuple[list[str], list[str]]:
     """(prose lines, code lines): the fence markers themselves belong to neither."""
     prose: list[str] = []

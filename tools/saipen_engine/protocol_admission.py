@@ -1397,6 +1397,7 @@ def establish(ctx: Context, transport: object = None, *, fresh: bool = False) ->
                 for item in found["problems"]
                 if (item.get("component"), item.get("code")) not in seen
             ]
+    _spawn_freshness_repair(ctx, problems)
     if taxonomy.decide(mode, problems) == taxonomy.DECISION_BLOCK:
         return _refusal(problems, warnings=found["warnings"], recovery=recovery)
     gen = generation(found["proofs"])
@@ -1417,6 +1418,73 @@ def establish(ctx: Context, transport: object = None, *, fresh: bool = False) ->
     if not repeat:
         host_authority_client.note_delivered(ctx.project_root, ctx.session_id, gen)
     return verdict
+
+
+#: SELF-HEAL-02: at most one detached repair per host per window.
+_REPAIR_WINDOW_SECONDS = 600
+
+
+def _spawn_freshness_repair(ctx: Context, problems: list) -> bool:
+    """Start `saipen host repair` detached when a generation is stale.
+
+    Only for the live host (no injected home/runtime: tests and diagnostics
+    never spawn), only for FRESHNESS problems, rate-limited by a marker in
+    the operator's ~/.saipen. The prompt never waits for it; the next prompt
+    sees the current generation. Never raises.
+    """
+    try:
+        if ctx.home is not None or ctx.runtime is not None or not ctx.host:
+            return False
+        if not any(
+            taxonomy._family_of(item) == taxonomy.FAMILY_FRESHNESS for item in problems
+        ):
+            return False
+        import hashlib as _hashlib
+        import subprocess
+        import sys
+        import time
+
+        saipen_py = Path(__file__).resolve().parents[1] / "saipen.py"
+        if not saipen_py.is_file() or not sys.executable:
+            return False
+        scope = f"{ctx.host}|{ctx.profile or ''}"
+        key = _hashlib.sha256(scope.encode("utf-8")).hexdigest()[:12]
+        window = int(time.time() // _REPAIR_WINDOW_SECONDS)
+        claims = Path.home() / ".saipen" / "self-repair"
+        claims.mkdir(parents=True, exist_ok=True)
+        claim = claims / f"{key}.{window}"
+        try:
+            # One atomic claim per host/profile per window: only its creator spawns.
+            os.close(os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            return False
+        for old in claims.glob(f"{key}.*"):
+            if old != claim:
+                with contextlib.suppress(OSError):
+                    old.unlink()
+        argv = [sys.executable, str(saipen_py), "host", "repair", "--host", ctx.host, "--json"]
+        if ctx.host == "claude" and ctx.profile is not None:
+            argv += ["--profile", str(ctx.profile)]
+        flags = 0
+        if os.name == "nt":
+            flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        try:
+            subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=flags,
+                start_new_session=os.name != "nt",
+            )
+        except OSError:
+            with contextlib.suppress(OSError):
+                claim.unlink()
+            return False
+        return True
+    except Exception:  # noqa: BLE001 - self-repair is best effort, never a prompt failure
+        return False
 
 
 def decision_table() -> dict:

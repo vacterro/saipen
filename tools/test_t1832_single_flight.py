@@ -26,7 +26,15 @@ def setUpModule():
     isolate_host_session()
 
 
-def wait_for(predicate, seconds=15):
+def wait_for(predicate, seconds=60):
+    """Wait for an owned barrier file.
+
+    T-2219: under the 6-shard declared family this process competes with three
+    concurrent CLI consumers that each import the engine and hash the
+    toolchain; the measured pre-barrier wall exceeded the old 15 s bound and
+    produced two false reds at an unchanged tree. Nothing about the barrier
+    assertion changes -- a producer that never enters still fails.
+    """
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if predicate():
@@ -202,14 +210,41 @@ class FlightRecoveryTests(CoreUnitFixture):
             self.assertTrue(second.reused)
             self.assertEqual(second.written["record"]["verdict"], "FAIL")
 
+    def test_infra_invalidated_flight_is_superseded_not_wedged(self):
+        # T-1604: a COMPLETE flight whose receipt is INFRA_INVALIDATED
+        # (rejected by _load_written on every reuse path by design) must
+        # not wedge later verifications of the same identity -- the next
+        # request re-executes instead of raising digest-mismatched.
+        identity = self.identity()
+        with cache.single_flight(self.project, identity) as first:
+            # Produce the record the way production does: judge() types a
+            # run with an invalidated infrastructure block as
+            # INFRA_INVALIDATED, and publish() accepts it leader-side.
+            run = _run(())
+            run["infrastructure"] = {"invalidated": True,
+                                     "code": "TEST_ONLY_MOVE"}
+            written = core_unit.write_record(
+                self.project, run, identity["fingerprint"])
+            first.publish(written)
+        with cache.single_flight(self.project, identity) as second:
+            self.assertIsNone(second.written)
+            self.publish(second)
+        with cache.single_flight(self.project, identity) as third:
+            self.assertTrue(third.reused)
+            self.assertEqual(third.written["record"]["verdict"], "PASS")
+
     def test_tampered_receipt_and_scope_mismatch_fail_closed(self):
         identity = self.identity()
         with cache.single_flight(self.project, identity) as first:
             written = self.publish(first)
         path = self.project / written["path"]
         path.write_text("{}", encoding="utf-8")
-        with self.assertRaises(ValueError), cache.single_flight(self.project, identity):
-            self.fail("tampered result was admitted")
+        with cache.single_flight(self.project, identity) as second:
+            # T-1604: a tampered COMPLETE receipt is superseded stale
+            # state -- the replacement execution re-proves from bytes
+            # instead of being refused forever. It is never JOINED.
+            self.assertIsNone(second.written)
+            self.publish(second)
         incompatible = {**identity, "family": "focused-unit"}
         with self.assertRaises(ValueError), cache.single_flight(
             self.project, incompatible
@@ -367,6 +402,120 @@ class RealConcurrentCliTests(CoreUnitFixture):
 
     def test_real_failure_is_propagated_to_every_consumer(self):
         self.concurrent(fail=True)
+
+    def test_multiple_independent_review_tickets_share_one_execution_and_reject_mismatches(self):
+        """SAIHANDOFF XI §5: multiple independent review tickets over one settled
+        subject execute the full family ONCE; each ticket obtains its own authentic
+        LOG citation, separate review disposition, and passes ship_gate. A changed
+        source fingerprint, baseline, environment, or corrupt receipt rejects reuse."""
+        from saipen_engine import operations as ops
+
+        events_file = self.project / ".saipen/cache/multi-ticket-execs.txt"
+        probe_src = (
+            "import pathlib, unittest\n"
+            "class MultiTicketProbe(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            f"        p = pathlib.Path({str(events_file)!r})\n"
+            "        p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "        with p.open('a', encoding='utf-8') as f: f.write('run\\n')\n"
+        )
+        (self.project / "tools/test_probe.py").write_text(probe_src, encoding="utf-8")
+
+        # Create two more independent review tickets alongside T-7 via canonical API.
+        r_add8 = ops.ticket_add(self.project, "tester", "P1", "Review PY-62", [], "independent review")
+        r_add9 = ops.ticket_add(self.project, "tester", "P1", "Review TEST-61", [], "independent review")
+        self.assertTrue(r_add8.ok and r_add9.ok, (r_add8, r_add9))
+        t8 = str(r_add8.data.get("ticket") or r_add8.data.get("ticket_id"))
+        t9 = str(r_add9.data.get("ticket") or r_add9.data.get("ticket_id"))
+
+        def run_evidence(ticket: str, extra_env: dict | None = None) -> dict:
+            import io
+
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, extra_env or {}, clear=False):
+                with mock.patch("sys.stdout", buf):
+                    rc = core_unit.main(
+                        [
+                            "evidence",
+                            ticket,
+                            "--project-root",
+                            str(self.project),
+                            "--agent",
+                            "tester",
+                            "--jobs",
+                            "1",
+                            "--timeout",
+                            "30",
+                        ]
+                    )
+            self.assertEqual(rc, 0, buf.getvalue())
+            return json.loads(buf.getvalue())
+
+        # Ticket 1 (T-7): runs the full family ONCE, reviews and ships.
+        self.assertTrue(self.to("VERIFY").ok)
+        res7 = run_evidence("T-7")
+        self.assertFalse(res7["reused"], res7)
+        self.assertEqual(res7["verdict"], "PASS")
+        self.assertTrue(ops.checkpoint(self.project, "tester", "RUN", "T-7", "verify -> PASS [target: T-7] conf: high -- probe verified").ok)
+        r_rev7 = self.to("REVIEW")
+        self.assertTrue(r_rev7.ok, r_rev7)
+        self.assertTrue(ops.checkpoint(self.project, "tester", "DEC", "T-7", "review -> PASS [target: T-7] conf: high -- independent review T-7").ok)
+        r_ship7 = self.to("SHIP")
+        self.assertTrue(r_ship7.ok, r_ship7)
+        r_fin7 = ops.finish_ticket(self.project, "T-7", "tester")
+        self.assertTrue(r_fin7.ok, r_fin7)
+
+        # Ticket 2 & Ticket 3: reuse the EXACT same record with ZERO re-execution.
+        for tid in (t8, t9):
+            r_cl = ops.apply_claim(self.project, tid, "tester", explicit=True)
+            self.assertTrue(r_cl.ok, (tid, r_cl))
+            r_b = ops.transition_phase(self.project, "BUILD", "tester", tid, "review prep")
+            self.assertTrue(r_b.ok, (tid, r_b))
+            r_v = ops.transition_phase(self.project, "VERIFY", "tester", tid, "verify")
+            self.assertTrue(r_v.ok, (tid, r_v))
+            res = run_evidence(tid)
+            self.assertTrue(res["reused"], (tid, res))
+            self.assertEqual(res["record"], res7["record"])
+            self.assertTrue(ops.checkpoint(self.project, "tester", "RUN", tid, f"verify -> PASS [target: {tid}] conf: high -- independent verify {tid}").ok)
+            r_rev = ops.transition_phase(self.project, "REVIEW", "tester", tid, "review")
+            self.assertTrue(r_rev.ok, (tid, r_rev))
+            self.assertTrue(ops.checkpoint(self.project, "tester", "DEC", tid, f"review -> PASS [target: {tid}] conf: high -- independent review {tid}").ok)
+            r_ship = ops.transition_phase(self.project, "SHIP", "tester", tid, "ship")
+            self.assertTrue(r_ship.ok, (tid, r_ship))
+            r_fin = ops.finish_ticket(self.project, tid, "tester")
+            self.assertTrue(r_fin.ok, (tid, r_fin))
+
+        # Full family executed EXACTLY ONCE across all 3 independent tickets!
+        self.assertEqual(events_file.read_text(encoding="utf-8").splitlines(), ["run"])
+
+        # Negative controls: incompatible env, baseline change, source change, corrupt receipt reject reuse.
+        cfg = core_unit.verification_configuration(jobs=1, timeout=30)
+        fp = core_unit.tree_fingerprint(self.project)
+        with mock.patch.dict(os.environ, {"SAIPEN_TEST_MODE": "different-env"}):
+            self.assertIsNone(core_unit.reusable_record(self.project, fp, verification_identity=cache.capture(self.project, cfg)))
+
+        record_path = self.project / res7["record"]
+        orig_record = record_path.read_text(encoding="utf-8")
+        try:
+            record_path.write_text("{corrupt", encoding="utf-8")
+            self.assertIsNone(core_unit.reusable_record(self.project, fp, verification_identity=cache.capture(self.project, cfg)))
+        finally:
+            record_path.write_text(orig_record, encoding="utf-8")
+
+        baseline_path = self.project / core_unit.BASELINE_REL
+        orig_base = baseline_path.read_text(encoding="utf-8")
+        try:
+            mutated = json.loads(orig_base)
+            mutated["red"] = list(mutated.get("red") or []) + ["test_other.Red.test_x"]
+            baseline_path.write_text(json.dumps(mutated, indent=2) + "\n", encoding="utf-8")
+            self.assertIsNone(core_unit.reusable_record(self.project, fp, verification_identity=cache.capture(self.project, cfg)))
+        finally:
+            baseline_path.write_text(orig_base, encoding="utf-8")
+
+        (self.project / "tools/test_probe.py").write_text(probe_src + "# changed\n", encoding="utf-8")
+        new_fp = core_unit.tree_fingerprint(self.project)
+        self.assertNotEqual(new_fp, fp)
+        self.assertIsNone(core_unit.reusable_record(self.project, new_fp, verification_identity=cache.capture(self.project, cfg)))
 
 
 if __name__ == "__main__":

@@ -107,7 +107,10 @@ class CliFirstTests(unittest.TestCase):
             "a new task is `saipen start '<task>'`",
             "Never pre-read BOOT, INDEX, CORE or STATE for that call",
             "a tool call is not assistant text",
-            "`saipen response style --json` compiles both in one call",
+            # T-2382: style compilation moved into the entry payload
+            # (presentation); the block must not order a style call before
+            # composition. BOOT Execute rule 1 owns that contract.
+            "run `saipen response style --json` only when it is absent or fails",
             "SAIPEN owns it even when a skill or persona also lists it",
         ):
             self.assertIn(phrase, block)

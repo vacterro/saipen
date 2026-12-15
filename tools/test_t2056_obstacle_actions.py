@@ -23,6 +23,7 @@ Work that already owns its subject. This module pins the join:
 
 from __future__ import annotations
 
+import json
 import shlex
 import sys
 import unittest
@@ -62,6 +63,64 @@ BOARD_WITH_OWNER_AND_FAMILY = """# BOARD
 
 ## DONE
 """
+
+BOARD_WITH_DEBT_OWNER = """# BOARD
+
+## TODO
+- [ ] T-457 [P1] accepted legacy debt E-2429 | verify: the debt scope is repaired
+
+## BLOCKED
+
+## DONE
+"""
+
+BOARD_WITH_BLOCKED_DEBT_OWNER = """# BOARD
+
+## TODO
+
+## BLOCKED
+- [ ] T-457 [P1] accepted legacy debt E-2429 | verify: the debt scope is repaired | blocker: WAIT_USER_DECISION -- the operator owns this debt
+
+## DONE
+"""
+
+
+def write_accepted_debt(root: Path, events: list[str], *, corrupt: bool = False) -> Path:
+    """One fixture accepted-debt record, validated by accepted_debt.load_record."""
+    from saipen_engine import accepted_debt as AD
+
+    directory = root / AD.ACCEPTED_DEBT_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "AD-000001.json"
+    if corrupt:
+        path.write_text("{not json", encoding="utf-8")
+        return path
+    body = {
+        "schema_version": AD.SCHEMA_VERSION,
+        "record_id": "AD-000001",
+        "kind": "accepted_legacy_debt",
+        "project_identity": str(root).lower(),
+        "project_lineage": AD.project_lineage_identity(root),
+        "check_id": AD.RULE_ID,
+        "check_version": AD.CHECK_VERSION,
+        "accepted_missing_events": list(events),
+        "evidence": [],
+        "reason": "fixture: sealed historical events (Decision B)",
+        "registered_at": "2026-01-01T00:00:00Z",
+    }
+    body["integrity_digest"] = AD._integrity_digest(body)
+    path.write_text(json.dumps(body), encoding="utf-8")
+    return path
+
+
+def debt_finding(subject: str = "E-1277") -> dict:
+    return {
+        "rule_id": "log_provenance_marker",
+        "subject_kind": "event",
+        "subject_id": subject,
+        "finding_key": "deadbeefdeadbeef",
+        "detail": f"sealed historical event {subject}",
+    }
 
 
 def setUpModule() -> None:
@@ -285,7 +344,63 @@ class ObstacleBecomesAction(fixtures.RepairBoundaryTests):
         self.assertEqual(len(actions), 1)
         self.assertEqual(actions[0]["owner_class"], "UNKNOWN")
         self.assertEqual(actions[0]["route_code"], "OWNER_UNKNOWN")
+        # T-2222: an unclassified rule whose subject no live Work owns is
+        # diagnostic debt. Text whose identity was never established must not
+        # mint Work -- that is the SRC-014 duplicate proposal, and a genuinely
+        # new finding still creates Work through its classified rule.
+        self.assertIsNone(actions[0]["command"])
+
+
+    def test_an_event_owner_is_claimed_through_its_debt_scope(self) -> None:
+        # T-2221: the finding subject (E-1277) changed, but it is a member of
+        # the same accepted-debt record as the event the live owner names
+        # (E-2429). The projection must route to the existing Work, never mint
+        # a duplicate ticket-add.
+        root = self.make_project("action-debt-scope", board=BOARD_WITH_DEBT_OWNER)
+        write_accepted_debt(root, ["E-1277", "E-2429"])
+        actions = C._repair_actions(root, [debt_finding()])
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["route_code"], "ROUTED_TO_OWNER")
+        self.assertEqual(actions[0]["owner"], "T-457")
+        self.assertEqual(actions[0]["linkage"], "accepted-debt-scope")
+        self.assertEqual(actions[0]["command"], "saipen claim T-457")
+        self.assertFalse(
+            any("ticket add" in (action["command"] or "") for action in actions)
+        )
+
+    def test_a_blocked_debt_owner_is_exposed_not_claimed(self) -> None:
+        # T-2221: ownership is not eligibility. `saipen claim` refuses a blocked
+        # ticket, so advertising it would hand back a dead line. The owner and
+        # its actual blocker stay visible; no duplicate Work is minted.
+        root = self.make_project(
+            "action-debt-blocked", board=BOARD_WITH_BLOCKED_DEBT_OWNER
+        )
+        write_accepted_debt(root, ["E-1277", "E-2429"])
+        actions = C._repair_actions(root, [debt_finding()])
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["route_code"], "ROUTED_TO_OWNER")
+        self.assertEqual(actions[0]["owner"], "T-457")
+        self.assertIs(actions[0]["owner_claimable"], False)
+        self.assertTrue(actions[0]["owner_blocker"].startswith("WAIT_USER_DECISION"))
+        self.assertIsNone(actions[0]["command"])
+
+    def test_a_new_event_outside_the_scope_still_becomes_work(self) -> None:
+        # The control that keeps accepted debt from becoming blanket immunity:
+        # an event the record does not cover is new Work, exactly as before.
+        root = self.make_project("action-debt-newevent", board=BOARD_WITH_DEBT_OWNER)
+        write_accepted_debt(root, ["E-1277", "E-2429"])
+        actions = C._repair_actions(root, [debt_finding("E-900")])
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["route_code"], "NO_OWNER")
         self.assertTrue(actions[0]["command"].startswith("saipen ticket add "))
+
+    def test_unreadable_debt_evidence_never_mints_a_duplicate(self) -> None:
+        root = self.make_project("action-debt-corrupt", board=BOARD_WITH_DEBT_OWNER)
+        write_accepted_debt(root, ["E-1277", "E-2429"], corrupt=True)
+        actions = C._repair_actions(root, [debt_finding()])
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["route_code"], "DEBT_EVIDENCE_UNREADABLE")
+        self.assertIsNone(actions[0]["command"])
 
 
 if __name__ == "__main__":

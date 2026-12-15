@@ -1545,7 +1545,8 @@ def execute(root: Path | str, agent: str, *, dry_run: bool = False) -> dict:
             ),
             "bytes_reclaimed": 0,
         }
-    from .lock import project_writer_lock
+    import contextlib
+    from .lock import NOT_WRITABLE, project_writer_lock, writer_busy_payload
 
     run_id = _new_run_id()
     started = _iso(_utc_now())
@@ -1556,7 +1557,22 @@ def execute(root: Path | str, agent: str, *, dry_run: bool = False) -> dict:
     blockers: list[dict] = []
     reclaimed = 0
     planned_bytes = 0
-    with project_writer_lock(root):
+    _writer_lock = project_writer_lock(root)
+    try:
+        _writer_lock.__enter__()
+    except PermissionError as exc:
+        if "WRITER_BUSY" in str(exc):
+            return {**writer_busy_payload(exc), "bytes_reclaimed": 0}
+        if str(exc).startswith(NOT_WRITABLE):
+            return {
+                "ok": False,
+                "code": "CAPABILITY_READ_ONLY",
+                "detail": str(exc).split(": ", 1)[1],
+                "bytes_reclaimed": 0,
+            }
+        raise
+    with contextlib.ExitStack() as _lock_stack:
+        _lock_stack.push(_writer_lock)
         reconciled = _recover_runs(root)
         guard = git_guard(root)
         current = _empty_plan(guard)
@@ -2230,13 +2246,22 @@ def _maintenance_checkpoint_unserialized(root: Path, agent: str) -> dict:
 
 def _acquire_maintenance_lock(root: Path):
     """Serialize post-closure GC work without nesting the project writer lock."""
-    from .lock import FileLockBusy, FileWriterLock, writer_lock_timeout
+    from .lock import WRITER_LOCK_TIMEOUT_ENV, FileLockBusy, FileWriterLock, writer_lock_timeout
 
     lock = FileWriterLock(
         root / ".saipen" / "locks" / "gc-maintenance.lock",
         root,
     )
-    deadline = time.monotonic() + writer_lock_timeout()
+    # Maintenance checkpoints invoke git subprocesses under this lock; give
+    # concurrent closures a bounded 15s default while still honouring any
+    # explicit SAIPEN_WRITER_LOCK_TIMEOUT override verbatim.
+    base_timeout = writer_lock_timeout()
+    timeout = (
+        base_timeout
+        if os.environ.get(WRITER_LOCK_TIMEOUT_ENV) is not None
+        else max(base_timeout, 15.0)
+    )
+    deadline = time.monotonic() + timeout
     while True:
         try:
             lock.acquire()
@@ -2479,15 +2504,26 @@ def configure(root: Path | str, agent: str, changes: dict) -> dict:
     unknown = [key for key in changes if key not in DEFAULTS]
     if unknown:
         return {"ok": False, "code": "INVALID_POLICY_KEY", "detail": ", ".join(sorted(unknown))}
-    from .lock import project_writer_lock
+    from .lock import NOT_WRITABLE, project_writer_lock, writer_busy_payload
 
-    with project_writer_lock(root):
-        health = read_state(root)
-        if health["status"] in ("corrupt", "unreadable"):
-            return {"ok": False, "code": "CORRUPT_GC_STATE", "detail": health["detail"]}
-        state = health["state"]
-        config = dict(state["config"])
-        config.update(changes)
-        state["config"] = config
-        save_state(root, state)
+    try:
+        with project_writer_lock(root):
+            health = read_state(root)
+            if health["status"] in ("corrupt", "unreadable"):
+                return {"ok": False, "code": "CORRUPT_GC_STATE", "detail": health["detail"]}
+            state = health["state"]
+            config = dict(state["config"])
+            config.update(changes)
+            state["config"] = config
+            save_state(root, state)
+    except PermissionError as exc:
+        if "WRITER_BUSY" in str(exc):
+            return writer_busy_payload(exc)
+        if str(exc).startswith(NOT_WRITABLE):
+            return {
+                "ok": False,
+                "code": "CAPABILITY_READ_ONLY",
+                "detail": str(exc).split(": ", 1)[1],
+            }
+        raise
     return {"ok": True, "code": "GC_POLICY_UPDATED", "agent": agent, "config": config}

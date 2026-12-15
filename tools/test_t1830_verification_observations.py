@@ -99,6 +99,96 @@ class RealObservationTests(unittest.TestCase):
         self.assertIn("unittest.loader._FailedTest.test_broken", result["red"])
         self.assertIsNone(result["partition_error"])
 
+    def test_commit_pressure_pauses_then_resumes_same_shards(self):
+        import concurrent.futures
+        import contextlib
+        import json
+        import threading
+        import time
+
+        real_wait = concurrent.futures.wait
+        real_root = core_unit.new_sandbox_root
+        run_shard = core_unit._run_shard
+        admitted = threading.Event()
+        roots = []
+
+        def guarded_start(*args):
+            self.assertTrue(admitted.wait(10))
+            return run_shard(*args)
+
+        def capture_root(project):
+            root = real_root(project)
+            roots.append(root)
+            return root
+
+        def paused(root):
+            try:
+                data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+                return data.get("paused_after") == 0
+            except (OSError, ValueError):
+                return False
+
+        def poll(futures, **kwargs):
+            # First tick after submission: force pressure before discovery.
+            if not (roots[0] / "pause").exists():
+                return real_wait(futures, **kwargs) if released else (set(), set(futures))
+            admitted.set()
+            deadline = time.monotonic() + 10
+            while not all(paused(root) for root in roots):
+                if time.monotonic() >= deadline:
+                    self.fail("shards did not pause after discovery")
+                time.sleep(.01)
+            released.append(True)
+            return set(), set(futures)
+
+        released = []
+        samples = iter([{}, {}, {"limit": 799, "commit": 791}])
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(core_unit, "family", return_value=self.family))
+            stack.enter_context(mock.patch.object(core_unit, "_run_shard",
+                                                  side_effect=guarded_start))
+            stack.enter_context(mock.patch.object(core_unit, "new_sandbox_root",
+                                                  side_effect=capture_root))
+            stack.enter_context(mock.patch.object(core_unit, "_host_sample",
+                                                  side_effect=lambda _: next(samples, {})))
+            stack.enter_context(mock.patch.object(concurrent.futures, "wait", side_effect=poll))
+            result = core_unit.run_family(self.project, jobs=2)
+        self.assertEqual(result["host_resources"]["min_slots"], 0)
+        self.assertEqual((result["ran"], result["status"]), (2, "PASS"))
+        self.assertEqual(result["membership_proof"]["occurrences"], 2)
+        self.assertEqual(result["sandboxes_leaked"], [])
+        self.assertTrue(all(item["paused_s"] > 0 for item in result["shards"]))
+        self.assertTrue(released)
+
+
+class HostPressureTests(unittest.TestCase):
+    def test_pressure_signals_and_recovery(self):
+        cases = [
+            ({"total": 100, "available": 2}, {}, True, 0),
+            ({"limit": 100, "commit": 93}, {}, True, 3),
+            ({"total": 100, "paged": 4, "nonpaged": 3},
+             {"paged": 3, "nonpaged": 3}, True, 3),
+            ({"disk_free": 1}, {}, True, 1),
+            ({"cpu": (10, 100)}, {"cpu": (10, 20)}, False, 3),
+            ({"cpu": (10, 100)}, {"cpu": (10, 20)}, True, 6),
+            ({"limit": 100, "commit": 42}, {"limit": 100, "commit": 99}, True, 6),
+            ({}, {}, False, 6),
+        ]
+        for sample, previous, progress, slots in cases:
+            with self.subTest(sample=sample, progress=progress):
+                self.assertEqual(core_unit._resource_slots(sample, previous, 6, 6, progress), slots)
+
+    def test_exhausted_budget_never_certifies_an_unstarted_shard(self):
+        pool = mock.Mock()
+        metrics = {"before": {}, "samples": 0, "min_slots": 2}
+        with mock.patch.object(core_unit, "_host_sample", return_value={"limit": 1, "commit": 1}):
+            shards = core_unit._run_adaptive_shards(pool, None, [TOOLS, TOOLS], metrics, 0)
+        pool.submit.assert_not_called()
+        merged = core_unit.merge_shards(shards)
+        self.assertEqual(merged["status"], "TIMEOUT")
+        self.assertIsNotNone(merged["partition_error"])
+        self.assertIsNone(merged["ran"])
+
 
 if __name__ == "__main__":
     unittest.main()

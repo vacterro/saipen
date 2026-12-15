@@ -22,7 +22,9 @@ writer-lock rules stay in their owning boundary.
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -150,8 +152,17 @@ def cycle_liveness(root: Path, cycle_id: str) -> dict | None:
     # `next` field. The consumer's JSON contract stays intact -- accepting a
     # report path as payload would let a report append itself and bypass the
     # immutable RUN-body bar.
+    #
+    # T-196: the project argument must be path-safe. The manifest
+    # project_identity is a portable key and may start with `_` (`_ffs`,
+    # `_zaicoder`), which resolve_report_path refuses before it reads the
+    # roster, so advertising the identity made the route unexecutable. The
+    # roster's report basename owns the spelling; derive the token from it.
+    from improve import submit_project_token
+
+    route_project = submit_project_token(report_path) if report_path else project
     submit = (
-        f"saipen improve submit {cycle_id} {seat_id} {project} <findings.json>"
+        f"saipen improve submit {cycle_id} {seat_id} {route_project} <findings.json>"
         if draft and seat_id and report_path
         else ""
     )
@@ -413,3 +424,151 @@ def _now_utc() -> str:
     from datetime import datetime, timezone
 
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def hunt_observation(root: Path, *, source_identity=None, history=None) -> dict:
+    """Observe hunt.md's complete six-category RUN cache; never execute HUNT."""
+    from .log import read_history_snapshot
+    from .paths import is_git_project_root, prove_owned_regular
+    from .work_exhaustion import CLEAN_VERIFIED, NOT_CHECKED
+
+    unknown = {"eligibility_result": NOT_CHECKED, "authorized_actions": [],
+               "exact_blocker": "current complete HUNT observation not available"}
+    try:
+        root = Path(root)
+        if not is_git_project_root(root):
+            return {**unknown, "exact_blocker": "HUNT has no current Git HEAD"}
+        env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+
+        def git(*args):
+            result = subprocess.run(["git", "-C", str(root), *args], env=env,
+                                    capture_output=True, text=True, encoding="utf-8", timeout=5)
+            if result.returncode:
+                raise ValueError("HUNT Git observation did not complete")
+            return result.stdout.strip()
+
+        head = git("rev-parse", "HEAD")
+        short = git("rev-parse", "--short", "HEAD")
+        if git("status", "--porcelain"):
+            return {**unknown, "exact_blocker": "dirty tree cannot reuse a HUNT clean RUN"}
+        if source_identity is not None and head != source_identity.source_head:
+            return {**unknown, "exact_blocker": "HUNT HEAD differs from captured source identity"}
+        prove_owned_regular(root / ".saipen/LOG.md", kind="HUNT history")
+        observed = history if history is not None else read_history_snapshot(root, lean=True)
+        if getattr(observed, "illegal_lines", ()):
+            raise ValueError("HUNT history contains unreadable event structure")
+        events = getattr(observed, "events", None)
+        if not isinstance(events, (list, tuple)) or any(not isinstance(event, dict) for event in events):
+            raise ValueError("HUNT history did not supply complete parsed events")
+        complete = any(event.get("taxonomy") == "RUN" and event.get("text") == f"hunt -> clean @{short}"
+                       for event in events)
+        if git("rev-parse", "HEAD") != head or git("status", "--porcelain"):
+            return {**unknown, "exact_blocker": "HUNT tree changed during observation"}
+        if complete:
+            return {"eligibility_result": CLEAN_VERIFIED, "authorized_actions": [],
+                    "exact_blocker": f"complete six-category HUNT RUN at current clean HEAD {short}"}
+        return unknown
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+        return {**unknown, "exact_blocker": f"HUNT observation unavailable: {type(exc).__name__}: {exc}"}
+
+
+def improve_observation(root: Path, *, source_identity=None) -> dict:
+    """Read the exact declared roster; current COMPLETE proof is never a marker."""
+    import improve
+    from .paths import prove_owned_dir_chain, prove_owned_regular
+    from .work_exhaustion import CLEAN_VERIFIED, NOT_CHECKED
+
+    unknown = {"eligibility_result": NOT_CHECKED, "authorized_actions": [],
+               "exact_blocker": "current complete Improve observation not available"}
+    try:
+        root = Path(root)
+        registry = root / ".saipen/improve"
+        prove_owned_dir_chain(registry, ownership_root=root, kind="Improve inventory")
+        if not registry.exists():
+            return unknown
+        cycles = sorted(path for path in registry.iterdir() if path.is_dir())
+        project = improve.portable_project_key(root)
+        faults = []
+        complete = []
+        active = []
+
+        def read(path):
+            prove_owned_dir_chain(path.parent, ownership_root=root, kind="Improve evidence")
+            prove_owned_regular(path, kind="Improve evidence")
+            return path.read_text(encoding="utf-8")
+
+        for cycle in cycles:
+            roster = read(cycle / "MANIFEST.md")
+            problems = improve.validate_manifest(roster, expected_cycle_id=cycle.name)
+            if problems:
+                raise ValueError("invalid Improve manifest: " + "; ".join(problems[:3]))
+            status = improve._field(roster, "cycle_status")
+            if status == "active":
+                active.append(cycle.name)
+            if status != "complete":
+                continue
+            if improve._schema_of(roster) != "strict" or improve._field(roster, "project_identity") != project:
+                faults.append(f"{cycle.name}: current project binding is absent or mismatched")
+                continue
+            seats = [block for block in improve._seat_blocks(roster)
+                     if improve._field(block, "availability") == "expected"]
+            if not seats:
+                faults.append(f"{cycle.name}: declared expected roster is empty")
+                continue
+            sweep = read(cycle / "SWEEP.md")
+            problems = improve.validate_sweep(sweep)
+            for block in seats:
+                seat = improve._field(block, "seat_id")
+                report_path = improve._field(block, "report_path")
+                text = read(cycle / seat / report_path)
+                problems += improve.validate_bound_report(
+                    cycle, seat, text, require_runs=True, require_fresh=True,
+                    cycle_active=True, current_source=source_identity,
+                    require_current_analysis=True,
+                )
+                derived = improve.derive_status(report_path, roster, text, sweep, seat_id=seat)
+                if derived.get("missing"):
+                    problems.append(f"{seat}: findings lack final Core sweep coverage")
+            if problems:
+                faults.append(f"{cycle.name}: " + "; ".join(problems[:3]))
+            else:
+                complete.append(cycle.name)
+        if active:
+            return {**unknown, "exact_blocker": "active Improve cycle(s): " + ", ".join(active)}
+        if complete:
+            return {"eligibility_result": CLEAN_VERIFIED, "authorized_actions": [],
+                    "exact_blocker": "current bound COMPLETE Improve: " + complete[-1]}
+        return {**unknown, "exact_blocker": faults[-1] if faults else unknown["exact_blocker"]}
+    except Exception as exc:
+        return {**unknown, "exact_blocker": f"Improve observation unavailable: {type(exc).__name__}: {exc}"}
+
+
+def analysis_dispatch_action(root: Path, state: dict, observation: dict) -> str | None:
+    """Bounded Improve PREPARE/resume only; foreign/lifecycle work is not a hint."""
+    import improve
+    from .paths import prove_owned_dir_chain, prove_owned_regular
+
+    try:
+        root = Path(root)
+        registry = root / ".saipen/improve"
+        prove_owned_dir_chain(registry, ownership_root=root, kind="Improve dispatch")
+        active = []
+        if registry.exists():
+            for cycle in sorted(path for path in registry.iterdir() if path.is_dir()):
+                prove_owned_dir_chain(cycle, ownership_root=root, kind="Improve dispatch")
+                manifest = cycle / "MANIFEST.md"
+                prove_owned_regular(manifest, kind="Improve dispatch")
+                text = manifest.read_text(encoding="utf-8")
+                if improve.validate_manifest(text, expected_cycle_id=cycle.name):
+                    return None
+                if improve._field(text, "cycle_status") == "active":
+                    active.append(cycle.name)
+        if not active:
+            return "saipen improve"
+        if len(active) != 1:
+            return None
+        action, _ = resume_action(root, active[0], str(state.get("agent") or "agent"))
+        return action if re.fullmatch(r"saipen improve --session [A-Za-z0-9][A-Za-z0-9_-]{0,127}", action) else None
+    except (OSError, ValueError, TypeError):
+        return None
+

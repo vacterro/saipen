@@ -32,6 +32,9 @@ same command.
   must BEGIN MANUAL-VERIFY RESULT: PASS or MANUAL-VERIFY RESULT: FAIL, only
   from the human's actual report; mentioning the markers grants no verdict.
 - End conf: high for green tests, med for smoke only, low for manual evidence.
+- ADVERSARIAL-01: before DONE, state invariants and try to break your own
+  solution (hostile input, boundary, interrupted case); a break is a FAIL;
+  record the attempts in VERIFY evidence. An audit is extra, not a substitute.
 
 ### Proportional ticket checks
 
@@ -165,4 +168,4 @@ REVIEW, never next ticket.
 
 For execution_intent: goal, this unique accounting point increments
 goal_tickets once per pass and writes DEC: goal_tickets N->M before checkpoint.
-Persistence/20-ticket cap/stop/reauthorization: MAINTENANCE §2.4.
+Persistence/optional budget (off by default)/stop/reauth: MAINTENANCE §2.4.

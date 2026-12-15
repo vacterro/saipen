@@ -168,6 +168,20 @@ def diagnose_install_mismatch(
             "remediation_command": None,
         }
 
+    # T-1743, extended to the identity gate (T-2280/SRC-461 SS11): a recorded
+    # machine-runtime generation IS the machine runtime, never a pruned
+    # directory. A project whose STATE names an older generation follows the
+    # registration to the CURRENT one, exactly like `persisted_home_access`;
+    # otherwise a healthy runtime refresh leaves the whole fleet blocked on a
+    # pointer that no longer exists -- the stale-installed-runtime
+    # administrative stop the operator rejected.
+    try:
+        from . import machine_runtime
+
+        named = machine_runtime.current_generation_for(raw_text) or named
+    except Exception:  # noqa: BLE001 - identity diagnosis never raises
+        pass
+
     if named == running:
         return {
             "status": STATUS_MATCH,
@@ -256,6 +270,8 @@ def diagnose_install_mismatch(
         "running_fingerprint": running_fp,
         "persisted_fingerprint": named_fp,
         "is_blocking": True,
+        "running_generation": install_generation(running),
+        "named_generation": install_generation(named),
         "detail": (
             f"the RUNNING install is {running} (fingerprint: {running_fp}) but "
             f"STATE.saipen_home names {named} (fingerprint: {named_fp}) -- "
@@ -266,6 +282,103 @@ def diagnose_install_mismatch(
         ),
         "remediation_command": "saipen rebind-home --auto",
     }
+
+
+def install_generation(path: Path | str) -> tuple[int, ...] | None:
+    """The VERSION tuple of an install, or None when absent or unparseable.
+
+    T-2292 / SAIHANDOFF IX Wave A: two installs of the SAME generation are
+    compatible projections of one release (a dev checkout with pending deltas
+    and the installed skill projection of the same VERSION are the measured
+    case); their byte divergence is a fact about evidence attribution, never
+    a claim that the binding is dead. Only a strictly NEWER running
+    generation makes the executing engine the legitimate upgrade of a usable
+    named home.
+    """
+    try:
+        raw = (Path(path) / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    parts: list[int] = []
+    for token in raw.split("."):
+        digits = "".join(ch for ch in token if ch.isdigit())
+        if not digits:
+            return None
+        parts.append(int(digits))
+    return tuple(parts) or None
+
+
+def _upgrade_channel_is_legitimate(diagnosis: dict) -> bool:
+    """T-2292 / SRC-471:R003 (F03): a strictly newer VERSION alone is not
+    installation provenance. The running engine may upgrade a usable named
+    home only through an EXISTING ownership channel -- never a second
+    registry, and never the number by itself:
+
+    * the running engine is the registered machine runtime standing for the
+      named home (its projection, or the runtime itself);
+    * the running engine is the registered source root the machine runtime
+      was installed from (the authoritative editable source).
+
+    A numerically newer but unrelated install never moves a binding
+    automatically; convergence stays the gated act it is (intent, brake,
+    operator gates) and unrelated trees stay distinguishable.
+    """
+    from . import machine_runtime
+
+    try:
+        running = Path(str(diagnosis.get("running_home") or "")).resolve()
+    except OSError:
+        return False
+    if not running:
+        return False
+    named = str(diagnosis.get("persisted_home") or "")
+    executing = machine_runtime.executing()
+    if executing is not None:
+        if named and machine_runtime.projects(executing, named):
+            return True
+        try:
+            if running == Path(str(executing.get("home") or "")).resolve():
+                return True
+        except OSError:
+            pass
+    registration = machine_runtime.read_registration(machine_runtime.default_root())
+    if registration:
+        source = str(registration.get("source_root") or "")
+        if source:
+            try:
+                if running == Path(source).resolve():
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def generation_upgrade(diagnosis: dict) -> bool:
+    """True only when the RUNNING engine is a strictly newer generation.
+
+    The single convergence decision for a USABLE but DIVERGENT named home
+    (T-2292): an equal or older running generation never moves a healthy
+    binding, an unparseable generation is treated as equal (stability bias --
+    a missing fact never authorizes a mutation), and only a proven newer
+    release upgrades it. Dead, unreadable and identical-byte homes are other
+    statuses and never consult this function.
+
+    SRC-471:R003 (F03): "newer" is provenance-aware -- the version tuple is
+    the ORDERING fact, and `_upgrade_channel_is_legitimate` is the
+    OWNERSHIP fact. Both must hold.
+    """
+    if not isinstance(diagnosis, dict) or diagnosis.get("status") != STATUS_DIVERGENT:
+        return False
+    running = diagnosis.get("running_generation")
+    named = diagnosis.get("named_generation")
+    return (
+        isinstance(running, tuple)
+        and isinstance(named, tuple)
+        and bool(running)
+        and bool(named)
+        and running > named
+        and _upgrade_channel_is_legitimate(diagnosis)
+    )
 
 
 def is_install_divergent(

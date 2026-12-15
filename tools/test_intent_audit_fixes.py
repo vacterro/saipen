@@ -77,12 +77,18 @@ def _canonicalize_legacy_done(root: Path) -> None:
 
 def _hash_tree(root: Path) -> str:
     h = hashlib.sha256()
-    for p in sorted(Path(root).rglob("*")):
-        if ".git" in p.parts or "__pycache__" in p.parts or ".pytest_cache" in p.parts:
-            continue
-        if p.is_file():
-            h.update(str(p.relative_to(root)).encode("utf-8"))
-            h.update(p.read_bytes())
+    base = str(root)
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in {".git", "__pycache__", ".pytest_cache"}
+        )
+        filenames.sort()
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, base).replace("\\", "/")
+            h.update(rel.encode("utf-8") + b"\0")
+            with open(full, "rb") as handle:
+                h.update(hashlib.file_digest(handle, "sha256").digest())
     return h.hexdigest()
 
 
@@ -211,11 +217,34 @@ class IntentAuditTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         repo_root = TOOLS.parent
         root = Path(temporary.name) / "project"
-        shutil.copytree(
-            repo_root / ".saipen",
-            root / ".saipen",
-            ignore=shutil.ignore_patterns("recovery", "__pycache__"),
-        )
+        src_saipen = (repo_root / ".saipen").resolve()
+        # Exclude bulk historical/cache/evidence/worktree/scratch subtrees that
+        # `autonomous_crew_loop(dry_run=True)` never reads, while keeping all
+        # canonical project state, extensions, producers, intake, and
+        # `kitchen/crew_epoch.json` (verified identical plan output).
+        bulk_top = {
+            "recovery",
+            "evidence",
+            "cache",
+            "worktrees",
+            "kitchen",
+            "logs",
+            "archive",
+            "milestones",
+            "tmp",
+        }
+
+        def _ignore_bulk(directory: str, names: list[str]) -> set[str]:
+            ignored = {n for n in names if n in {"recovery", "__pycache__"}}
+            if Path(directory).resolve() == src_saipen:
+                ignored |= set(names) & bulk_top
+            return ignored
+
+        shutil.copytree(src_saipen, root / ".saipen", ignore=_ignore_bulk)
+        epoch_src = src_saipen / "kitchen" / "crew_epoch.json"
+        if epoch_src.is_file():
+            (root / ".saipen" / "kitchen").mkdir(exist_ok=True)
+            shutil.copy2(epoch_src, root / ".saipen" / "kitchen" / "crew_epoch.json")
         state_path = root / ".saipen" / "STATE.md"
         state_path.write_text(
             S.patch_state(

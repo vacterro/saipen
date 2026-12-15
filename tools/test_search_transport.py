@@ -41,6 +41,7 @@ from test_fixture_support import CURRENT_STYLE_CONTRACT  # noqa: E402
 
 from saipen_engine import search as search_engine  # noqa: E402
 from saipen_engine.guard_events import map_event  # noqa: E402
+from test_hermetic_env import force_rmtree  # noqa: E402
 
 SAIPEN_CLI = REPO / "saipen.py"
 
@@ -150,7 +151,7 @@ class PrimitiveBoundaryTests(unittest.TestCase):
     # read-only answer, and nothing canonical is touched.
     def test_case6_malformed_protocol_state_does_not_block_search(self):
         root = make_tree({"src/app.py": "CommitSnapshot = 1\n"})
-        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        self.addCleanup(force_rmtree, root)
         (root / ".saipen").mkdir()
         state = root / ".saipen" / "STATE.md"
         state.write_text("---\nphase: IMPL\n---\n", encoding="utf-8")
@@ -164,7 +165,7 @@ class PrimitiveBoundaryTests(unittest.TestCase):
     # CASE 7 -- a non-SAIPEN tree is not interfered with (read-only).
     def test_case7_a_non_saipen_tree_is_plainly_searchable(self):
         root = make_tree({"lib/mod.py": "CommitSnapshot = 1\n"})
-        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        self.addCleanup(force_rmtree, root)
         out = search_engine.search(root, "CommitSnapshot")
         self.assertTrue(out["ok"], out)
         self.assertEqual(out["matches_returned"], 1, out)
@@ -173,7 +174,7 @@ class PrimitiveBoundaryTests(unittest.TestCase):
     # CASE 8 -- the read-only fallback cannot become a write bypass.
     def test_case8_the_fallback_writes_nothing(self):
         root = make_tree({"a.txt": "CommitSnapshot\n"})
-        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        self.addCleanup(force_rmtree, root)
         before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
         search_engine.search(root, "CommitSnapshot")
         after = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
@@ -199,7 +200,7 @@ class PrimitiveBoundaryTests(unittest.TestCase):
     def test_t4_truncation_is_explicit_never_silently_exhaustive(self):
         files = {f"gen/f{i}.py": "CommitSnapshot\n" for i in range(30)}
         root = make_tree(files)
-        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        self.addCleanup(force_rmtree, root)
         out = search_engine.search(root, "CommitSnapshot", max_matches=5)
         self.assertEqual(out["matches_returned"], 5, out)
         self.assertTrue(out["truncated"], out)
@@ -208,7 +209,7 @@ class PrimitiveBoundaryTests(unittest.TestCase):
 
     def test_t5_binary_files_are_skipped_not_erased_from_the_walk(self):
         root = make_tree({"good.py": "CommitSnapshot\n"})
-        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        self.addCleanup(force_rmtree, root)
         (root / "blob.bin").write_bytes(b"\x00\x01\x02CommitSnapshot\x00")
         out = search_engine.search(root, "CommitSnapshot")
         self.assertTrue(out["ok"], out)
@@ -225,7 +226,7 @@ class PrimitiveBoundaryTests(unittest.TestCase):
         # A file that merely *looks* like another project cannot redirect the
         # search: only the root argument decides scope.
         root = make_tree({".saipen/STATE.md": "phase: BUILD\n", "x.py": "CommitSnapshot\n"})
-        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        self.addCleanup(force_rmtree, root)
         out = search_engine.search(root, "phase")
         self.assertTrue(out["ok"], out)
         self.assertEqual({m["path"] for m in out["matches"]}, {".saipen/STATE.md"}, out)
@@ -318,7 +319,10 @@ class ProjectShapeRegressionTests(unittest.TestCase):
 
     def _malformed_project(self, files: dict[str, str]) -> Path:
         root = make_tree(files)
-        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        self.addCleanup(force_rmtree, root)
+        self.addCleanup(
+            lambda r=root: search_engine._degradation_marker(r).unlink(missing_ok=True)
+        )
         (root / ".saipen").mkdir()
         (root / ".saipen" / "LOG.md").write_text(_T1318_LOG, encoding="utf-8")
         (root / ".saipen" / "STATE.md").write_text(

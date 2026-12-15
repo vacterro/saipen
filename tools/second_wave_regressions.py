@@ -65,6 +65,18 @@ def run_tests():
         project.mkdir()
         saipen_dir = project / ".saipen"
         saipen_dir.mkdir()
+        (saipen_dir / "STATE.md").write_text(
+            "---\nphase: DONE\ntask: none\nnext_action: none\nblocker: none\n"
+            "agent: probe\nsaipen_version: 7\nschema_version: 3\n"
+            "mode: full\nupdated: 2026-09-12T00:01:00Z\n---\n",
+            encoding="utf-8",
+        )
+        (saipen_dir / "STATE.md").write_text(
+            "---\nphase: DONE\ntask: none\nnext_action: none\nblocker: none\n"
+            "agent: probe\nsaipen_version: 7\nschema_version: 3\n"
+            "mode: full\nupdated: 2026-09-12T00:01:00Z\n---\n",
+            encoding="utf-8",
+        )
 
         r = _run(
             [
@@ -107,6 +119,12 @@ def run_tests():
         _run(["git", "config", "user.email", "test@test.com"], project)
         saipen_dir = project / ".saipen"
         saipen_dir.mkdir()
+        (saipen_dir / "STATE.md").write_text(
+            "---\nphase: DONE\ntask: none\nnext_action: none\nblocker: none\n"
+            "agent: probe\nsaipen_version: 7\nschema_version: 3\n"
+            "mode: full\nupdated: 2026-09-12T00:01:00Z\n---\n",
+            encoding="utf-8",
+        )
 
         out_zip = saipen_dir / "out.zip"
         r = _run(
@@ -117,9 +135,10 @@ def run_tests():
             "FAIL: destination is a canonical protected path" in r.stdout
             or "destination already exists" in r.stdout
         )
-        # Assert no temp files were created inside saipen_dir
+        # Assert no temp files were created inside saipen_dir; the project
+        # marker written before the run is the only pre-existing entry.
         files = list(saipen_dir.iterdir())
-        assert len(files) == 0
+        assert {p.name for p in files} == {"STATE.md"}, files
         print("PASS T-1017")
 
     print("\nT-1018: Portable Component Limits")
@@ -132,6 +151,12 @@ def run_tests():
         _run(["git", "config", "user.email", "test@test.com"], project)
         saipen_dir = project / ".saipen"
         saipen_dir.mkdir()
+        (saipen_dir / "STATE.md").write_text(
+            "---\nphase: DONE\ntask: none\nnext_action: none\nblocker: none\n"
+            "agent: probe\nsaipen_version: 7\nschema_version: 3\n"
+            "mode: full\nupdated: 2026-09-12T00:01:00Z\n---\n",
+            encoding="utf-8",
+        )
 
         # T-1018 real regression (W2-006): a synthetic archive carrying a
         # path component over the portable 255-byte limit must FAIL the

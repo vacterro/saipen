@@ -83,7 +83,7 @@ NEWER = "NEWER"
 #: The revision of the block text below. Raise it with EVERY change of that
 #: text: an engine that changed the text and kept the number would be undone
 #: by, and would undo, every install still writing the old text.
-BLOCK_REVISION = 1
+BLOCK_REVISION = 2
 
 #: The current block. ASCII, LF, no absolute path. Editing it makes every
 #: block written before the edit another generation, which is the intent.
@@ -113,6 +113,11 @@ _CURRENT_LINES = (
     "None runs: report which step failed and stop. Never search the disk for",
     "SAIPEN, never clone or download a copy of it, and never ask for access to",
     "another user's profile.",
+    "LANGUAGE PREFERENCE (RUST-FIRST-01): prefer Rust for new standalone software",
+    "and components; preserve existing behavior; migrate suitable legacy",
+    "components gradually with Rust Anything and verified parity; continue",
+    "existing user objectives first. RUST FIRST is not RUST ONLY.",
+    "Full policy: MAINTENANCE.md 2.2a.",
     "<!-- SAIPEN:END -->",
 )
 

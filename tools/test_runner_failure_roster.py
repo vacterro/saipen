@@ -11,9 +11,14 @@ a diagnosis.
 from __future__ import annotations
 
 import importlib
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_hermetic_env import force_rmtree  # noqa: E402
 
 R = importlib.import_module("saipen_engine.test_runner")
 
@@ -40,6 +45,7 @@ RuntimeError: boom
 class FailureRosterTests(unittest.TestCase):
     def spool(self, text: str) -> Path:
         directory = Path(tempfile.mkdtemp(prefix="saipen-roster-"))
+        self.addCleanup(force_rmtree, directory)
         path = directory / "stderr"
         path.write_text(text, encoding="utf-8")
         return path
@@ -77,7 +83,9 @@ class FailureRosterTests(unittest.TestCase):
         self.assertEqual(causes, {})
 
     def test_a_missing_spool_reads_as_empty_rather_than_raising(self):
-        absent = Path(tempfile.mkdtemp(prefix="saipen-roster-")) / "never-written"
+        directory = Path(tempfile.mkdtemp(prefix="saipen-roster-"))
+        self.addCleanup(force_rmtree, directory)
+        absent = directory / "never-written"
         self.assertEqual(R._read_failure_roster_from_path(absent), [])
         self.assertEqual(R._read_failure_causes_from_path(absent), {})
 

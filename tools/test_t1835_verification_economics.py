@@ -109,6 +109,32 @@ class VerificationEconomics(unittest.TestCase):
         self.assertEqual(data["compatible_repeat_candidates"], 0)
         self.assertIsNone(data["redundant_verification_rate"])
 
+    def test_environment_identity_is_read_from_the_record(self):
+        """T-2212: a cost report must not hash the live parent environment.
+
+        The record owns `verification_identity.environment_sha256` and
+        `python.version`; the same canonical child environment across two
+        interpreters must read as ONE environment and TWO runtimes, never as
+        two invented per-launch environment hashes.
+        """
+        shared_environment = "a" * 64
+        self.record("a", verification_identity={
+            "environment_sha256": shared_environment,
+            "python": {"version": "3.14.10", "prefix": "C:/python314"},
+            "identity_rule": "canonical-child-2",
+        })
+        self.record("b", verification_identity={
+            "environment_sha256": shared_environment,
+            "python": {"version": "3.11.9", "prefix": "C:/python311"},
+            "identity_rule": "canonical-child-2",
+        })
+        data = self.collect()
+        self.assertEqual(data["full"]["environment_identities"],
+                         {shared_environment: 2})
+        self.assertEqual(data["full"]["python_versions"],
+                         {"3.14.10": 1, "3.11.9": 1})
+        self.assertIsNone(data["full"]["environment_identities"].get(None))
+
     def test_legacy_identity_and_explicit_fresh_do_not_prove_redundancy(self):
         self.record("a")
         self.record("b")

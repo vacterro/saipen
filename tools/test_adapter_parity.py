@@ -118,6 +118,38 @@ def registry_home_tokens() -> set[str]:
     return tokens
 
 
+def _powershell_case(text: str, name: str) -> str:
+    """The body of one `'<name>' { ... }` case in a PowerShell switch."""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if not (stripped.startswith(f"'{name}'") and stripped.endswith("{")):
+            continue
+        indent = line[: len(line) - len(line.lstrip())]
+        body = [line]
+        for following in lines[index + 1 :]:
+            body.append(following)
+            if following.strip() == "}" and following.startswith(indent + "}"):
+                break
+        return "\n".join(body)
+    return ""
+
+
+def _shell_case(text: str, name: str) -> str:
+    """The body of one `<name>) ... ;;` case in a POSIX shell switch."""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip() != f"{name})":
+            continue
+        body = [line]
+        for following in lines[index + 1 :]:
+            body.append(following)
+            if following.strip() == ";;":
+                break
+        return "\n".join(body)
+    return ""
+
+
 class RegistryParityTests(unittest.TestCase):
     def test_python_runtime_sees_the_registry_host_set(self):
         declared = {entry["id"] for entry in registry()["adapters"]}
@@ -181,6 +213,36 @@ class RegistryParityTests(unittest.TestCase):
                     name, declared, f"{path.name} wires undeclared bespoke installer {name}"
                 )
 
+    def test_bespoke_installers_reach_their_declared_hook_surface(self):
+        """A bespoke copy path must not swallow the adapter's hook.
+
+        Reproduced 2026-11-28 on a live Windows install: the `antigravity-plugins`
+        branch copied the plugin skills and `continue`d past the generic hook
+        step, so `~/.gemini/hooks/antigravity-saipen-guard.py` stayed at the
+        previous generation and `saipen host doctor` read STALE_RUNTIME forever
+        while every plugin skill read current. The registry declares the hook;
+        both injectors have to run it.
+        """
+        checked = 0
+        for adapter in ADAPTER_REGISTRY.values():
+            install = adapter.get("install") or {}
+            bespoke = install.get("bespoke")
+            if not bespoke or not install.get("hook"):
+                continue
+            checked += 1
+            with self.subTest(adapter=adapter["id"], bespoke=bespoke):
+                block = _powershell_case(PS1.read_text(encoding="utf-8-sig"), bespoke)
+                self.assertTrue(block, f"inject.ps1 has no '{bespoke}' case")
+                self.assertIn(
+                    "Copy-Hook", block, f"inject.ps1 '{bespoke}' skips the declared hook"
+                )
+                shell = _shell_case(SH.read_text(encoding="utf-8"), bespoke)
+                self.assertTrue(shell, f"inject.sh has no '{bespoke})' case")
+                self.assertIn(
+                    "$installer", shell, f"inject.sh '{bespoke}' skips the declared hook"
+                )
+        self.assertGreater(checked, 0, "no bespoke adapter declares a hook: the check is blind")
+
     def test_opencode_hook_artifact_is_registered_and_shipped(self):
         adapter = ADAPTER_REGISTRY["opencode"]
         artifact = REPO / adapter["hook_artifact"]
@@ -243,10 +305,13 @@ class OneTemplateTests(unittest.TestCase):
     def test_template_exists_and_carries_the_semantics(self):
         text = TEMPLATE.read_text(encoding="utf-8")
         self.assertIn("SHORTCUT ACTIVATION GATE", text)
-        # T-1466: cf5102eb (EXEC-RESPONSE-01) renamed the gate FIRST-OUTPUT GATE
-        # when it came to own response structure beside language; the language
-        # pin it always carried is asserted by meaning, not by the old title.
-        self.assertIn("FIRST-OUTPUT GATE", text)
+        # T-2382 (deadlock elimination): the template no longer gates
+        # engineering on a style read. BOOT Execute rule 1 is the ONE owner
+        # of the presentation contract; the template only references it.
+        # The language pin it always carried is asserted by meaning below.
+        self.assertIn("PRESENTATION (never gates engineering)", text)
+        self.assertNotIn("BEFORE composing ANY assistant text", text)
+        self.assertNotIn("never guess and emit substantive output", text)
         flat = " ".join(text.split())
         self.assertIn(
             "is the absolute chat language for EVERY response including the first, "
@@ -303,7 +368,12 @@ class OneTemplateTests(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
-            env={**os.environ, "USERPROFILE": str(ps1_home)},
+            env={
+                **os.environ,
+                "USERPROFILE": str(ps1_home),
+                "LOCALAPPDATA": str(ps1_home / "AppData" / "Local"),
+                "APPDATA": str(ps1_home / "AppData" / "Roaming"),
+            },
             timeout=300,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

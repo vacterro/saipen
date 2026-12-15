@@ -29,7 +29,7 @@ function Write-AtomicFile([string]$Path, [byte[]]$Bytes) {
   try {
     [System.IO.File]::WriteAllBytes($temporary, $Bytes)
     if ([System.IO.File]::Exists($Path)) {
-      [System.IO.File]::Replace($temporary, $Path, $null)
+      [System.IO.File]::Replace($temporary, $Path, [NullString]::Value)
     } else {
       [System.IO.File]::Move($temporary, $Path)
     }

@@ -535,7 +535,18 @@ def decide(mode: str, problems: object, *, admitted: bool = False) -> str:
         return DECISION_ADMIT
     if mode == MODE_DEGRADED:
         return DECISION_ALLOW_DEGRADED
+    # SELF-HEAL-02: staleness never blocks the operator's own prompt, in any
+    # mode. A stale hook that is running is still delivering the protocol; the
+    # runtime repairs the generation itself (protocol_admission spawns the
+    # repair), so blocking would only demand an operator for a version bump.
+    if listed and all(_family_of(item) == FAMILY_FRESHNESS for item in listed):
+        return DECISION_ALLOW_DEGRADED
     return DECISION_BLOCK
+
+
+def _family_of(item: object) -> str | None:
+    entry = _BY_CODE.get(str(item.get("code") or "")) if isinstance(item, dict) else None
+    return entry.family if entry is not None else None
 
 
 def first_action(problems: object) -> str:

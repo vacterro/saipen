@@ -20,12 +20,13 @@ from pathlib import Path
 from unittest import mock
 
 TOOLS = Path(__file__).resolve().parent
+REPO = TOOLS.parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 from saipen_engine import mailbox, telegrams  # noqa: E402
 from test_hermetic_env import isolate_host_session  # noqa: E402
-from test_t1363_zero_manual_entry import cli, healthy  # noqa: E402
+from test_t1363_zero_manual_entry import cli, healthy, project  # noqa: E402
 
 #: The fake `saimail-local`: records argv, answers `saipen init` by writing
 #: the real marker the engine keys on, and answers `saipen telegrams` with
@@ -92,6 +93,10 @@ class FakeMail:
         env = {
             "PATH": str(self.dir) + os.pathsep + os.environ.get("PATH", ""),
             "LOCALAPPDATA": str(self.home),
+            # T-2329: an initialized host registration is a legitimate owner.
+            # Isolate APPDATA so a real machine mailbox never leaks into a
+            # fixture that is testing the default/durable resolution.
+            "APPDATA": str(self.home / "AppData"),
             "FAKE_SAIMAIL_MODE": mode,
             "FAKE_SAIMAIL_ARGS": str(self.args_file),
         }
@@ -155,8 +160,11 @@ class ProvisionTests(unittest.TestCase):
             second = mailbox.provision(project, "builder")
         self.assertTrue(first["ok"], first)
         self.assertEqual(first["status"], "CREATED")
+        # T-2329: once the mailbox is initialized the second call is a pure
+        # resolution, not a second SAIMAIL process.
         self.assertTrue(second["ok"], second)
-        self.assertEqual(second["status"], "ALREADY_EXISTS")
+        self.assertEqual(second["code"], "MAILBOX_ALREADY_BOUND")
+        self.assertEqual(second["workspace"], str(fake.default_root))
         self.assertEqual(first["workspace"], str(fake.default_root))
         self.assertTrue(mailbox.is_initialized(fake.default_root))
 
@@ -176,7 +184,11 @@ class ProvisionTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, empty_path, True)
         with mock.patch.dict(
             os.environ,
-            {"PATH": str(empty_path), "LOCALAPPDATA": str(fake.home)},
+            {
+                "PATH": str(empty_path),
+                "LOCALAPPDATA": str(fake.home),
+                "APPDATA": str(fake.home / "AppData"),
+            },
         ), mock.patch.object(
             mailbox.subprocess, "run", side_effect=AssertionError("no process")
         ):
@@ -199,13 +211,15 @@ class CliTests(unittest.TestCase):
 
     def test_mail_init_binds_the_default_and_status_sees_it(self):
         fake = FakeMail(self)
-        project = Path(healthy(self))
+        # A machine-local saipen_home is not a durable owner (T-2329), so this
+        # fixture still exercises the per-user default branch.
+        project_root = Path(project(self, saipen_home=str(fake.home)))
         with mock.patch.dict(os.environ, fake.env()):
-            code, bound, text = cli(project, "mail", "init", "--json")
+            code, bound, text = cli(project_root, "mail", "init", "--json")
             self.assertEqual(code, 0, text)
             self.assertTrue(bound["ok"], bound)
             self.assertEqual(bound["code"], "MAILBOX_BOUND")
-            code, status, text = cli(project, "mail", "--json")
+            code, status, text = cli(project_root, "mail", "--json")
         self.assertEqual(code, 0, text)
         self.assertTrue(status["bound"], status)
         self.assertEqual(status["source"], "default")
@@ -239,6 +253,12 @@ class CliTests(unittest.TestCase):
 
     def test_first_init_attaches_a_mailbox_for_a_new_user(self):
         fake = FakeMail(self)
+        expected = mailbox.durable_workspace(REPO)
+        preexisting = mailbox.is_initialized(expected)
+        if expected is not None and not preexisting:
+            # The durable owner is the running SAIPEN home; a fixture must not
+            # leave a real marker behind for the next reader.
+            self.addCleanup(shutil.rmtree, expected, True)
         root = Path(tempfile.mkdtemp(prefix="saipen-t1557-init-"))
         self.addCleanup(shutil.rmtree, root, True)
         with mock.patch.dict(os.environ, fake.env()):
@@ -246,7 +266,11 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0, text)
         self.assertTrue(payload["ok"], payload)
         self.assertTrue(payload["mailbox"]["ok"], payload["mailbox"])
-        self.assertTrue(mailbox.is_initialized(fake.default_root))
+        attached = Path(payload["mailbox"]["workspace"])
+        self.assertTrue(mailbox.is_initialized(attached))
+        # T-2329: the durable SAIPEN-home owner outranks the machine default.
+        self.assertIsNotNone(expected)
+        self.assertEqual(attached.resolve(), Path(expected).resolve())
         # The attach is a one-shot: a second init of the same user (new
         # project, mailbox now bound) skips instead of re-running SAIMAIL.
         other = Path(tempfile.mkdtemp(prefix="saipen-t1557-init2-"))
@@ -254,7 +278,17 @@ class CliTests(unittest.TestCase):
         with mock.patch.dict(os.environ, fake.env()):
             code, second, text = cli(other, "init", "--json")
         self.assertEqual(code, 0, text)
-        self.assertEqual(second["mailbox"]["code"], "MAILBOX_ATTACH_SKIPPED", second)
+        # A durable owner whose mailbox is already initialized answers
+        # ALREADY_BOUND; a first attach of a fresh durable home answers
+        # ATTACH_SKIPPED. Both are one-shot: neither re-runs SAIMAIL.
+        self.assertIn(
+            second["mailbox"]["code"],
+            {"MAILBOX_ATTACH_SKIPPED", "MAILBOX_ALREADY_BOUND"},
+            second,
+        )
+        self.assertEqual(
+            Path(second["mailbox"]["workspace"]).resolve(), Path(expected).resolve()
+        )
 
     def test_first_init_without_saimail_still_succeeds(self):
         fake = FakeMail(self)
@@ -263,7 +297,12 @@ class CliTests(unittest.TestCase):
         root = Path(tempfile.mkdtemp(prefix="saipen-t1557-init3-"))
         self.addCleanup(shutil.rmtree, root, True)
         with mock.patch.dict(
-            os.environ, {"PATH": str(empty_path), "LOCALAPPDATA": str(fake.home)}
+            os.environ,
+            {
+                "PATH": str(empty_path),
+                "LOCALAPPDATA": str(fake.home),
+                "APPDATA": str(fake.home / "AppData"),
+            },
         ):
             os.environ.pop(telegrams.WORKSPACE_ENV, None)
             code, payload, text = cli(root, "init", "--json")

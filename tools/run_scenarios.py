@@ -16752,7 +16752,13 @@ def run_nitro_integrity_probes() -> tuple[list[str], int]:
         repr(_stE),
     )
     # drive goal_tickets to just under the cap: the VERIFY->REVIEW bump must
-    # be the mechanical owner of reaching the cap
+    # be the mechanical owner of reaching the cap. T-2271: that cap is the
+    # OPTIONAL goal budget, and the shipped default is off -- this control
+    # measures the armed valve, so the fixture arms it explicitly instead of
+    # inheriting an accidental trip from a hardcoded producer comparison.
+    (gE / ".saipen" / "policy.json").write_text(
+        '{"goal_budget": "on"}', encoding="utf-8"
+    )
     _stateE = gE / ".saipen" / "STATE.md"
     _textE = _gate_patch_state(codec.read_doc(_stateE), {"goal_tickets": 19})
     _stateE.write_text(_textE, encoding="utf-8")

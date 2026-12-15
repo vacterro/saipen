@@ -37,6 +37,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -141,7 +142,11 @@ def read_registration(root: Path | str | None) -> dict | None:
         return None
     if not isinstance(payload, dict) or payload.get("kind") != KIND:
         return None
-    if payload.get("schema") != SCHEMA or not isinstance(payload.get("runtime"), str):
+    if (
+        isinstance(payload.get("schema"), bool)
+        or payload.get("schema") != SCHEMA
+        or not isinstance(payload.get("runtime"), str)
+    ):
         return None
     # The runtime is a generation directory of this root and nothing else: a
     # registration never points the launcher's engine anywhere it likes.
@@ -159,7 +164,14 @@ def _same_dir(left: Path | str, right: Path | str) -> bool:
     def norm(value: Path | str) -> str:
         return os.path.normcase(os.path.abspath(str(value)))
 
-    return norm(left) == norm(right)
+    if norm(left) == norm(right):
+        return True
+    try:
+        real_left = os.path.normcase(os.path.realpath(str(left)))
+        real_right = os.path.normcase(os.path.realpath(str(right)))
+    except OSError:
+        return False
+    return real_left == real_right
 
 
 def executing(engine_root: Path | str | None = None, env: dict | None = None) -> dict | None:
@@ -288,16 +300,42 @@ def projected_homes(origin: Path | str, env: dict | None = None) -> list[str]:
 # ---------------------------------------------------------------------- ACL
 
 
+_WIN_SECURITY_DLLS: tuple[object, object] | None = None
+
+
+def _win_security_dlls():
+    """Process-cached advapi32/kernel32 handles with security API signatures."""
+    global _WIN_SECURITY_DLLS
+    if _WIN_SECURITY_DLLS is None:
+        import ctypes
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle, dword = ctypes.c_void_p, ctypes.c_ulong
+        kernel32.GetCurrentProcess.restype = handle
+        kernel32.CloseHandle.argtypes = (handle,)
+        kernel32.LocalFree.argtypes = (handle,)
+        advapi32.OpenProcessToken.argtypes = (handle, dword, ctypes.POINTER(handle))
+        advapi32.GetTokenInformation.argtypes = (
+            handle,
+            ctypes.c_int,
+            handle,
+            dword,
+            ctypes.POINTER(dword),
+        )
+        advapi32.ConvertSidToStringSidW.argtypes = (handle, ctypes.POINTER(ctypes.c_wchar_p))
+        _WIN_SECURITY_DLLS = (advapi32, kernel32)
+    return _WIN_SECURITY_DLLS
+
+
 def _sddl(path: Path) -> str | None:
     """The DACL of `path` as SDDL, or None where the platform has none."""
     if os.name != "nt":
         return None
     try:
         import ctypes
-        from ctypes import wintypes
 
-        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32, kernel32 = _win_security_dlls()
         descriptor = ctypes.c_void_p()
         # SE_FILE_OBJECT = 1, DACL_SECURITY_INFORMATION = 4
         failed = advapi32.GetNamedSecurityInfoW(
@@ -313,10 +351,10 @@ def _sddl(path: Path) -> str | None:
             if not ok or not text.value:
                 return None
             value = str(text.value)
-            kernel32.LocalFree(ctypes.cast(text, wintypes.HLOCAL))
+            kernel32.LocalFree(ctypes.cast(text, ctypes.c_void_p))
             return value
         finally:
-            kernel32.LocalFree(ctypes.cast(descriptor, wintypes.HLOCAL))
+            kernel32.LocalFree(descriptor)
     except (OSError, AttributeError, ValueError):
         return None
 
@@ -329,13 +367,7 @@ def _owner(path: Path) -> str | None:
     try:
         import ctypes
 
-        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
-        advapi32.ConvertSidToStringSidW.argtypes = (
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_wchar_p),
-        )
+        advapi32, kernel32 = _win_security_dlls()
         sid, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
         # SE_FILE_OBJECT = 1, OWNER_SECURITY_INFORMATION = 1
         failed = advapi32.GetNamedSecurityInfoW(
@@ -399,17 +431,30 @@ def _trusted_owners(installer: str | None) -> set:
     return trusted
 
 
-def _unanchored_installer(installer: str | None, canonical: Path | str | None) -> str | None:
+def _unanchored_installer(
+    installer: str | None,
+    canonical: Path | str | None,
+    *,
+    root_owner: str | None = None,
+    registration_owner: str | None = None,
+) -> str | None:
     """Why the installer the registration names is nobody's to trust, or None.
 
     The registration is a file in the runtime: an account that reached the
     root first can write one that names itself. So the name counts only when
     it is an account the asker already relies on -- the asker, the owner of
-    the install the asker is running (`canonical`), Administrators or SYSTEM.
+    the install the asker is running (`canonical`), Administrators or SYSTEM --
+    or when both the runtime root and the registration file itself are owned by
+    SYSTEM/Administrators (an elevated Windows administrator install records the
+    operator's user SID while Windows stamps BUILTIN\\Administrators as object
+    owner, which no non-admin account can forge).
     """
     if os.name != "nt" or not installer:
         return None
-    anchors = {SID_SYSTEM, SID_ADMINISTRATORS}
+    authorities = {SID_SYSTEM, SID_ADMINISTRATORS}
+    if root_owner in authorities and registration_owner in authorities:
+        return None
+    anchors = set(authorities)
     asker = _current_sid()
     if asker:
         anchors.add(asker)
@@ -430,21 +475,8 @@ def _current_sid() -> str | None:
     try:
         import ctypes
 
-        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32, kernel32 = _win_security_dlls()
         handle, dword = ctypes.c_void_p, ctypes.c_ulong
-        kernel32.GetCurrentProcess.restype = handle
-        kernel32.CloseHandle.argtypes = (handle,)
-        kernel32.LocalFree.argtypes = (handle,)
-        advapi32.OpenProcessToken.argtypes = (handle, dword, ctypes.POINTER(handle))
-        advapi32.GetTokenInformation.argtypes = (
-            handle,
-            ctypes.c_int,
-            handle,
-            dword,
-            ctypes.POINTER(dword),
-        )
-        advapi32.ConvertSidToStringSidW.argtypes = (handle, ctypes.POINTER(ctypes.c_wchar_p))
         token = handle()
         # TOKEN_QUERY = 0x0008
         if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
@@ -509,6 +541,12 @@ def harden(root: Path, owner_sid: str | None = None) -> list[str]:
     """
     if os.name != "nt":
         return []
+    for directory in (root / PYTHON_DIR, root / BIN_DIR, root / RUNTIME_DIR):
+        found = _reparse_children(directory) + _reparse_components(directory, root)
+        if found:
+            return [
+                f"a reparse point under {directory} would leave the runtime root: {found[0]}"
+            ]
     owner = owner_sid or _current_sid()
     grants = [f"*{SID_SYSTEM}:(OI)(CI)F", f"*{SID_ADMINISTRATORS}:(OI)(CI)F"]
     if owner:
@@ -590,12 +628,83 @@ def _python_tag() -> str:
     return "{}.{}.{}-{}".format(*sys.version_info[:3], bits)
 
 
+def _is_reparse_point(path: Path) -> bool:
+    """A symlink or Windows junction/reparse point, never followed."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attributes = getattr(info, "st_file_attributes", 0)
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
 def _under(path: Path, parent: Path) -> bool:
+    """Lexical AND resolved containment. A lexical match through a junction
+    into another account's profile is not inside the runtime root."""
     try:
         Path(os.path.abspath(path)).relative_to(os.path.abspath(parent))
-        return True
     except ValueError:
         return False
+    try:
+        actual = Path(os.path.realpath(path))
+        root = Path(os.path.realpath(parent))
+        Path(os.path.normcase(str(actual))).relative_to(os.path.normcase(str(root)))
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _reparse_components(path: Path, root: Path) -> list[str]:
+    """Reparse points on the existing components between root and path."""
+    found: list[str] = []
+    current = Path(os.path.abspath(path))
+    boundary = Path(os.path.abspath(root))
+    while True:
+        if _is_reparse_point(current):
+            found.append(str(current))
+        if current == boundary or current.parent == current:
+            break
+        try:
+            current.relative_to(boundary)
+        except ValueError:
+            break
+        current = current.parent
+    return found
+
+
+def _reparse_children(directory: Path) -> list[str]:
+    """Reparse-point children of one directory, never followed."""
+    found: list[str] = []
+    try:
+        children = list(directory.iterdir())
+    except OSError:
+        return found
+    return [str(child) for child in children if _is_reparse_point(child)]
+
+
+def _remove_reparse_children(directory: Path) -> list[str]:
+    """Remove junction/symlink children without touching their targets."""
+    removed: list[str] = []
+    try:
+        children = list(directory.iterdir())
+    except OSError:
+        return removed
+    for child in children:
+        if not _is_reparse_point(child):
+            continue
+        try:
+            if child.is_dir():
+                os.rmdir(child)
+            else:
+                child.unlink()
+        except OSError as exc:
+            raise MachineRuntimeError(
+                f"the reparse point {child} could not be removed safely: {exc}"
+            ) from exc
+        removed.append(str(child))
+    return removed
 
 
 def interpreter_is_private(executable: str | None = None, env: dict | None = None) -> bool:
@@ -622,8 +731,39 @@ def _bundle_python(root: Path) -> str:
         )
     target = root / PYTHON_DIR / _python_tag()
     relative = f"{PYTHON_DIR}/{_python_tag()}/{name}"
-    if (target / name).is_file() and (target / "Lib" / "os.py").is_file():
+    target_ok = (
+        (target / name).is_file()
+        and (target / "Lib" / "os.py").is_file()
+        and not _is_reparse_point(target)
+        and not _reparse_components(target, root)
+        and _under(target, root)
+        and not interpreter_is_private(str(target / name))
+    )
+    if target_ok:
         return relative
+    displaced = None
+    if target.exists() or target.is_symlink():
+        if _is_reparse_point(target):
+            # A junction is removed as a LINK, never recursively as its target.
+            try:
+                if target.is_dir():
+                    os.rmdir(target)
+                else:
+                    target.unlink()
+            except OSError as exc:
+                raise MachineRuntimeError(
+                    f"the stale interpreter junction {target} could not be removed safely: {exc}"
+                ) from exc
+        else:
+            displaced = target.with_name(target.name + f".replaced-{os.getpid()}")
+            try:
+                if displaced.exists():
+                    shutil.rmtree(displaced, ignore_errors=True)
+                os.replace(target, displaced)
+            except OSError as exc:
+                raise MachineRuntimeError(
+                    f"the incomplete interpreter copy {target} could not be moved aside: {exc}"
+                ) from exc
     staging = target.with_name(target.name + f".staging-{os.getpid()}")
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True)
@@ -653,6 +793,13 @@ def _bundle_python(root: Path) -> str:
     except OSError as exc:
         shutil.rmtree(staging, ignore_errors=True)
         raise MachineRuntimeError(f"the interpreter could not be copied: {exc}") from exc
+    if _is_reparse_point(target) or _reparse_components(target, root) or not _under(target, root):
+        shutil.rmtree(target, ignore_errors=True)
+        raise MachineRuntimeError(
+            f"the bundled interpreter {target} resolves outside the runtime root"
+        )
+    if displaced is not None:
+        shutil.rmtree(displaced, ignore_errors=True)
     return relative
 
 
@@ -745,6 +892,11 @@ def status(
     elif registration.get("python_bundled") and not _under(python_path, base):
         python_ok = False
         reasons.append("the registered interpreter is not inside the runtime root")
+    elif registration.get("python_bundled") and (
+        _is_reparse_point(python_path) or _reparse_components(python_path, base)
+    ):
+        python_ok = False
+        reasons.append("the bundled interpreter resolves through a reparse point")
     elif not registration.get("python_bundled") and interpreter_is_private(str(python_path), env):
         reasons.append(
             f"the registered interpreter is inside a user profile ({python_path}); "
@@ -761,7 +913,12 @@ def status(
     reasons.extend(
         f"{entry} is owned by an account that can rewrite its access list" for entry in owners
     )
-    stranger = _unanchored_installer(installer, canonical)
+    stranger = _unanchored_installer(
+        installer,
+        canonical,
+        root_owner=_owner(base),
+        registration_owner=_owner(base / REGISTRATION),
+    )
     if stranger:
         reasons.append(stranger)
     view.update(
@@ -820,6 +977,44 @@ def _project_surface(source: Path, target: Path) -> None:
             shutil.copyfile(extra, target / name)
 
 
+# Home-level recovery state that belongs to the OPERATOR, not to a source
+# generation: the fleet standing retention policy is written into the installed
+# runtime's own home (that is where `recover standing-policy` runs), and its
+# identity is the stable machine root rather than the generation path.
+PRESERVED_STATE_REL = Path(".saipen") / "recovery" / "history-retention"
+PRESERVED_STATE_FILES = ("policy.json",)
+
+
+def _preserve_operator_state(base: Path, previous: dict | None, staging: Path) -> None:
+    """Carry captured operator policy across a generation upgrade.
+
+    A fresh generation starts from the source surface only. Without this copy
+    the fleet standing policy captured through the installed runtime would be
+    orphaned in the rollback generation on every upgrade, and every project
+    bound to the machine root would silently lose its authorization.
+    """
+    if not isinstance(previous, dict):
+        return
+    runtime_rel = previous.get("runtime")
+    if not isinstance(runtime_rel, str) or not runtime_rel.strip():
+        return
+    try:
+        home = (base / runtime_rel).resolve()
+        home.relative_to((base / RUNTIME_DIR).resolve())
+    except (OSError, ValueError):
+        return
+    source_dir = home / PRESERVED_STATE_REL
+    if not source_dir.is_dir():
+        return
+    for name in PRESERVED_STATE_FILES:
+        source = source_dir / name
+        if not source.is_file():
+            continue
+        destination = staging / PRESERVED_STATE_REL
+        destination.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination / name)
+
+
 def _write_atomic(path: Path, payload: bytes) -> None:
     staging = path.with_name(path.name + f".{os.getpid()}.staging")
     staging.write_bytes(payload)
@@ -845,6 +1040,7 @@ def install(
     bundle_python: bool | None = None,
     env: dict | None = None,
     clock=time.time,
+    source_root: Path | str | None = None,
 ) -> dict:
     """Project `source` as the machine runtime and register it. Idempotent.
 
@@ -852,6 +1048,12 @@ def install(
     directories before anything names them, the launchers move in one replace
     each, and the registration is written last. The previous generation stays
     on disk as the rollback target; older ones are removed.
+
+    When `source_root` is supplied (for example when the scheduled publisher
+    installs from an immutable committed `scheduled-source` snapshot on behalf
+    of the repository clone), bytes are copied exclusively from `source` while
+    `registration["source_root"]` stays anchored to `source_root` so
+    `follows(source_root)` remains true across scheduled ticks.
     """
     base = Path(root) if root is not None else default_root(env)
     if base is None:
@@ -861,6 +1063,7 @@ def install(
             "detail": "no machine runtime location is defined for this platform",
         }
     origin = Path(source)
+    tracked_source = Path(source_root) if source_root is not None else origin
     try:
         generation = runtime_surface.require_runtime_generation_identity(origin)
     except (OSError, RuntimeError, ValueError) as exc:
@@ -869,7 +1072,7 @@ def install(
             "code": CODE_FAILED,
             "detail": f"the source cannot prove a runtime generation: {exc}",
         }
-    if _under(origin, base):
+    if _under(origin, base) or _under(tracked_source, base):
         # Run from its own launcher it would name itself as its source, and
         # nothing would follow the operator's install any more.
         return {
@@ -894,6 +1097,10 @@ def install(
                 f"{base} exists and is not this installer's: {taken[0]}; "
                 "remove that directory, then install again"
             )
+        # Existing junctions are removed as LINKS (never through their targets)
+        # before any recursive ACL pass could follow them.
+        for directory in (base / PYTHON_DIR, base / BIN_DIR, base / RUNTIME_DIR):
+            _remove_reparse_children(directory)
         problems = harden(base, owner)
         if problems:
             raise MachineRuntimeError("; ".join(problems))
@@ -903,6 +1110,7 @@ def install(
             shutil.rmtree(target, ignore_errors=True)
             staging.mkdir(parents=True)
             _project_surface(origin, staging)
+            _preserve_operator_state(base, previous, staging)
             if runtime_surface.runtime_generation_identity(staging) != generation:
                 shutil.rmtree(staging, ignore_errors=True)
                 raise MachineRuntimeError(
@@ -929,6 +1137,10 @@ def install(
         )
         for name, payload in launchers.items():
             _write_atomic(base / BIN_DIR / name, payload)
+        merged_homes: dict[str, str] = {}
+        for candidate_origin in (tracked_source, origin):
+            for item in projected_homes(candidate_origin, env):
+                merged_homes.setdefault(os.path.normcase(os.path.abspath(item)), item)
         registration = {
             "schema": SCHEMA,
             "kind": KIND,
@@ -944,13 +1156,13 @@ def install(
             },
             "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(clock())),
             "installed_by": owner,
-            # The source this projection follows: `host repair` refreshes the
-            # machine runtime only from here, so another checkout or a test
-            # tree at another path never rewrites it.
-            "source_root": os.path.abspath(str(origin)),
-            # T-1743: injector homes proven to follow the same source; the
-            # projects() test serves a project that records one of them.
-            "projected_homes": projected_homes(origin, env),
+            # The source this projection follows: `host repair` and scheduled
+            # publication refresh the machine runtime only from here, so
+            # another checkout or a test tree at another path never rewrites it.
+            "source_root": os.path.abspath(str(tracked_source)),
+            # T-1743: injector homes proven to follow the same source (either
+            # directly or via its published scheduled-source snapshot).
+            "projected_homes": sorted(merged_homes.values()),
             "previous": (
                 {key: previous.get(key) for key in ("generation", "runtime", "saipen_version")}
                 if previous and previous.get("generation") != generation
@@ -959,13 +1171,17 @@ def install(
         }
         body = json.dumps(registration, indent=2, sort_keys=True) + "\n"
         _write_atomic(base / REGISTRATION, body.encode("utf-8"))
-        keep = {tag}
-        kept_previous = str((registration.get("previous") or {}).get("runtime") or "")
-        if kept_previous:
-            keep.add(kept_previous.rsplit("/", 1)[-1])
-        for entry in (base / RUNTIME_DIR).iterdir():
-            if entry.is_dir() and entry.name not in keep:
-                shutil.rmtree(entry, ignore_errors=True)
+        # Ensure sibling cross-account lease directory exists (inherits ProgramData
+        # sticky-bit coordination ACLs; deliberately outside `base` so `harden(base)`
+        # never weakens machine runtime read-only permissions). Refuse reparse points.
+        if os.name == "nt":
+            from . import publication_lease as _pl
+
+            shared_leases = base.parent / (base.name + "-leases")
+            with contextlib.suppress(OSError):
+                if not _pl._is_reparse_or_symlink(shared_leases):
+                    shared_leases.mkdir(parents=True, exist_ok=True)
+        gc_report = gc_generations(base, registration=registration, env=env, clock=clock)
         problems = harden(base, owner)
         if problems:
             raise MachineRuntimeError("; ".join(problems))
@@ -982,6 +1198,192 @@ def install(
             else report.get("code")
         ),
         "changed": not unchanged,
+        "gc": gc_report,
+    }
+
+
+GC_MIN_AGE_ENV = "SAIPEN_MACHINE_RUNTIME_GC_MIN_AGE_S"
+DEFAULT_GC_MIN_AGE_S = 0.0
+
+
+def gc_generations(
+    root: Path | str | None = None,
+    *,
+    registration: dict | None = None,
+    env: dict | None = None,
+    min_age_s: float | None = None,
+    clock=time.time,
+) -> dict:
+    """Reclaim unreferenced old generation directories safely (SAIHANDOFF VII §5).
+
+    Always preserves:
+      - the registered `current` generation;
+      - the registered `previous` rollback generation;
+      - any generation directory currently pinned by a live verification lease
+        (`publication_lease.pinned_generation_tags()`, which sweeps dead,
+        reused-PID, and corrupt leases before deciding);
+      - any generation directory newer than `min_age_s` (optional cross-account
+        grace window via `SAIPEN_MACHINE_RUNTIME_GC_MIN_AGE_S` without weakening
+        ProgramData least-privilege ACLs).
+
+    Windows sharing violations (`PermissionError` / `OSError`) while a process
+    still holds a handle inside an old generation are recorded in
+    `deferred_busy` and retried on the next tick instead of failing activation.
+    """
+    from . import publication_lease
+
+    base = Path(root) if root is not None else default_root(env)
+    if base is None:
+        return {"kept": [], "pinned": [], "removed": [], "deferred_busy": []}
+    reg = registration if registration is not None else read_registration(base)
+    runtime_dir = base / RUNTIME_DIR
+    if not runtime_dir.is_dir():
+        return {"kept": [], "pinned": [], "removed": [], "deferred_busy": []}
+
+    keep: set[str] = set()
+    if isinstance(reg, dict):
+        cur_rel = str(reg.get("runtime") or "")
+        if cur_rel:
+            keep.add(cur_rel.rsplit("/", 1)[-1])
+        prev_rel = str((reg.get("previous") or {}).get("runtime") or "")
+        if prev_rel:
+            keep.add(prev_rel.rsplit("/", 1)[-1])
+
+    gc_env = dict(os.environ if env is None else env)
+    if root is not None:
+        env_root_raw = str(gc_env.get(ENV_ROOT) or "").strip()
+        if env_root_raw and not _same_dir(env_root_raw, base):
+            existing_dirs = [
+                entry.name
+                for entry in sorted(runtime_dir.iterdir(), key=lambda p: p.name)
+                if entry.is_dir()
+            ]
+            return {
+                "kept": existing_dirs,
+                "pinned": [],
+                "removed": [],
+                "deferred_busy": [],
+                "fail_closed": True,
+                "lease_namespace_error": "gc_target_root_authority_mismatch",
+                "target_root": str(base),
+                "env_root": env_root_raw,
+                "lease_namespace": None,
+            }
+        gc_env[ENV_ROOT] = str(base)
+
+    # Fail-closed shared lease coordination check (SAIHANDOFF IX §6):
+    # Never treat an unavailable, ACL-denied, reparse-point, or invalidly
+    # registered lease namespace as "zero live verifiers" and delete old
+    # generations. Preserve all generations on disk when coordination cannot
+    # be proven.
+    ns_info = publication_lease.resolve_lease_namespace(gc_env, ensure=False)
+    canonical_env = {k: v for k, v in gc_env.items() if k != publication_lease.LEASE_DIR_ENV}
+    canonical_ns = (
+        publication_lease.resolve_lease_namespace(canonical_env, ensure=False)
+        if (os.name == "nt" and reg is not None)
+        else ns_info
+    )
+    # SAIHANDOFF X §3: authority, not mere usability, gates deletion. When a
+    # machine runtime is registered, GC may only run inside the canonical
+    # shared namespace: a mismatched explicit override (even a usable one)
+    # means publisher/verifier/GC domains disagree, so unknown lease
+    # visibility must preserve EVERY generation with a precise refusal reason
+    # instead of trusting only the override's pinned set.
+    ns_error = None
+    if os.name == "nt" and reg is not None:
+        if not canonical_ns.get("production_admissible"):
+            ns_error = str(
+                canonical_ns.get("reason")
+                or canonical_ns.get("code")
+                or "shared_lease_namespace_unavailable"
+            )
+        elif not ns_info.get("production_admissible"):
+            ns_error = str(
+                ns_info.get("reason")
+                or ns_info.get("code")
+                or "lease_namespace_unavailable"
+            )
+    elif not ns_info.get("production_admissible"):
+        ns_error = str(ns_info.get("reason") or ns_info.get("code") or "lease_namespace_unavailable")
+    if ns_error is not None:
+        existing_dirs = [
+            entry.name
+            for entry in sorted(runtime_dir.iterdir(), key=lambda p: p.name)
+            if entry.is_dir()
+        ]
+        return {
+            "kept": existing_dirs,
+            "pinned": [],
+            "removed": [],
+            "deferred_busy": [],
+            "fail_closed": True,
+            "lease_namespace_error": ns_error,
+            "lease_namespace": ns_info,
+        }
+
+    try:
+        pinned = set(publication_lease.pinned_generation_tags(env=gc_env))
+    except publication_lease.LeaseNamespaceError as exc:
+        existing_dirs = [
+            entry.name
+            for entry in sorted(runtime_dir.iterdir(), key=lambda p: p.name)
+            if entry.is_dir()
+        ]
+        return {
+            "kept": existing_dirs,
+            "pinned": [],
+            "removed": [],
+            "deferred_busy": [],
+            "fail_closed": True,
+            "lease_namespace_error": exc.reason,
+            "lease_namespace": ns_info,
+        }
+    if min_age_s is None:
+        source_env = os.environ if env is None else env
+        raw_age = str(source_env.get(GC_MIN_AGE_ENV) or "").strip()
+        try:
+            min_age_s = max(0.0, float(raw_age)) if raw_age else DEFAULT_GC_MIN_AGE_S
+        except ValueError:
+            min_age_s = DEFAULT_GC_MIN_AGE_S
+
+    now = float(clock())
+    kept: list[str] = []
+    pinned_kept: list[str] = []
+    removed: list[str] = []
+    deferred_busy: list[str] = []
+
+    for entry in sorted(runtime_dir.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir():
+            continue
+        name = entry.name
+        if name in keep:
+            kept.append(name)
+            continue
+        if name.lower() in pinned or name in pinned:
+            pinned_kept.append(name)
+            continue
+        if min_age_s > 0:
+            try:
+                age = now - entry.stat().st_mtime
+                if age < min_age_s:
+                    kept.append(name)
+                    continue
+            except OSError:
+                pass
+        try:
+            shutil.rmtree(entry)
+            removed.append(name)
+        except OSError:
+            deferred_busy.append(name)
+
+    return {
+        "kept": kept,
+        "pinned": pinned_kept,
+        "removed": removed,
+        "deferred_busy": deferred_busy,
+        "fail_closed": False,
+        "namespace_mismatch": bool(ns_info.get("namespace_mismatch")),
+        "lease_namespace": ns_info,
     }
 
 
@@ -1017,7 +1419,16 @@ def remove(
     if not base.exists():
         return {"ok": True, "code": CODE_ABSENT, "root": str(base), "removed": False}
     here = Path(engine_root) if engine_root else Path(__file__).resolve().parents[2]
-    if _under(here, base):
+    try:
+        self_contained = bool(
+            Path(os.path.normcase(os.path.realpath(str(here)))).relative_to(
+                os.path.normcase(os.path.realpath(str(base)))
+            )
+            or True
+        )
+    except (OSError, ValueError):
+        self_contained = False
+    if _under(here, base) or self_contained:
         return {
             "ok": False,
             "code": CODE_FAILED,
@@ -1060,6 +1471,7 @@ __all__ = [
     "executing",
     "follows",
     "foreign_owners",
+    "gc_generations",
     "harden",
     "install",
     "interpreter_is_private",

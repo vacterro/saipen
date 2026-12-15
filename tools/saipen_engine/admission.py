@@ -860,7 +860,7 @@ def protocol_snapshot(
     empty_todo = not any(
         ticket.get("section") == "## TODO" for ticket in board["tickets"].values()
     )
-    brake = binding_brake(state, empty_todo=empty_todo)
+    brake = binding_brake(state, empty_todo=empty_todo, root=root)
     if brake is not None:
         # T-1377: measured live -- a session was refused WAIT_BLOCKED twice with
         # "the saipen guard refused tool 'bash'; the host tool did not execute"
@@ -1485,6 +1485,26 @@ def evaluate_admission(
                 )
 
     canonical_targets = [canonical for _cls, canonical in resolved]
+
+    if effect == "mutating":
+        from .protected_root import check as hold_check
+
+        held = hold_check(root, canonical_targets, effect=effect)
+        if held["verdict"] != "ALLOW":
+            return result(
+                ok=False,
+                code=held["code"],
+                admitted=False,
+                project_root=str(root),
+                target=canonical_targets[0] if canonical_targets else None,
+                targets=canonical_targets,
+                action=action_name,
+                effect=effect,
+                protected=True,
+                hold=held,
+                provenance=root_res.provenance,
+                detail=held["detail"],
+            )
 
     if effect == "read":
         if any(cls == "protected" for cls, _c in resolved):

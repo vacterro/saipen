@@ -28,9 +28,11 @@ from __future__ import annotations
 import os
 import contextlib
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -91,6 +93,11 @@ FORBID_HOST_SPAWN = "SAIPEN_FORBID_HOST_SPAWN"
 #: test tree. Pointed at a path that does not exist, every fixture finds no
 #: machine runtime unless it builds one and names it.
 MACHINE_ROOT = "SAIPEN_MACHINE_ROOT"
+
+#: T-2271. The session switch for the goal safety valve. The harness pins it
+#: armed (see `isolate_host_session`) because the historical valve fixtures test
+#: the armed contract, while the shipped registry default is off.
+GOAL_BUDGET_ENV = "SAIPEN_GOAL_BUDGET"
 
 
 def no_machine_runtime() -> str:
@@ -232,6 +239,26 @@ def isolated_authority_runtime() -> Path:
     return root
 
 
+def arm_goal_budget() -> None:
+    """T-2271: pin the goal safety valve ARMED for this test module.
+
+    The shipped registry default is off; a module whose fixtures assert the
+    historical valve contract (ceilings, operator carrier, reauth refusal) must
+    say so explicitly instead of inheriting whichever default ships. Undone by
+    a module cleanup, so no other module sees it.
+    """
+    previous = os.environ.get(GOAL_BUDGET_ENV)
+
+    def restore() -> None:
+        if previous is None:
+            os.environ.pop(GOAL_BUDGET_ENV, None)
+        else:
+            os.environ[GOAL_BUDGET_ENV] = previous
+
+    os.environ[GOAL_BUDGET_ENV] = "on"
+    unittest.addModuleCleanup(restore)
+
+
 def isolate_host_session() -> dict[str, str]:
     """Remove host-session carriers now; restore them when the module ends.
 
@@ -262,6 +289,14 @@ def isolate_host_session() -> dict[str, str]:
     os.environ[FORBID_HOST_SPAWN] = "1"
     os.environ[MACHINE_ROOT] = no_machine_runtime()
     os.environ[FORBID_PROJECT_WRITE] = REPOSITORY_ROOT
+    # T-2271: the goal safety valve ships OFF (REGISTRY
+    # goal_authority.enforcement). The historical valve fixtures in this suite
+    # test the ARMED contract -- ceilings, operator carriers, reauth refusals --
+    # so the test session pins the switch armed. The module that owns the
+    # switch (test_t2271_goal_budget_toggle) overrides it back per test.
+    if record.depth == 1:
+        record.previous_budget = os.environ.get(GOAL_BUDGET_ENV)
+    os.environ[GOAL_BUDGET_ENV] = "on"
     # T-1624: the operator's live authority service is host-session state too.
     isolate_authority_endpoint()
 
@@ -296,10 +331,16 @@ def isolate_host_session() -> dict[str, str]:
             os.environ.pop(FORBID_PROJECT_WRITE, None)
         else:
             os.environ[FORBID_PROJECT_WRITE] = previous_project_write
+        previous_budget = getattr(record, "previous_budget", None)
+        if previous_budget is None:
+            os.environ.pop(GOAL_BUDGET_ENV, None)
+        else:
+            os.environ[GOAL_BUDGET_ENV] = previous_budget
         record.removed = {}
         record.previous_interlock = None
         record.previous_machine_root = None
         record.previous_project_write = None
+        record.previous_budget = None
 
     unittest.addModuleCleanup(restore)
     return dict(record.removed)
@@ -355,6 +396,56 @@ def retained_fixtures() -> list:
     return record.fixtures
 
 
+def force_rmtree(path: Path | str) -> None:
+    """Remove a directory tree including Windows read-only `.git/objects` files (T-2198).
+
+    Plain ``shutil.rmtree(path, ignore_errors=True)`` silently fails on every
+    read-only file on Windows (Git sets the read-only attribute on loose
+    objects and packfiles), leaking hundreds of megabytes into ``TEMP`` across
+    repeated ``core_unit`` runs until the temp volume hits ``ENOSPC``. Clearing
+    the write bit and retrying removes the entire tree cleanly while still
+    tolerating transient external handle contention.
+    """
+    target = Path(path)
+    if not target.exists():
+        return
+
+    def _on_error(func, failed_path, _exc):
+        with contextlib.suppress(OSError):
+            os.chmod(failed_path, stat.S_IWRITE | stat.S_IREAD)
+        parent = os.path.dirname(failed_path)
+        if parent:
+            with contextlib.suppress(OSError):
+                os.chmod(parent, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+        with contextlib.suppress(OSError):
+            func(failed_path)
+
+    # A disposable fixture with tens of thousands of files is common (the
+    # parity oracle copies a fully populated memory tree). `rd /s /q` removes
+    # such a tree several times faster than shutil on Windows; read-only files
+    # that stop it fall through to the retry loop below, which clears the bit.
+    if os.name == "nt" and sys.platform == "win32":
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["cmd", "/c", "rd", "/s", "/q", str(target)],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=600,
+                check=False,
+            )
+        if not target.exists():
+            return
+    for attempt in range(6):
+        if not target.exists():
+            return
+        with contextlib.suppress(OSError):
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(target, onexc=_on_error)
+            else:
+                shutil.rmtree(target, onerror=_on_error)
+        if not target.exists():
+            return
+        time.sleep(0.05 * (attempt + 1))
+
+
 def hermetic_env(base: dict[str, str] | None = None, **overrides: str | None) -> dict[str, str]:
     """A child-process environment with no host-session carrier.
 
@@ -372,11 +463,69 @@ def hermetic_env(base: dict[str, str] | None = None, **overrides: str | None) ->
     env[FORBID_HOST_SPAWN] = "1"
     env[MACHINE_ROOT] = no_machine_runtime()
     env[FORBID_PROJECT_WRITE] = REPOSITORY_ROOT
+    env["SAIPEN_SKIP_DEPENDENCY_MAINTENANCE"] = "1"
     for key, value in overrides.items():
         if value is None:
             env.pop(key, None)
         else:
             env[key] = value
+    return env
+
+
+def find_bash(which=None) -> str | None:
+    """Resolve a real POSIX bash executable without hitting the Windows WSL stub.
+
+    Managed Windows accounts (`SAIAG_*`) commonly have `C:\\Program Files\\Git\\cmd`
+    on `PATH` (for `git.exe`) without `Git\\bin` or `Git\\usr\\bin`. Calling bare
+    `"bash"` then either raises `FileNotFoundError: [WinError 2]` or invokes
+    `C:\\Windows\\System32\\bash.exe` (WSL stub). Check Git for Windows' standard
+    install locations and `git`'s sibling directories before falling back to
+    `PATH` while excluding `system32`.
+    """
+    resolver = shutil.which if which is None else which
+    if os.name == "nt":
+        candidates: list[Path] = []
+        for env_key in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+            root = os.environ.get(env_key)
+            if root:
+                candidates.append(Path(root) / "Git" / "usr" / "bin" / "bash.exe")
+                candidates.append(Path(root) / "Git" / "bin" / "bash.exe")
+        git_bin = resolver("git")
+        if git_bin:
+            git_root = Path(git_bin).resolve().parent.parent
+            candidates.append(git_root / "usr" / "bin" / "bash.exe")
+            candidates.append(git_root / "bin" / "bash.exe")
+        seen: set[str] = set()
+        for candidate in candidates:
+            key = os.path.normcase(str(candidate))
+            if key in seen:
+                continue
+            seen.add(key)
+            if candidate.is_file():
+                return str(candidate)
+    found = resolver("bash")
+    if found and (os.name != "nt" or "system32" not in str(found).lower()):
+        return str(found)
+    return None
+
+
+def bash_env(
+    bash: str,
+    base: dict[str, str] | None = None,
+    **overrides: str | None,
+) -> dict[str, str]:
+    """Build a `hermetic_env` whose `PATH` exposes Git Bash's POSIX tools on Windows."""
+    env = hermetic_env(base, **overrides)
+    if os.name != "nt":
+        return env
+    bindir = Path(bash).resolve().parent
+    for tools_dir in (bindir, bindir.parent / "usr" / "bin"):
+        if all((tools_dir / f"{name}.exe").is_file() for name in ("grep", "sed", "sort")):
+            current_path = env.get("PATH", "")
+            env["PATH"] = (
+                str(tools_dir) + (os.pathsep + current_path if current_path else "")
+            )
+            break
     return env
 
 

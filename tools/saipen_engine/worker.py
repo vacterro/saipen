@@ -220,6 +220,8 @@ OUTPUT_TAIL_BYTES = 64 * 1024
 _STOP_VERDICTS = frozenset(
     {
         supervisor.IDLE,
+        supervisor.INCOMPLETE_DISCOVERY,
+        supervisor.WAIT_EXTERNAL,
         supervisor.OPERATOR_ACTION_DUE,
         supervisor.NO_PROGRESS_LOOP,
         supervisor.AMBIGUOUS_AUTHORITY,
@@ -300,13 +302,18 @@ def failure_text(stdout: str, stderr: str = "") -> str:
     return "\n".join(kept)
 
 
+#: Bounded wait when reaping or terminating a fenced/timed-out generation (T-2200).
+KILL_TREE_TIMEOUT_S = 15.0
+
+
 def _kill_tree(proc) -> None:
     """Stop a generation AND every process it started.
 
     Agent hosts are usually shims (`opencode.cmd` -> node -> tool children).
     Killing only the shim leaves the real agent alive beside its replacement:
     two mutators for one epoch. Windows gets `taskkill /T`; POSIX kills the
-    process group the generation was started in.
+    process group the generation was started in. `taskkill` is bounded and
+    never allowed to abort before `proc.kill()` runs (T-2200).
     """
     import signal
     import subprocess
@@ -314,12 +321,14 @@ def _kill_tree(proc) -> None:
     if proc.poll() is not None:
         return
     if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=KILL_TREE_TIMEOUT_S,
+            )
     else:
         with contextlib.suppress(OSError):
             os.killpg(proc.pid, signal.SIGKILL)
@@ -440,7 +449,18 @@ def _run_generation(
                 _kill_tree(proc)
                 break
             time.sleep(min(0.2, max(0.01, heartbeat_every / 4)))
-        returncode = proc.wait()
+        if timed_out or fenced or bounded:
+            try:
+                returncode = proc.wait(timeout=KILL_TREE_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                _kill_tree(proc)
+                returncode = proc.poll()
+        else:
+            try:
+                returncode = proc.wait(timeout=KILL_TREE_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                _kill_tree(proc)
+                returncode = proc.poll()
         output = _tail(sink)
         errors = _tail(errsink)
     return {
@@ -600,11 +620,15 @@ def _supervise(
         )
         name = verdict["verdict"]
         if name in _STOP_VERDICTS:
+            # T-2040: operator_action carries ONLY verdicts that genuinely
+            # require a human. A stop like INCOMPLETE_DISCOVERY or WAIT_EXTERNAL
+            # names a runtime state; pasting its status command as an operator
+            # action invents a decision nobody owes.
             return report(
                 name,
                 verdict["reason"],
                 operator_action=verdict["next_command"]
-                if name != supervisor.IDLE
+                if verdict.get("requires_human")
                 else None,
             )
         if name == supervisor.AWAIT_WORKER:

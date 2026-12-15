@@ -30,6 +30,7 @@ if str(TOOLS) not in sys.path:
 
 import t1446_field_soak as soak  # noqa: E402
 from freshness import FreshnessError  # noqa: E402
+from test_hermetic_env import force_rmtree  # noqa: E402
 
 
 def _git(root: Path, *args: str) -> str:
@@ -42,7 +43,7 @@ def _git(root: Path, *args: str) -> str:
 class SoakSourceIdentityTests(unittest.TestCase):
     def setUp(self) -> None:
         base = Path(tempfile.mkdtemp(prefix="saipen-t1511-"))
-        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        self.addCleanup(force_rmtree, base)
         self.source = base / "source"
         (self.source / "tools").mkdir(parents=True)
         (self.source / ".saipen").mkdir()

@@ -141,7 +141,7 @@ class Harness:
     def await_ready(self, timeout: float = 15.0) -> None:
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if HB.health(self.runtime, timeout=0.5):
+            if HB.health(self.runtime, timeout=min(2.0, max(0.25, deadline - time.time()))):
                 return
             time.sleep(0.05)
         raise AssertionError("the broker never became reachable")
@@ -163,6 +163,7 @@ class Harness:
         model: object = "model-a",
         provider: object = "provider-a",
         project: object = None,
+        timeout: float = 15.0,
     ) -> dict:
         return HB.request(
             {
@@ -177,9 +178,10 @@ class Harness:
                 "event": event,
             },
             runtime=self.runtime,
+            timeout=timeout,
         )
 
-    def verify(self, capability: str, world: World, **overrides) -> dict:
+    def verify(self, capability: str, world: World, *, timeout: float = 15.0, **overrides) -> dict:
         fields = {
             "session": "session-1",
             "model": "model-a",
@@ -195,6 +197,7 @@ class Harness:
                 "capability": capability,
             },
             runtime=self.runtime,
+            timeout=timeout,
         )
 
 
@@ -761,6 +764,113 @@ class ClaudeHostPathTests(unittest.TestCase):
             deadline = time.time() + 12.0
             while time.time() < deadline and HB._pid_alive(int(pid)):
                 time.sleep(0.2)
+
+
+@unittest.skipUnless(WINDOWS, "Windows named-pipe read deadline semantics")
+class TransportDeadlineTests(unittest.TestCase):
+    def test_win_read_consumes_already_buffered_bytes_past_deadline_and_times_out_when_empty(self):
+        import ctypes
+
+        # Case 1: bytes are already buffered in the pipe when the thread resumes
+        # past its deadline -> must read them instead of raising a false timeout.
+        payload = b"ABCD"
+
+        def fake_peek(_handle, _buf, _sz, _read, avail_ptr, _left):
+            ctypes.cast(avail_ptr, ctypes.POINTER(ctypes.c_ulong))[0] = len(payload)
+            return 1
+
+        def fake_read(_handle, dst, count, read_ptr, _overlapped):
+            ctypes.memmove(dst, payload, count)
+            ctypes.cast(read_ptr, ctypes.POINTER(ctypes.c_ulong))[0] = count
+            return 1
+
+        fake_kernel = mock.Mock()
+        fake_kernel.PeekNamedPipe.side_effect = fake_peek
+        fake_kernel.ReadFile.side_effect = fake_read
+        with mock.patch.object(HT, "_KERNEL32", fake_kernel):
+            got = HT._win_read(1, len(payload), time.monotonic() - 1.0)
+        self.assertEqual(got, payload)
+
+        # Case 2: zero bytes available past deadline -> must still raise TransportError("timeout").
+        def fake_peek_empty(_handle, _buf, _sz, _read, avail_ptr, _left):
+            ctypes.cast(avail_ptr, ctypes.POINTER(ctypes.c_ulong))[0] = 0
+            return 1
+
+        fake_kernel_empty = mock.Mock()
+        fake_kernel_empty.PeekNamedPipe.side_effect = fake_peek_empty
+        with mock.patch.object(HT, "_KERNEL32", fake_kernel_empty):
+            with self.assertRaises(HT.TransportError) as ctx:
+                HT._win_read(1, 4, time.monotonic() - 1.0)
+        self.assertEqual(ctx.exception.kind, "timeout")
+
+
+class TrustedServiceEntriesTests(unittest.TestCase):
+    """NH-6: broker server authentication must trust multi-profile Claude homes
+    and registered machine runtimes without weakening authority checks."""
+
+    def test_trusts_sibling_claude_profile_without_trusting_ambient_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            profile_entry = (
+                fake_home / ".claude-account3" / "skills" / "saipen" / "tools" / HC.SERVICE_ENTRY
+            )
+            profile_entry.parent.mkdir(parents=True)
+            profile_entry.write_text("# service\n", encoding="utf-8")
+
+            evil_dir = Path(tmp) / "evil-claude-profile"
+            evil_entry = evil_dir / "skills" / "saipen" / "tools" / HC.SERVICE_ENTRY
+            evil_entry.parent.mkdir(parents=True)
+            evil_entry.write_text("# evil\n", encoding="utf-8")
+
+            with mock.patch.object(
+                Path, "home", return_value=fake_home
+            ), mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(evil_dir)}):
+                entries = HC.trusted_service_entries()
+
+            self.assertIn(HC._norm(profile_entry), entries)
+            self.assertNotIn(HC._norm(evil_entry), entries)
+
+    def test_trusts_registered_machine_runtime_and_rejects_escape_registration(self) -> None:
+        from saipen_engine import machine_runtime as MR
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mr_root = Path(tmp) / "machine-runtime"
+            gen_rel = "runtime/a9325baa87246e0a"
+            mr_entry = mr_root / gen_rel / "tools" / HC.SERVICE_ENTRY
+            mr_entry.parent.mkdir(parents=True)
+            mr_entry.write_text("# machine runtime service\n", encoding="utf-8")
+            (mr_root / MR.REGISTRATION).write_text(
+                json.dumps(
+                    {
+                        "kind": MR.KIND,
+                        "schema": MR.SCHEMA,
+                        "runtime": gen_rel,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(MR, "default_root", return_value=mr_root):
+                entries = HC.trusted_service_entries()
+            self.assertIn(HC._norm(mr_entry), entries)
+
+            # Invalid traversal path in registration.json must be rejected.
+            escape_entry = Path(tmp) / "escape" / "tools" / HC.SERVICE_ENTRY
+            escape_entry.parent.mkdir(parents=True)
+            escape_entry.write_text("# escape\n", encoding="utf-8")
+            (mr_root / MR.REGISTRATION).write_text(
+                json.dumps(
+                    {
+                        "kind": MR.KIND,
+                        "schema": MR.SCHEMA,
+                        "runtime": "../escape",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(MR, "default_root", return_value=mr_root):
+                entries_bad = HC.trusted_service_entries()
+            self.assertNotIn(HC._norm(escape_entry), entries_bad)
 
 
 if __name__ == "__main__":

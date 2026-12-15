@@ -98,6 +98,10 @@ def _records(root, since, diagnostics):
             if isinstance(identity, dict) and identity:
                 identity_bytes = json.dumps(identity, sort_keys=True).encode()
                 identity_hash = hashlib.sha256(identity_bytes).hexdigest()
+            recorded_environment = (
+                identity.get("environment_sha256") if isinstance(identity, dict) else None
+            )
+            recorded_python = identity.get("python") if isinstance(identity, dict) else None
             stages = data.get("timings_s") or data.get("timings") or {}
             modules = data.get("module_durations_s") or {}
             red, red_known = _reds(data)
@@ -110,6 +114,14 @@ def _records(root, since, diagnostics):
                 and isinstance(data.get("impact_selection"), dict) else "FOCUSED",
                 "day": at.date().isoformat(), "fingerprint": data.get("fingerprint"),
                 "identity": identity_hash, "duration_s": _number(data.get("duration_s")),
+                "environment_sha256": recorded_environment
+                if isinstance(recorded_environment, str) and recorded_environment else None,
+                "python_version": recorded_python.get("version")
+                if isinstance(recorded_python, dict)
+                and isinstance(recorded_python.get("version"), str) else None,
+                "python_prefix": recorded_python.get("prefix")
+                if isinstance(recorded_python, dict)
+                and isinstance(recorded_python.get("prefix"), str) else None,
                 "recorded_verdict": data.get("verdict"), "red": red,
                 "red_inventory_known": red_known,
                 "module_process_s": _sum(_number(value) for value in modules.values())
@@ -144,6 +156,9 @@ def _summary(rows):
     stage_names = sorted({key for row in rows for key in row["stages"]})
     red = sorted({name for row in rows for name in row["red"]})
     red_samples = sum(row["red_inventory_known"] for row in rows)
+    environments = Counter(row["environment_sha256"] for row in rows
+                           if row["environment_sha256"])
+    runtimes = Counter(row["python_version"] for row in rows if row["python_version"])
     return {
         "records": len(rows), "duration_samples": len(durations),
         "summed_record_wall_s": _sum(durations),
@@ -155,6 +170,12 @@ def _summary(rows):
                            for key in stage_names},
         "stage_samples": {key: sum(row["stages"].get(key) is not None for row in rows)
                           for key in stage_names},
+        # Identity fields come from each RECORD's verification_identity, never
+        # from the process generating this report: a cost analysis that hashes
+        # the live parent environment reports launch-side values that no
+        # record contains (T-2212's 9e1526/5feb34/4e98 disagreement).
+        "environment_identities": dict(sorted(environments.items())),
+        "python_versions": dict(sorted(runtimes.items())),
         "recorded_verdicts": dict(Counter(str(row["recorded_verdict"]) for row in rows)),
         "recorded_red_ids": red if red or red_samples else None,
         "red_inventory_records": red_samples,

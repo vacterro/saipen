@@ -166,6 +166,29 @@ class SurfacesAgreeTests(unittest.TestCase):
         self.assertNotIn("PHASE BUILD T-9000", text)
         self.assertEqual(response_surface.response_errors(text, operator_due=True), [])
 
+    def test_a_red_conformance_gate_is_named_instead_of_a_recovery_refusal(self):
+        """T-2278 audit (SRC-460 R017): a clean recovery is never blamed.
+
+        The audit saw `BLOCKER: VALIDATION_FAILED -- recovery refuses the
+        continuation` while recovery was CLEAN and the conformance gate was
+        red for a source-freshness reason. The refusal must name the gate that
+        actually refuses, using the status evidence it already carries.
+        """
+        root = project()
+        base = status(root)
+        failed = dict(base)
+        failed["conformance_status"] = {
+            "status": "STALE_FAIL",
+            "stale_reason": "source-identity-unavailable",
+            "reason": "source freshness computation BLOCKED -- path refused",
+        }
+        failed["automation"] = dict(base["automation"], reconcile_code="VALIDATION_FAILED")
+        blocker = response_surface.canonical_facts(root, status=failed)["blocker"]
+        self.assertIn("VALIDATION_FAILED -- conformance STALE_FAIL", blocker)
+        self.assertIn("source freshness computation BLOCKED", blocker)
+        self.assertNotIn("recovery", blocker.lower())
+        self.assertIn("saipen status --json", blocker)
+
     def test_the_question_gate_admits_that_decision_and_nothing_else(self):
         root = project()
         current = status(root)
@@ -228,6 +251,16 @@ class BoundaryTests(unittest.TestCase):
             gated, gated["action"] or "", gated["reason"]
         )
         self.assertEqual((disposition, reason), (automation.BLOCKED, "reconcile-refused"))
+
+    def test_goal_blocked_never_advertises_a_synthetic_continue(self):
+        """T-2278 audit: the transport agrees with continuation_assessment."""
+        route = {"ok": True, "action": "saipen status", "reason": "goal-blocked"}
+        disposition, reason = automation._routing_disposition(
+            route, route["action"], route["reason"]
+        )
+        self.assertEqual(
+            (disposition, reason), (automation.WAIT_EXTERNAL, "goal-blocked")
+        )
 
     def test_a_route_that_already_refuses_keeps_its_refusal(self):
         refused = {"ok": False, "action": "saipen recover", "reason": "recovery-pending"}

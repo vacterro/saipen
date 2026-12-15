@@ -84,6 +84,22 @@ def load(root: Path) -> dict | None:
     return data
 
 
+def _shipped_surface_checker(shipped):
+    """Return a prefix-boundary membership test over normalized relative paths.
+
+    Scanning every shipped root for each changed file is O(changes x roots).
+    Walk only the path's own ancestors: the contract still matches a shipped
+    root exactly or at a ``/`` boundary, never as a mere string prefix.
+    """
+    roots = {str(path).rstrip("/") for path in shipped}
+
+    def inside(relative: str) -> bool:
+        parts = str(relative).split("/")
+        return any("/".join(parts[:end]) in roots for end in range(1, len(parts) + 1))
+
+    return inside
+
+
 def files(root: Path) -> dict[str, str]:
     result = {}
     for path in root.rglob("*"):
@@ -121,10 +137,7 @@ def record(stage: Path, destination: Path) -> None:
             if isinstance(src, str) and src:
                 shipped.add(src.rstrip("/"))
 
-        def inside_shipped_surface(relative: str) -> bool:
-            return any(
-                relative == path or relative.startswith(path + "/") for path in shipped
-            )
+        inside_shipped_surface = _shipped_surface_checker(shipped)
 
         for relative, checksum in existing.items():
             if relative == PROVENANCE:

@@ -151,7 +151,7 @@ class BoundedContinuationTests(unittest.TestCase):
                 mock.patch.object(CLI, "_route_once", return_value=reverify_route()), \
                 redirect_stdout(output):
             rc = CLI._next_action(
-                Path("unused"), True, fallthrough_to_improve=True
+                Path("unused"), True, fallthrough_to_improve=True, host_bounded=True
             )
         self.assertEqual(rc, 1)
         result = json.loads(output.getvalue())

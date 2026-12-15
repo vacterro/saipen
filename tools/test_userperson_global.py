@@ -31,6 +31,11 @@ class GlobalUserpersonTests(unittest.TestCase):
         self.base = Path(self.temp.name)
         self.project = self.base / "project"
         (self.project / ".saipen").mkdir(parents=True)
+        from saipen_engine.paths import identity_file_content, new_project_lineage
+
+        (self.project / ".saipen" / "IDENTITY.md").write_text(
+            identity_file_content(new_project_lineage()), encoding="utf-8"
+        )
         self.config = self.base / "config"
         self.context_project = self.base / "context-project"
         shutil.copytree(

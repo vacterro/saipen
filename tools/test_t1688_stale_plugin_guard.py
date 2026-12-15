@@ -280,13 +280,12 @@ class StalePluginGuardTests(unittest.TestCase):
         self.assertIn("SAIPEN_GUARD_EVENT_OVERFLOW", record["message"])
         self.assertFalse(self.targets["stale-oversize"].exists())
 
-    def test_strict_refuses_the_replaced_plugin_before_any_round_trip(self):
-        record = self.results["protected-strict"]
-        self.assertEqual(record["outcome"], "blocked", record)
-        self.assertIn(
-            "SAIPEN_GUARD_REFUSAL: PLUGIN_RESTART_REQUIRED: UNVERIFIED STRICT", record["message"]
-        )
-        self.assertIn("next: restart the host application", record["message"])
+    def test_strict_stale_plugin_preserves_the_real_guard_refusal(self):
+        self.blocked("protected-strict", "PROTECTED_CANONICAL_NAMESPACE")
+        marker = self.marker("protected-strict")
+        self.assertEqual(marker["policy"], "STRICT")
+        self.assertEqual(marker["decision"], "ALLOW_DEGRADED")
+        self.assertEqual(marker["operator_action"], "restart the host application")
         self.assertEqual(
             (self.project / ".saipen/STATE.md").read_bytes(), self.canonical["STATE.md"]
         )

@@ -422,7 +422,9 @@ class TargetBFailClosedTests(unittest.TestCase):
         self.assertEqual(report["classification"], CLASS_BLOCKED)
         self.assertTrue(report["read_only"])
         self.assertTrue(report["operator_decision_available"])
-        self.assertEqual(report["diagnosis"], "READ_ONLY_DIAGNOSIS_ONLY")
+        # T-2280 / SAIHANDOFF V F01: the scoped administrative diagnosis.
+        self.assertEqual(report["diagnosis"], "ADMINISTRATIVE_RECOVERY_REQUIRED")
+        self.assertFalse(report["read_only_diagnosis_only"])
         result = prepare(root, **_kwargs(root))
         self.assertEqual(result["code"], CLASS_BLOCKED)
         self.assertFalse(result["ok"])

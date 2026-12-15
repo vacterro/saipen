@@ -13,7 +13,14 @@ if str(TOOLS) not in sys.path:
 
 from saipen_engine import automation, board, codec, goal_authority, state as state_module  # noqa: E402
 from test_t1363_zero_manual_entry import cli, project  # noqa: E402
+from test_hermetic_env import arm_goal_budget  # noqa: E402
 
+
+
+def setUpModule() -> None:
+    # T-2271: this module's fixtures assert the ARMED goal-valve contract, while
+    # the shipped registry default is off; pin the session switch for the module.
+    arm_goal_budget()
 
 class ValveGuidanceTests(unittest.TestCase):
     def bounded_project(self, tickets=20):

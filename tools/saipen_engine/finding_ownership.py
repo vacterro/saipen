@@ -51,6 +51,7 @@ EXTERNAL_ROUTE = "saipen ticket block <T-###> \"BLOCKED_EXTERNAL: <owner> owes <
 _RULE_OWNERS: dict[str, str] = {
     # -- intake/source carriers: this protocol owns the archive and ledger.
     "source_receipt_active_invalid": "ENGINE_INTERNAL",
+    "source_receipt_missing_contract": "ENGINE_INTERNAL",
     "source_receipt_clause_drift": "ENGINE_INTERNAL",
     "source_receipt_orphan": "ENGINE_INTERNAL",
     "source_receipt_closed_archive_invalid": "ENGINE_INTERNAL",

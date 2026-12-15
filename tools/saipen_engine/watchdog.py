@@ -155,7 +155,7 @@ def can_continue_claim(root: Path | str, ticket: dict, session_id: str | None = 
         or state.get("task") != ticket.get("id")
         or state.get("phase") not in ("SCOUT", "BUILD", "VERIFY", "REVIEW", "SHIP")
         or state.get("mode") == "read-only"
-        or binding_brake(state) is not None
+        or binding_brake(state, root=root) is not None
     ):
         return False
     old = str(fields.get("claim_generation", ""))

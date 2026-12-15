@@ -32,6 +32,7 @@ THREE distinct identities, never conflated (T-1003 carrier-loss / T-1318):
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import stat
@@ -236,6 +237,46 @@ def prove_owned_regular(path: Path, *, kind: str = "path") -> os.stat_result:
     return st
 
 
+def _win_long_path(path: Path) -> Path:
+    """Expand Windows 8.3 short components (e.g. PROGRA~3) without following links.
+
+    Walks up to the deepest existing ancestor so not-yet-created leaf paths
+    still normalize their existing prefix identically to `ownership_root`.
+    """
+    if os.name != "nt":
+        return path
+    text = os.fspath(path)
+    if "~" not in text:
+        return path
+    try:
+        import ctypes
+
+        tail: list[str] = []
+        probe = path
+        while not probe.exists():
+            parent = probe.parent
+            if parent == probe:
+                return path
+            tail.append(probe.name)
+            probe = parent
+        probe_text = os.fspath(probe)
+        if "~" not in probe_text:
+            return path
+        buf = ctypes.create_unicode_buffer(max(len(probe_text) + 260, 1024))
+        n = ctypes.windll.kernel32.GetLongPathNameW(probe_text, buf, len(buf))
+        if n > len(buf):
+            buf = ctypes.create_unicode_buffer(n + 1)
+            n = ctypes.windll.kernel32.GetLongPathNameW(probe_text, buf, len(buf))
+        if n > 0:
+            expanded = Path(buf.value)
+            for part in reversed(tail):
+                expanded = expanded / part
+            return expanded
+    except Exception:
+        pass
+    return path
+
+
 def prove_owned_dir_chain(
     dir_path: Path,
     *,
@@ -249,9 +290,9 @@ def prove_owned_dir_chain(
     ancestor. Absent leaf components are permitted (they are created later by
     the caller under proven ancestors).
     """
-    absolute = Path(os.path.abspath(dir_path))
+    absolute = _win_long_path(Path(os.path.abspath(dir_path)))
     if ownership_root is not None:
-        owner = Path(os.path.abspath(ownership_root))
+        owner = _win_long_path(Path(os.path.abspath(ownership_root)))
         if absolute != owner and not absolute.is_relative_to(owner):
             raise ValueError(f"{kind} {absolute} escapes ownership root {owner}")
         chain = [owner]
@@ -499,14 +540,80 @@ def safe_unlink_owned(
     return True
 
 
+_SAFE_READONLY_GIT_VERBS = frozenset(
+    {"rev-parse", "status", "ls-files", "diff", "ls-tree", "cat-file", "log", "show-ref"}
+)
+
+
+_DUBIOUS_OWNERSHIP_SAFE_DIRS: dict[str, str] = {}
+
+
+def _scoped_safe_directory(root: Path) -> str | None:
+    """Exact POSIX path for a bound SAIPEN project root; never '*'."""
+    try:
+        resolved = root.resolve()
+    except OSError:
+        return None
+    if not (resolved / SAIPEN_DIR).is_dir():
+        return None
+    return os.fspath(resolved).replace("\\", "/")
+
+
+def _known_safe_directory(root: Path) -> str | None:
+    try:
+        key = os.path.normcase(os.fspath(root.resolve()))
+    except OSError:
+        key = os.path.normcase(os.fspath(root))
+    return _DUBIOUS_OWNERSHIP_SAFE_DIRS.get(key)
+
+
+def _remember_safe_directory(root: Path, safe_dir: str) -> None:
+    try:
+        key = os.path.normcase(os.fspath(root.resolve()))
+    except OSError:
+        key = os.path.normcase(os.fspath(root))
+    _DUBIOUS_OWNERSHIP_SAFE_DIRS[key] = safe_dir
+
+
 def _git_from(cwd: str | Path, *args: str) -> tuple[int, str]:
     """Run git in `cwd`. Never raises: this runs from pre-commit hooks and in
     directories that are not repositories at all."""
+    cwd_path = Path(cwd)
+    is_safe_verb = bool(args and args[0] in _SAFE_READONLY_GIT_VERBS)
     try:
+        known = _known_safe_directory(cwd_path) if is_safe_verb else None
+        if known is not None:
+            result = subprocess.run(
+                ["git", "-c", f"safe.directory={known}", *args],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15.0,
+                check=False,
+            )
+            return result.returncode, result.stdout.strip()
         result = subprocess.run(
             ["git", *args], cwd=str(cwd), capture_output=True, text=True,
-                encoding="utf-8", check=False
+                encoding="utf-8", timeout=15.0, check=False
         )
+        if (
+            result.returncode != 0
+            and is_safe_verb
+            and "dubious ownership" in (result.stderr or "").lower()
+        ):
+            safe_dir = _scoped_safe_directory(cwd_path)
+            if safe_dir:
+                _remember_safe_directory(cwd_path, safe_dir)
+                result = subprocess.run(
+                    ["git", "-c", f"safe.directory={safe_dir}", *args],
+                    cwd=str(cwd),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=15.0,
+                    check=False,
+                )
     except (OSError, subprocess.SubprocessError):
         return 1, ""
     return result.returncode, result.stdout.strip()
@@ -524,6 +631,21 @@ def is_git_project_root(root: Path) -> bool:
         except OSError:
             return False
     return False
+
+
+def git_worktree_root(start: Path | str) -> Path | None:
+    """The active Git worktree root for ``start``, or None outside a worktree.
+
+    T-2378: INIT uses this so a fresh project is materialized at the repository
+    root, never in the subdirectory an agent happened to run from.
+    """
+    rc, top_text = _git_from(Path(start), "rev-parse", "--show-toplevel")
+    if rc == 0 and top_text:
+        try:
+            return Path(top_text).resolve()
+        except OSError:
+            return None
+    return None
 
 
 def _refused_to_this_account(root: Path) -> bool:
@@ -546,6 +668,34 @@ def _not_granted(root: Path, named: str) -> str:
     return (
         f"{named} is a project this account may not read (access denied): {root}; "
         "it needs a grant to this account, not a repair"
+    )
+
+
+def _identity_denied_to_this_account(root: Path) -> bool:
+    """True when `.saipen/IDENTITY.md` exists for someone and this account may
+    not read it (T-2292 / Wave D).
+
+    The owner of a denied tree keeps implicit attribute rights, so `stat`
+    probes succeed and only the OPEN refuses -- the same split
+    `persisted_home_access` closes for homes. A readable-but-malformed
+    identity returns False: that is genuinely an invalid binding, not a
+    grant question.
+    """
+    path = root / SAIPEN_DIR / IDENTITY_NAME
+    try:
+        with open(path, "rb"):
+            return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _identity_denied(root: Path, named: str) -> PermissionError:
+    return PermissionError(
+        errno.EACCES,
+        f"{named} names a project this account may not read: {root}",
+        str(root / SAIPEN_DIR / IDENTITY_NAME),
     )
 
 
@@ -575,6 +725,15 @@ def _valid_saipen_dir(root: Path) -> bool:
         st = saipen.lstat()
         if getattr(st, "st_file_attributes", 0) & 0x400:
             return False
+        # T-2378: a `.saipen/` that carries no top-level project file at all
+        # (only runtime directories such as intake/, locks/, evidence/) is a
+        # runtime namespace, never a project. A nested one must not shadow the
+        # ancestor project that actually governs the worktree. Any top-level
+        # file is a project/fixture marker; several fixtures carry only the
+        # file they exercise (policy.json, BOARD.md, campaign/).
+        with os.scandir(saipen) as entries:
+            if not any(entry.is_file() for entry in entries):
+                return False
     except (FileNotFoundError, NotADirectoryError):
         return False
     return True
@@ -922,6 +1081,15 @@ def _resolve_project_root(
             )
         lineage = project_lineage_identity(candidate)
         if not lineage:
+            # T-2292 / SAIHANDOFF IX Wave D: the owner's implicit attribute
+            # rights pass every stat probe, so a carrier project this account
+            # may not READ resolves as a directory and fails only at the
+            # IDENTITY.md read -- which `project_lineage_identity` flattens
+            # into None. A refusal is not an invalid binding: raising it lets
+            # the resolver's ONE OSError handler answer the structured
+            # runtime-unavailable refusal instead (T-1647).
+            if _identity_denied_to_this_account(candidate):
+                raise _identity_denied(candidate, ENV_PROJECT_ROOT)
             return ResolvedProjectRoot(
                 None,
                 f"{ENV_PROJECT_ROOT} has missing or invalid .saipen/IDENTITY.md: {candidate}",
@@ -996,6 +1164,26 @@ def _resolve_project_root(
                         lineage=lineage,
                     )
                 return ResolvedProjectRoot(root, source, lineage=lineage)
+        # T-2378: an active worktree with no valid project (only a nested
+        # runtime `.saipen/` with evidence/locks and no STATE.md) must not hide
+        # the ancestor project that governs this workspace. The empty nested
+        # namespace is not a project; the nearest ancestor with a real
+        # STATE.md wins before any refusal, and the nested directory is never
+        # adopted or initialized.
+        ancestor = _nearest_checkpoint_root(start)
+        if ancestor is not None and not any(
+            _same_path(ancestor, candidate_root) for candidate_root, _ in candidates
+        ):
+            lineage = project_lineage_identity(ancestor)
+            if expected_lineage is not None and lineage != expected_lineage:
+                return ResolvedProjectRoot(
+                    None,
+                    f"resolved ancestor root lineage {lineage!r} does not match "
+                    f"expected {expected_lineage!r}: {ancestor}",
+                    code="PROJECT_LINEAGE_MISMATCH",
+                    lineage=lineage,
+                )
+            return ResolvedProjectRoot(ancestor, PROVENANCE_ANCESTOR, lineage=lineage)
         return ResolvedProjectRoot(
             None,
             f"cwd belongs to Git worktree {worktree_root} but its "

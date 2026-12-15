@@ -57,7 +57,12 @@ class QuestionAuthorityTests(unittest.TestCase):
         self.root = Path(self.temporary.name) / "project"
         memory = self.root / ".saipen"
         memory.mkdir(parents=True)
-        state = _seat(build_state(task="T-1624"), agent="test-agent", last_event=100)
+        state = _seat(
+            build_state(task="T-1624"),
+            agent="test-agent",
+            last_event=100,
+            saipen_home=f'"{ROOT.as_posix()}"',
+        )
         (memory / "STATE.md").write_text(state, encoding="utf-8")
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         board = BUILD_BOARD.replace("T-1618", "T-1624").replace("owner: test", "owner: test-agent")

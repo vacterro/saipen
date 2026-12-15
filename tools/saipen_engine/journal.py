@@ -490,6 +490,9 @@ OP_CLASSES: dict[str, frozenset[int]] = {
             "resolve-external-",
             "retire-",
             "retire-source-",
+            "source-body-lost-",
+            "source-work-lost-",
+            "source-decompose-",
             "seal-log-",
             "supersede-",
             "ticket-reasoning-",
@@ -499,7 +502,9 @@ OP_CLASSES: dict[str, frozenset[int]] = {
             # reconcile.py, release.py, plan.py (`build_plan` default name)
             "duplicate-id-",
             "release-",
+            "source.disposition_set-",
             "source.requirement_add-",
+            "source.contract_head_repair-",
             "source-reindex-",
             # improve.py (`_journaled_write` kinds, admit, rebind), userperson.py
             "cycle-",
@@ -1716,8 +1721,9 @@ def recovery_preflight(project_root: Path | str, exclude_op_id: str | None = Non
                 f"corrupt journal evidence {corrupt_id} "
                 "blocks new mutation: "
                 f"{corrupt[0].get('detail', '')} -- the receipt's own status is "
-                "unreadable, so no command can prove what it applied. Look with "
-                f"`saipen recover inspect {corrupt_id}`; the receipt is "
+                "unreadable, so no command can prove what it applied. It blocks "
+                "new canonical writes only; read-only commands still work. "
+                f"Look with `saipen recover inspect {corrupt_id}`; the receipt is "
                 f".saipen/recovery/ops/{corrupt_id} and settling it is an "
                 "operator decision (OPERATOR_DECISION_REQUIRED)"
             ),
@@ -3405,6 +3411,44 @@ def _recover_locked(root: Path, op_id: str) -> dict:
         }
     record = decoded["record"]
 
+    # SAIHANDOFF AGENT_DRIFT / T-2040: a recovery replays a plan whose authority
+    # was proved BEFORE it was staged. A maintenance admission is backed by a
+    # native operator origin the broker can REVOKE in that window, and the
+    # revocation is not a file byte any precondition could notice. Re-prove the
+    # grant before replaying a maintenance-only unblock; a revoked grant leaves
+    # the operation pending and preserves every canonical byte.
+    metadata = record.get("receipt_metadata")
+    maintenance_recovery = (
+        metadata.get("maintenance_recovery")
+        if isinstance(metadata, dict)
+        else None
+    )
+    if isinstance(maintenance_recovery, dict):
+        try:
+            from .replenishment import maintenance_authority
+
+            authority = maintenance_authority(root)
+            expected_digest = maintenance_recovery.get("policy_digest")
+            live_digest = authority.get("policy_digest")
+            authorized = bool(authority.get("authorized")) and (
+                expected_digest is None or live_digest == expected_digest
+            )
+        except Exception:  # noqa: BLE001 - fail closed, never invent authority
+            authorized = False
+        if not authorized:
+            return {
+                "ok": False,
+                "code": "AUTHORITY_REQUIRED",
+                "op_id": op_id,
+                "recovery_required": True,
+                "detail": (
+                    "the standing maintenance grant backing this recovery is no "
+                    "longer valid (revoked, replaced or drifted); re-authorize the "
+                    "goal before replaying the unblock"
+                ),
+                "canonical_next_command": "saipen status",
+            }
+
     # Owned-target guard BEFORE any dispatch: a crafted journal whose target
     # paths escape the project must refuse with ZERO writes/deletes -- the
     # journal bytes come from disk and are not trusted (T-1003 operational
@@ -4001,6 +4045,7 @@ def verify_sub_collect(root, targets, receipt_metadata=None) -> list[str]:
             LAST_COLLECT_RE,
             MANIFEST_REL,
             SUBS_REL,
+            _independent_core_review,
             package_identity,
             parse_manifest_file,
             parse_outbox,
@@ -4019,7 +4064,7 @@ def verify_sub_collect(root, targets, receipt_metadata=None) -> list[str]:
         # A package may legitimately read 'reviewed' only when a COMMITTED
         # sub_disposition receipt binds its identity -- intake itself must
         # never have flipped it (INTAKE != REVIEW, Wave 2 item 4).
-        disposed = set()
+        disposed = {}
         # W2-002: scan BOTH recovery/ops and recovery/settled through the ONE
         # canonical semantic snapshot, not ops alone -- a committed sub_disposition
         # receipt moved to settled by _settle_journal must still be recognized.
@@ -4038,8 +4083,12 @@ def verify_sub_collect(root, targets, receipt_metadata=None) -> list[str]:
                 continue
             if record.get("status") != "COMMITTED":
                 continue
-            if meta.get("package_identity"):
-                disposed.add(meta["package_identity"])
+            owned = {target.get("path") for target in record.get("targets", ())
+                     if target.get("applied") is True}
+            expected_outbox = f"{SUBS_REL}/{meta.get('producer')}/kitchen/OUTBOX.md"
+            if isinstance(meta.get("package_identity"), str) and {
+                    ".saipen/LOG.md", ".saipen/STATE.md", expected_outbox}.issubset(owned):
+                disposed.setdefault(meta["package_identity"], []).append(meta)
         # TARGETED SCOPE (audit, live repro): a targeted `sub collect <name>`
         # must verify only the producers THIS op actually collected. The
         # manifest's OTHER entries may legitimately carry stale
@@ -4090,46 +4139,90 @@ def verify_sub_collect(root, targets, receipt_metadata=None) -> list[str]:
                 errors.append(
                     f"{entry.name}: last_collect identity matches {len(matches)} OUTBOX packages"
                 )
-            elif matches[0].status == "reviewed" and expected_identity not in disposed:
-                errors.append(
-                    f"{entry.name}/{matches[0].package_id}: intake must NOT "
-                    "mark the package reviewed (INTAKE != REVIEW); a "
-                    "reviewed claim is a Core disposition, applied only by "
-                    "sub_disposition after the linked ticket is terminal"
-                )
+            elif matches[0].status == "reviewed":
+                qualified = False
+                from .subs import _package_review_bindings, _terminal_tickets
+
+                for meta in disposed.get(expected_identity, ()):
+                    ticket, collect_op = meta.get("ticket_id"), meta.get("collect_op")
+                    if not isinstance(ticket, str) or not isinstance(collect_op, str):
+                        continue
+                    bindings = _package_review_bindings(matches[0], collect_op)
+                    if any(meta.get(key) != value for key, value in bindings.items()):
+                        continue
+                    if not _terminal_tickets(root, (ticket,)).get(ticket):
+                        continue
+                    proof, _problem = _independent_core_review(root, matches[0], ticket, collect_op, tuple(records))
+                    if (proof is not None and proof["review_event"] == meta.get("review_event")
+                            and all(meta.get(key) == proof[key]
+                                    for key in ("record", "record_sha256") if key in meta)):
+                        qualified = True
+                        break
+                if not qualified:
+                    errors.append(
+                        f"{entry.name}/{matches[0].package_id}: intake must NOT mark the package reviewed "
+                        "(INTAKE != REVIEW); exact terminal independent Core review proof required"
+                    )
     except Exception as exc:
         errors.append(f"sub collect verification failed: {exc}")
     return errors
 
 
 def verify_sub_disposition(root, targets, receipt_metadata=None) -> list[str]:
-    """Core-fast plus target-aware disposition postconditions (Wave 2 items
-    4/13): the target OUTBOX package must actually be 'reviewed' now, and the
-    Core LOG/STATE provenance must exist."""
+    """Exact owned reviewed package, terminal ticket, durable independent review."""
     from . import fast_check
 
     errors = list(fast_check.validate_project(root))
     try:
-        from .subs import SUBS_REL, parse_outbox
+        from .subs import (
+            SUBS_REL, _independent_core_review, _iter_operation_records,
+            _package_review_bindings, _terminal_tickets, parse_outbox,
+        )
+        from .paths import prove_owned_dir_chain, prove_owned_regular, read_bound_regular_bytes
+        from .safeid import validate_safe_id
 
-        target_paths = {target.get("path", "") for target in targets or []}
-        if ".saipen/LOG.md" not in target_paths or ".saipen/STATE.md" not in target_paths:
-            errors.append("sub_disposition did not own Core LOG/STATE provenance")
-        prefix = SUBS_REL + "/"
-        for rel in sorted(
-            path
-            for path in target_paths
-            if path.startswith(prefix) and path.endswith("/kitchen/OUTBOX.md")
-        ):
-            producer = rel[len(prefix) :].split("/", 1)[0]
-            path = root / rel
-            if not path.is_file():
-                errors.append(f"{rel}: disposition OUTBOX missing")
-                continue
-            model = parse_outbox(path.read_text(encoding="utf-8-sig"), producer)
-            errors.extend(f"{rel}: {error}" for error in model.errors)
-            if not any(package.status == "reviewed" for package in model.packages):
-                errors.append(f"{producer}: disposition did not mark any package reviewed")
+        meta = receipt_metadata or {}
+        required = ("producer", "package", "package_identity", "ticket_id", "source_head",
+                    "source_tree_fingerprint", "role_revision", "collect_op", "review_event")
+        missing = [key for key in required if not isinstance(meta.get(key), str) or not meta[key]]
+        if missing:
+            return [*errors, "sub_disposition missing exact proof metadata: " + ", ".join(missing)]
+        producer = validate_safe_id(meta["producer"], kind="subSaipen name")
+        rel = f"{SUBS_REL}/{producer}/kitchen/OUTBOX.md"
+        paths = [target.get("path", "") for target in targets or []]
+        if (paths.count(rel) != 1 or ".saipen/LOG.md" not in paths or ".saipen/STATE.md" not in paths
+                or any(path.startswith(SUBS_REL + "/") and path.endswith("/kitchen/OUTBOX.md")
+                       and path != rel for path in paths)):
+            return [*errors, "sub_disposition did not own exact OUTBOX and Core LOG/STATE provenance"]
+        path = root / rel
+        prove_owned_dir_chain(path.parent, kind="disposition OUTBOX", ownership_root=root)
+        info = prove_owned_regular(path, kind="disposition OUTBOX")
+        raw = read_bound_regular_bytes(path, info, max_bytes=8 * 1024 * 1024)
+        model = parse_outbox(raw.decode("utf-8-sig"), producer)
+        errors.extend(f"{rel}: {error}" for error in model.errors)
+        matches = [package for package in model.packages
+                   if _package_review_bindings(package, meta["collect_op"]) == {
+                       key: meta[key] for key in _package_review_bindings(package, meta["collect_op"])}]
+        if len(matches) != 1 or matches[0].status != "reviewed":
+            return [*errors, f"{producer}: exact disposition package is not reviewed"]
+        ticket = meta["ticket_id"]
+        if not _terminal_tickets(root, (ticket,)).get(ticket):
+            return [*errors, f"{ticket}: disposition ticket is not terminal"]
+        records = tuple(_iter_operation_records(root))
+        proof, problem = _independent_core_review(root, matches[0], ticket, meta["collect_op"], records)
+        if proof is None or proof["review_event"] != meta["review_event"]:
+            errors.append("independent Core review required: " + (problem or "review event binding differs"))
+        else:
+            # When the disposition names the executed record it MUST be the
+            # verified one; a legacy receipt that omits both keys is still
+            # accepted (T-2040).
+            for key in ("record", "record_sha256"):
+                if key in meta and meta[key] != proof[key]:
+                    errors.append(
+                        "independent Core review required: disposition " + key
+                        + " binding differs from the verified executed evidence"
+                    )
+                    break
     except Exception as exc:
         errors.append(f"sub disposition verification failed: {exc}")
     return errors
@@ -4296,7 +4389,13 @@ def verify_sub_clean(root, targets, receipt_metadata=None) -> list[str]:
             if live != expected or archived.get(rel) != expected:
                 errors.append(f"archive/{rel}: hash {live!r} != source {expected!r}")
         if MANIFEST_REL not in {target.get("path") for target in targets or []}:
-            errors.append("sub_clean did not own strict MANIFEST")
+            # T-1004 orphan cleans own no MANIFEST entry (there is none to
+            # remove); ownership is proven by the receipt binding + source
+            # absence above. A registered clean that skips the MANIFEST
+            # target still fails here via the name-in-entries check BEFORE
+            # this point, so accept the skip only when the name is absent.
+            if any(entry.name == name for entry in entries):
+                errors.append("sub_clean did not own strict MANIFEST")
         if not receipt.get("instance_tree_hash", "").startswith("delete-tree-sha256:"):
             errors.append("receipt lacks exact source tree hash")
     except Exception as exc:
@@ -4312,6 +4411,65 @@ def verify_sub_sync(root, targets, receipt_metadata=None) -> list[str]:
         return verify_sub_sync_receipt(root, receipt_metadata)
     except Exception as exc:
         return [f"sub sync verification failed: {exc}"]
+
+
+def _corrupt_evidence(root: Path, op_dir: Path, op_id: str) -> dict:
+    """READ-ONLY inventory of a receipt the strict decoder refused (T-2279).
+
+    `recovery_preflight` names `recover inspect` as the way to look at
+    corrupt evidence; this builds what that look shows. Every path stays
+    inside the receipt directory, nothing is decoded leniently and nothing
+    is settled -- the operator decision that settles the receipt is made on
+    exactly these facts."""
+    evidence: dict = {
+        "receipt_path": f".saipen/recovery/ops/{op_id}",
+        "files": [],
+        "manifest": None,
+        "manifest_error": None,
+        "settlement": (
+            "operator decision (OPERATOR_DECISION_REQUIRED); no command may "
+            "settle a receipt whose own status is unreadable"
+        ),
+    }
+    try:
+        entries = sorted(op_dir.iterdir())
+    except OSError as exc:
+        evidence["inventory_error"] = f"{type(exc).__name__}: {exc}"
+        return evidence
+    for entry in entries:
+        try:
+            stat = entry.lstat()
+            is_dir = (stat.st_mode & 0o170000) == 0o040000
+        except OSError:
+            continue
+        if is_dir:
+            try:
+                size = sum(
+                    f.stat().st_size for f in entry.iterdir() if f.is_file()
+                )
+            except OSError:
+                size = None
+            evidence["files"].append({"name": entry.name + "/", "bytes": size})
+        else:
+            evidence["files"].append({"name": entry.name, "bytes": stat.st_size})
+    manifest_path = op_dir / "operation.json"
+    if manifest_path.is_file():
+        try:
+            raw = manifest_path.read_bytes()
+            evidence["manifest_bytes"] = len(raw)
+            if len(raw) <= 8192:
+                evidence["manifest"] = json.loads(raw.decode("utf-8"))
+            else:
+                evidence["manifest_error"] = (
+                    f"operation.json is {len(raw)} bytes; truncated for inspect"
+                )
+        except (OSError, UnicodeError, ValueError) as exc:
+            evidence["manifest_error"] = f"{type(exc).__name__}: {exc}"
+    elif manifest_path.exists():
+        evidence["manifest_error"] = "operation.json is not a regular file"
+    else:
+        evidence["manifest_error"] = "operation.json is absent"
+    return evidence
 
 
 def inspect_op(project_root: Path | str, op_id: str) -> dict:
@@ -4333,12 +4491,21 @@ def inspect_op(project_root: Path | str, op_id: str) -> dict:
         # inspects as a structured refusal, never a partial healthy surface.
         decoded = decode_operation_record(root, journal.dir)
         if not decoded["ok"]:
+            # T-2279: the refusal payload of `recovery_preflight` names THIS
+            # command as the way to look at corrupt evidence, so inspecting
+            # must actually SHOW the evidence -- file inventory, the readable
+            # manifest fields, the exact decode refusal -- instead of
+            # bouncing the same one-line error back. The evidence is what an
+            # operator needs to make the settlement decision the fail-closed
+            # gate correctly demands; nothing here mutates or settles.
             return {
                 "ok": False,
                 "code": decoded["code"],
                 "op_id": op_id,
                 "recovery_required": True,
+                "operator_decision_available": True,
                 "detail": decoded["detail"],
+                "evidence": _corrupt_evidence(root, journal.dir, op_id),
             }
         record = decoded["record"]
         for target in record.get("targets", []):
@@ -5223,62 +5390,52 @@ def _receipt_namespace_entries(
         detail = f"namespace listing failed ({type(exc).__name__}): {exc}"
         return [invalid("NAMESPACE", detail)]
 
-    for op_entry in entries:
-        # Engine-owned cleanup debt is not a semantic operation receipt and
-        # intentionally does not stale a crew decision.
-        if ns_dir.name == Path(SETTLED_DIR).name and op_entry.name in {
-            ".cleanup-needed",
-            SETTLED_INDEX_NAME,
-        }:
-            continue
+    skip_names = (
+        {".cleanup-needed", SETTLED_INDEX_NAME}
+        if ns_dir.name == Path(SETTLED_DIR).name
+        else set()
+    )
+    filtered = [op_entry for op_entry in entries if op_entry.name not in skip_names]
+
+    def _read_one(op_entry) -> _ReceiptEntry:
         try:
             op_info = op_entry.stat(follow_symlinks=False)
         except FileNotFoundError:
             # A deletion raced this pass. The membership changed, so frame a
             # sentinel rather than pretending the listing never contained it.
-            yield invalid(op_entry.name, "op entry vanished during capture")
-            continue
+            return invalid(op_entry.name, "op entry vanished during capture")
         except OSError as exc:
-            yield invalid(op_entry.name, f"op entry stat failed ({type(exc).__name__}): {exc}")
-            continue
+            return invalid(op_entry.name, f"op entry stat failed ({type(exc).__name__}): {exc}")
         if stat.S_ISLNK(op_info.st_mode) or getattr(op_info, "st_file_attributes", 0) & 0x400:
-            yield invalid(op_entry.name, "op directory is a symlink or reparse point")
-            continue
+            return invalid(op_entry.name, "op directory is a symlink or reparse point")
         if not stat.S_ISDIR(op_info.st_mode):
-            yield invalid(op_entry.name, "op entry is not a directory")
-            continue
+            return invalid(op_entry.name, "op entry is not a directory")
 
         manifest = os.path.join(op_entry.path, "operation.json")
         try:
             manifest_info = os.lstat(manifest)
         except FileNotFoundError:
-            yield invalid(op_entry.name, "op directory has no operation.json")
-            continue
+            return invalid(op_entry.name, "op directory has no operation.json")
         except OSError as exc:
-            yield invalid(
+            return invalid(
                 op_entry.name,
                 f"operation.json stat failed ({type(exc).__name__}): {exc}",
             )
-            continue
         if (
             stat.S_ISLNK(manifest_info.st_mode)
             or getattr(manifest_info, "st_file_attributes", 0) & 0x400
         ):
-            yield invalid(op_entry.name, "operation.json is a symlink or reparse point")
-            continue
+            return invalid(op_entry.name, "operation.json is a symlink or reparse point")
         if not stat.S_ISREG(manifest_info.st_mode):
-            yield invalid(op_entry.name, "operation.json is not a regular file")
-            continue
+            return invalid(op_entry.name, "operation.json is not a regular file")
         try:
             raw, read_err = _verified_read(manifest, "operation.json", manifest_info)
         except OSError as exc:
-            yield invalid(op_entry.name, f"operation.json unreadable ({type(exc).__name__}): {exc}")
-            continue
+            return invalid(op_entry.name, f"operation.json unreadable ({type(exc).__name__}): {exc}")
         if read_err is not None:
             # read_err distinguishes vanished-after-lstat from every other
             # open/read failure -- all are structural, none are absence.
-            yield invalid(op_entry.name, read_err)
-            continue
+            return invalid(op_entry.name, read_err)
         progress = os.path.join(op_entry.path, "progress.json")
         try:
             progress_info = os.lstat(progress)
@@ -5287,8 +5444,7 @@ def _receipt_namespace_entries(
         except OSError as exc:
             detail = f"progress.json stat failed ({type(exc).__name__}): {exc}"
             token = _RECEIPT_STRUCTURE_SENTINEL + detail.encode("utf-8", errors="replace")
-            yield _ReceiptEntry(op_entry.name, None, raw, token, detail)
-            continue
+            return _ReceiptEntry(op_entry.name, None, raw, token, detail)
         else:
             if (
                 stat.S_ISLNK(progress_info.st_mode)
@@ -5296,13 +5452,11 @@ def _receipt_namespace_entries(
             ):
                 detail = "progress.json is a symlink or reparse point"
                 token = _RECEIPT_STRUCTURE_SENTINEL + detail.encode("utf-8")
-                yield _ReceiptEntry(op_entry.name, None, raw, token, detail)
-                continue
+                return _ReceiptEntry(op_entry.name, None, raw, token, detail)
             if not stat.S_ISREG(progress_info.st_mode):
                 detail = "progress.json is not a regular file"
                 token = _RECEIPT_STRUCTURE_SENTINEL + detail.encode("utf-8")
-                yield _ReceiptEntry(op_entry.name, None, raw, token, detail)
-                continue
+                return _ReceiptEntry(op_entry.name, None, raw, token, detail)
             try:
                 progress_raw, progress_err = _verified_read(
                     progress, "progress.json", progress_info
@@ -5310,16 +5464,37 @@ def _receipt_namespace_entries(
             except OSError as exc:
                 detail = f"progress.json unreadable ({type(exc).__name__}): {exc}"
                 token = _RECEIPT_STRUCTURE_SENTINEL + detail.encode("utf-8", errors="replace")
-                yield _ReceiptEntry(op_entry.name, None, raw, token, detail)
-                continue
+                return _ReceiptEntry(op_entry.name, None, raw, token, detail)
             if progress_err is not None:
                 detail = progress_err
                 token = _RECEIPT_STRUCTURE_SENTINEL + detail.encode("utf-8", errors="replace")
-                yield _ReceiptEntry(op_entry.name, None, raw, token, detail)
-                continue
-        yield _ReceiptEntry(
-            op_entry.name, Path(op_entry.path), raw, progress_raw, None
-        )
+                return _ReceiptEntry(op_entry.name, None, raw, token, detail)
+        return _ReceiptEntry(op_entry.name, Path(op_entry.path), raw, progress_raw, None)
+
+    if len(filtered) > 32:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _read_batch(batch):
+            return [_read_one(op_entry) for op_entry in batch]
+
+        # Batch-level parallel I/O keeps peak raw-buffer memory bounded while
+        # avoiding per-file Future/Condition overhead and preserving exact
+        # deterministic sorted order across all settled receipts.
+        workers = min(8, max(2, len(filtered) // 64))
+        batch_size = 64
+        window = workers * batch_size
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for offset in range(0, len(filtered), window):
+                slice_entries = filtered[offset : offset + window]
+                batches = [
+                    slice_entries[i : i + batch_size]
+                    for i in range(0, len(slice_entries), batch_size)
+                ]
+                for items in pool.map(_read_batch, batches):
+                    yield from items
+    else:
+        for op_entry in filtered:
+            yield _read_one(op_entry)
 
 
 def _frame_receipt(digest, namespace: str, entry: _ReceiptEntry) -> None:

@@ -4,7 +4,7 @@
 
 Read-only commands: `saipen status`, `saipen next`. Mutating commands run
 PLAN/APPLY through the engine's lock + journal + recovery machinery:
-`claim`, `transition`, `checkpoint`, `ticket add/done/supersede/retire/block/unblock`.
+`claim`, `transition`, `checkpoint`, `ticket add/done/supersede/retire/block/reblock/unblock`.
 `saipen recover` lists and resolves pending operation journals; status and
 next derive `recovery_pending` from the real journal state, never a hardcoded
 false.
@@ -325,7 +325,7 @@ def _authority_refusal(project_root: Path, command: str, rest: list[str]) -> dic
     empty_todo = not any(
         ticket.get("section") == "## TODO" for ticket in board["tickets"].values()
     )
-    brake = binding_brake(state, empty_todo=empty_todo)
+    brake = binding_brake(state, empty_todo=empty_todo, root=project_root)
     if brake is None:
         return None
     kind, detail = brake
@@ -535,19 +535,34 @@ def _scan_full(project_root: Path) -> tuple[list[str], list[str], list[dict]]:
 
 
 def _corrupt_refusal(corrupt: list[dict]) -> dict:
-    """The ONE shared CORRUPT_JOURNAL refusal payload (P1#6)."""
+    """The ONE shared CORRUPT_JOURNAL refusal payload (P1#6).
+
+    T-2279: the payload states the exact SCOPE of the block -- new canonical
+    writes -- and names the one command that works on corrupt evidence, so a
+    mutating caller's refusal is somewhere to GO instead of a dead end that
+    reads as "the whole protocol is blocked". Read-only surfaces no longer
+    use this payload at all: they render with the corrupt facts attached.
+    """
+    first = corrupt[0]
+    first_id = first["op_id"]
     return {
         "ok": False,
         "code": "CORRUPT_JOURNAL",
         "op_ids": [op["op_id"] for op in corrupt],
         "recovery_required": True,
+        "operator_decision_available": True,
+        "inspect_command": f"saipen recover inspect {first_id}",
+        "receipt_path": f".saipen/recovery/ops/{first_id}",
         "corrupt": [
             {"op_id": op["op_id"], "status": op.get("status"), "detail": op.get("detail", "")}
             for op in corrupt
         ],
-        "detail": f"corrupt recovery evidence {corrupt[0]['op_id']} "
-        f"({corrupt[0].get('detail', '')}) -- resolve it "
-        f"explicitly before any further canonical write",
+        "detail": (
+            f"corrupt recovery evidence {first_id} "
+            f"({first.get('detail', '')}) -- it blocks new canonical writes "
+            "until settled (operator decision); read-only commands still work. "
+            f"Look with `saipen recover inspect {first_id}`"
+        ),
     }
 
 
@@ -1025,6 +1040,7 @@ _VALIDATOR_OUTPUT_TAIL_CHARS = 2000
 #: remediation started inside the boundary is what turned `cc` into minutes.
 _HOST_CONTINUE_INLINE_BUDGET_SECONDS = 6.0
 _DOCTOR_MIN_INLINE_STEP_SECONDS = 2.0
+_DOCTOR_VALIDATOR_ESTIMATE_SECONDS = 30.0
 _ENV_CONTINUE_INLINE_BUDGET = "SAIPEN_CONTINUE_INLINE_BUDGET_SECONDS"
 
 
@@ -1316,14 +1332,22 @@ def _validate(
         "mismatch": _home_problem,
     }
     if _home_problem:
-        healthy = False
-        code = (
-            "CROSS_USER_RUNTIME_UNAVAILABLE"
-            if _identity["status"] == STATUS_PERSISTED_HOME_UNREADABLE
-            and _identity.get("remediation_command") is None
-            else "INSTALL_IDENTITY_MISMATCH"
-        )
-        detail = _home_problem
+        if _identity["status"] == STATUS_PERSISTED_HOME_UNREADABLE:
+            # An unusable named home makes every verdict untrustworthy no
+            # matter what the validator said: the account cannot read the
+            # protocol it is being certified against. Fail closed under the
+            # cross-user refusal, which carries no rebind route.
+            healthy = False
+            code = "CROSS_USER_RUNTIME_UNAVAILABLE"
+            detail = _home_problem
+        # T-2292 / SRC-471:R001 (F01): a byte-DIVERGENT but USABLE named home
+        # is an evidence-attribution fact, not a conformance failure. The
+        # old INSTALL_IDENTITY_MISMATCH refusal here blocked every
+        # continuation through an alternate projection while its own
+        # remediation (`rebind-home --auto`) answers HOME_STABLE for
+        # same-generation divergence -- the measured dead loop. The verdict
+        # keeps naming both fingerprints (install_identity above), so it
+        # stays attributable to the running engine either way.
     if run.error:
         code = CONFORMANCE_UNAVAILABLE
         detail = (
@@ -1363,11 +1387,6 @@ def _validate(
             payload["canonical_next_command"] = None
             payload["repair_status"] = "ENGINEERING_REQUIRED"
             payload["diagnostic"] = code
-            payload["terminal"] = False
-        elif code == "INSTALL_IDENTITY_MISMATCH":
-            payload["canonical_next_command"] = "saipen rebind-home --auto"
-            payload["repair_status"] = "REBIND_REQUIRED"
-            payload["diagnostic"] = "INSTALL_IDENTITY_MISMATCH"
             payload["terminal"] = False
         else:
             command = decision["remediation_command"]
@@ -1561,9 +1580,20 @@ def _runtime(
         return 1
 
     _actor, actor_source = _start_actor(project_root)
+    from saipen_engine import runtime_surface as _rs
+
+    _engine_root = Path(__file__).resolve().parent.parent
+    _engine_gen = _rs.runtime_generation_identity(_engine_root)
+    try:
+        _engine_ver = (_engine_root / "VERSION").read_text(encoding="utf-8-sig").strip() or None
+    except OSError:
+        _engine_ver = None
     payload = {
         "ok": True,
         "code": "RUNTIME",
+        "runtime_root": str(_engine_root),
+        "runtime_generation": _engine_gen,
+        "protocol_version": _engine_ver,
         **projection,
         "actor_source": actor_source,
         "strategy": strategy,
@@ -1860,7 +1890,8 @@ def _cold_route(project_root: Path, state: dict | None, state_text: str = "") ->
         from saipen_engine import machine_runtime
         from saipen_engine.state import HOME_INACCESSIBLE, persisted_home_access
 
-        if persisted_home_access(home_text)[0] == HOME_INACCESSIBLE:
+        status = persisted_home_access(home_text)[0]
+        if status == HOME_INACCESSIBLE:
             # The recorded home is another user's install. The documents this
             # account can open are the machine runtime's, when it is the one
             # running (T-1647); the project's pointer is left as it is.
@@ -1868,6 +1899,18 @@ def _cold_route(project_root: Path, state: dict | None, state_text: str = "") ->
             if machine is not None:
                 home = Path(machine["home"])
                 runtime_source = "MACHINE_RUNTIME"
+        else:
+            # T-2271: a recorded machine-runtime generation is the machine
+            # runtime, and `persisted_home_access` already judges it as the
+            # CURRENT generation (T-1743). The route projection must apply the
+            # same redirect: an upgrade prunes the old directory, and the
+            # literal pointer then resolved to no protocol at all -- the
+            # operator saw a routed action with `protocol_dir: null`, no boot
+            # document and no phase module, which is a dead-looking route.
+            current = machine_runtime.current_generation_for(home_text)
+            if current is not None and Path(current) != home:
+                home = Path(current)
+                runtime_source = "MACHINE_RUNTIME_CURRENT_GENERATION"
     protocol_dir = None
     if home is not None:
         try:
@@ -2023,21 +2066,31 @@ def _status_inner(project_root: Path, as_json: bool, view: str | None = None) ->
     blocked_tickets = [t for t in board["tickets"].values() if t["section"] == "## BLOCKED"]
 
     top_workable = None
+    runnable_work: int | None = 0
     resolved_agent = (
         _AGENT_OVERRIDE if _AGENT_OVERRIDE is not None else (state.get("agent") or AGENT)
     )
     if not board["errors"]:
+        eligible = 0
         for ticket in todo:
             if ticket_is_workable(ticket, board["tickets"], agent=resolved_agent):
-                top_workable = ticket["id"]
-                break
+                eligible += 1
+                if top_workable is None:
+                    top_workable = ticket["id"]
+        runnable_work = eligible
+    else:
+        # A malformed board proves nothing about eligibility; readiness keeps
+        # its own fallback and names the approximation.
+        runnable_work = None
     # T-1014: ONE recovery-manifest traversal serves pending/conflicts and
-    # the structured corrupt records; P1#6 still refuses CORRUPT_JOURNAL with
-    # the STRUCTURED record (op_id + detail) before any projection.
+    # the structured corrupt records. T-2279: corrupt records no longer
+    # refuse the whole status -- blinding the agent's primary observation
+    # surface is exactly the untracked-work failure mode the fail-closed
+    # gate exists to prevent. The gate for new mutations lives in
+    # `journal.recovery_preflight`; status renders the facts and names the
+    # read-only inspection command instead.
     pending, conflicts, _corrupt = _scan_full(project_root)
-    if _corrupt:
-        _emit(_corrupt_refusal(_corrupt), as_json)
-        return 1
+    _corrupt_ids = [rec["op_id"] for rec in _corrupt]
     from saipen_engine.router import (
         audit_inbox_projection,
         future_gate_projection,
@@ -2046,6 +2099,18 @@ def _status_inner(project_root: Path, as_json: bool, view: str | None = None) ->
         route_next,
         routing_failure_code,
     )
+
+    # Audit VI §5 / PERF-001: capture ONE command-scoped SourceIdentity for this
+    # read-only status projection and thread it into routing, conformance,
+    # convergence and automation (never process-global cached).
+    _source_identity = None
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from freshness import compute_source_identity as _csi_auto
+
+        _source_identity = _csi_auto(project_root)
+    except Exception:
+        _source_identity = None
 
     # P0#4: the freshly negotiated current-session capability gates routing --
     # a read-only session routes RESTATE_AND_STOP, never a mutating action.
@@ -2062,6 +2127,9 @@ def _status_inner(project_root: Path, as_json: bool, view: str | None = None) ->
         queued_source=queued_source_projection(project_root),
         pending_append=pending_append_projection(project_root),
         future_gate=future_gate_projection(project_root, board_text),
+        project_root=project_root,
+        corrupt_ops=_corrupt_ids,
+        source_identity=_source_identity,
     )
     # SRC-085 M3: `computed_next_action`, `computed_reason` and the automation
     # block must classify the SAME gated route every other surface executes --
@@ -2069,7 +2137,9 @@ def _status_inner(project_root: Path, as_json: bool, view: str | None = None) ->
     # provably refuses. One owner: `router.gate_route`.
     from saipen_engine.router import gate_route
 
-    _status_gated = gate_route(project_root, routed, agent=resolved_agent)
+    _status_gated = gate_route(
+        project_root, routed, agent=resolved_agent, source_identity=_source_identity
+    )
     if _status_gated is not None:
         routed = _status_gated
     # T-1751: a reconcile decision the continuation refuses on is the
@@ -2218,13 +2288,50 @@ def _status_inner(project_root: Path, as_json: bool, view: str | None = None) ->
         "board_errors": board["errors"],
         "recovery_pending": bool(pending),
         "recovery_conflict": bool(conflicts),
+        "recovery_corrupt": bool(_corrupt),
         "pending_ops": pending,
         "conflict_ops": conflicts,
+        "corrupt_ops": _corrupt,
     }
+    # T-2330 / SRC-490 R001-R002: status answers the same machine question
+    # `continue` answers -- should the model run now, and if not, what is it
+    # awaiting. The route it already computed is the subject; this block never
+    # re-routes and never mutates.
+    try:
+        from saipen_engine import continuation as _continuation
+        from saipen_engine.inflight import lane as _inflight_lane
+
+        payload["continuation"] = _continuation.project(
+            state,
+            routed,
+            subject=None,
+            lane=_inflight_lane(project_root),
+            recovery_pending=bool(pending),
+            recovery_conflict=bool(conflicts),
+            project_ref=snap.project_identity,
+        )
+    except Exception:  # a projection never breaks status
+        payload["continuation"] = None
+    if _corrupt:
+        # T-2279: status stays the agent's truthful eyes under corrupt
+        # evidence. The banner states the scope of the block (new canonical
+        # writes), the working inspection command and the operator decision,
+        # so no agent ever reads the state as "the protocol is blocked".
+        payload["corrupt_inspect_command"] = f"saipen recover inspect {_corrupt_ids[0]}"
     if not board["errors"]:
         from saipen_engine.board import project_blockers
 
         payload["blocker_projection"] = project_blockers(board["tickets"])
+    # T-2227: access is a fact every identity can check about itself. Reported
+    # only when it is NOT clean, so a healthy status keeps its exact shape.
+    try:
+        from saipen_engine import project_access
+
+        _access = project_access.diagnose(project_root)
+        if not _access.get("ok") or _access.get("missing"):
+            payload["access"] = _access
+    except Exception:  # a diagnosis never fails status
+        pass
     if state.get("phase") == "CLEAN":
         payload["clean_execution"] = "PENDING"
     elif state.get("phase") == "DONE" and state.get("transition_from") == "CLEAN":
@@ -2252,6 +2359,23 @@ def _status_inner(project_root: Path, as_json: bool, view: str | None = None) ->
     from saipen_engine.controls import milestone_status
 
     payload["milestone"] = milestone_status(project_root)
+    # SAIHANDOFF 30.11.26: operational truth keeps historical completeness
+    # SEPARATE. An accepted retired boundary never reads as a complete
+    # history, and an incomplete history never reads as a broken project.
+    # SAIHANDOFF VI F06: the capture ALREADY holds the history snapshot, so
+    # the layered truth is derived from CURRENT observed facts -- never from
+    # the acceptance records alone, and with no second scan.
+    try:
+        from saipen_engine.history_retention import status as _history_status
+
+        current_errors: list[str] | None = None
+        if snap.history is not None:
+            from saipen_engine.log import snapshot_contract_errors
+
+            current_errors = snapshot_contract_errors(snap.history)
+        payload["history"] = _history_status(project_root, errors=current_errors)
+    except Exception:  # a diagnosis never fails status
+        payload["history"] = {"history_status": "UNKNOWN", "history_complete": None}
     # T-1319: name the cold route deterministically so skill startup never has
     # to ask the host search layer where the protocol documents are.
     payload["cold_route"] = _cold_route(project_root, state, state_text)
@@ -2407,6 +2531,7 @@ def _status_inner(project_root: Path, as_json: bool, view: str | None = None) ->
             state=state,
             tickets=board["tickets"],
             top_workable=top_workable,
+            runnable_work=runnable_work,
             inbox=_status_inbox,
             receipts=_receipts,
             tombstones=_tombstones,
@@ -2527,23 +2652,9 @@ def _status_inner(project_root: Path, as_json: bool, view: str | None = None) ->
     if staleness is not None:
         payload["staleness"] = staleness
 
-    # PERF-001: ONE source identity for the whole projection. The conformance
-    # decision, the convergence verdict and the automation block each captured
-    # their own, so a single `saipen status --json` walked the tree three times
-    # and published three independently-derived fingerprints -- which disagree
-    # in form (`1bad7c4b` vs `no-git+no-git-tree-v1:1bad7c4b`) whenever the
-    # checkpoints are not a Git work-tree, and can disagree in VALUE when they
-    # straddle a mutation. Captured once, after the checkpoint snapshot, and
-    # threaded into every consumer: the cheap answer and the coherent one are
-    # the same answer.
-    _source_identity = None
-    try:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from freshness import compute_source_identity as _csi_auto
-
-        _source_identity = _csi_auto(project_root)
-    except Exception:
-        _source_identity = None
+    # PERF-001: reuse the command-scoped `_source_identity` captured once above
+    # (right after the checkpoint snapshot) across conformance, convergence and
+    # automation so every projection in this invocation observes the same tree.
 
     # §8 Conformance Closure: the authoritative current-conformance status,
     # derived from the canonical validator receipt, not from prose in the LOG.
@@ -2596,12 +2707,27 @@ def _status_inner(project_root: Path, as_json: bool, view: str | None = None) ->
 
         # T-2089: the snapshot already parsed the complete history once; the
         # advisory reuses those events instead of walking the ledger again.
-        _drift = _source_binding(project_root, events=history_events)
+        _done_ids = [
+            tid for tid, t in board["tickets"].items() if t.get("section") == "## DONE"
+        ]
+        _drift = _source_binding(project_root, events=history_events, done_ids=_done_ids)
     except Exception as exc:
         payload["source_drift_error"] = f"{type(exc).__name__}: {exc}"
     else:
         if _drift:
             payload["source_drift"] = _drift
+
+    # SRC-501 F5: surface unclaimed dirty paths in the workspace and direct
+    # nested Git product repos during `saipen status`, rather than waiting
+    # until SHIP attribution discovers work done outside SAIPEN.
+    try:
+        from saipen_engine.convergence import unclaimed_dirty_paths as _unclaimed_dirty
+
+        _unclaimed = _unclaimed_dirty(project_root)
+    except Exception:
+        _unclaimed = []
+    if _unclaimed:
+        payload["unclaimed_dirty_paths"] = _unclaimed
 
     # SRC-021 R2: the read-only Run-to-Closure automation block. Classified
     # from the SAME evidence this projection already holds (parsed state and
@@ -2739,8 +2865,11 @@ def _agent_view_payload(payload: dict) -> dict:
         "board_errors",
         "recovery_pending",
         "recovery_conflict",
+        "recovery_corrupt",
         "pending_ops",
         "conflict_ops",
+        "corrupt_ops",
+        "corrupt_inspect_command",
         "milestone",
         "conformance_status",
         "conformance_history",
@@ -3482,12 +3611,19 @@ def _continue_improve_fallthrough(
         from saipen_engine.continue_fallback import with_cycle_liveness
 
         payload = with_cycle_liveness(payload, project_root)
+        for key in (
+            "work_exhaustion", "work_exhaustion_error", "outcome_truth",
+            "outcome_truth_error", "queue_status", "campaign_status", "objective_status",
+            "terminal_classification", "stop_reason",
+        ):
+            if key in routed:
+                payload.setdefault(key, routed[key])
         if chain_trace:
             payload = {
                 **payload,
                 "continue_trace": chain_trace,
                 "iterations": iterations,
-                "stop_reason": "idle",
+                "stop_reason": payload.get("stop_reason") or "idle",
             }
         _emit(payload, as_json)
 
@@ -3530,6 +3666,128 @@ def _continue_improve_fallthrough(
             )
             return 0
 
+    # SRC-367 (T-1993): Persistent Goal Engine & Self-Replenishing Work Queue
+    from saipen_engine.persistent_goal import goal_inventory, list_goals_report
+    from saipen_engine.work_exhaustion import INCOMPLETE_DISCOVERY
+
+    try:
+        goal_report = list_goals_report(project_root)
+        goals = goal_inventory(goal_report)
+    except Exception as exc:
+        goal_report = {"goals": [], "complete": False,
+                       "errors": [f"goal loader raised {type(exc).__name__}: {exc}"]}
+        goals = goal_report
+    if not goals["complete"]:
+        _emit_result({
+            "ok": True, "code": INCOMPLETE_DISCOVERY, "quiescent": False,
+            "action": "saipen status", "reason": "goal-inventory-incomplete",
+            "terminal_classification": INCOMPLETE_DISCOVERY,
+            "stop_reason": INCOMPLETE_DISCOVERY, "persistent_goals": goal_report,
+            "dry_run": bool(dry_run), "detail": "persistent goal discovery did not complete",
+        })
+        return 0
+    active_goals = [g for g in goals["goals"] if not g.paused]
+    if active_goals:
+        from saipen_engine.replenishment import replenish_from_goals
+        actor = _agent_for(project_root)
+        replenish_res = replenish_from_goals(
+            project_root, actor, as_json=as_json, dry_run=dry_run
+        )
+        if replenish_res.get("replenished"):
+            _emit_result({
+                "ok": True,
+                "code": "GOAL_TASK_REPLENISHED",
+                "action": replenish_res.get("action", f"PHASE SCOUT {replenish_res.get('admitted_ticket')}"),
+                "ticket": replenish_res.get("admitted_ticket"),
+                "admitted_ticket": replenish_res.get("admitted_ticket"),
+                "reused_work": replenish_res.get("reused_work", False),
+                "goal_id": replenish_res.get("goal_id"),
+                "candidate": replenish_res.get("candidate"),
+                "reason": "goal-task-replenished",
+                "detail": replenish_res.get("detail"),
+                "dry_run": bool(dry_run),
+            })
+            return 0
+        elif replenish_res.get("status") in (
+            "BOARD_INVALID", "RECOVERY_BLOCKED", "ADMISSION_FAILED", "ADMISSION_POLICY_DRIFT",
+        ):
+            _emit_result({**replenish_res, "ok": False,
+                          "code": replenish_res.get("code") or replenish_res["status"]})
+            return 1
+        elif replenish_res.get("status") == "WAITING_AUTHORITY":
+            _emit_result({
+                "ok": True,
+                "code": "WAITING_AUTHORITY",
+                "action": "saipen status",
+                "reason": "goal-waiting-authority",
+                "detail": replenish_res.get("detail"),
+                "selected_candidate": replenish_res.get("selected_candidate"),
+                "operator_action": replenish_res.get("operator_action"),
+                "canonical_next_command": replenish_res.get("canonical_next_command"),
+                "required_scope": replenish_res.get("required_scope"),
+                "checkpoint_ticket_limit": replenish_res.get("checkpoint_ticket_limit"),
+                "checkpoint_wave_limit": replenish_res.get("checkpoint_wave_limit"),
+                # SRC-392 R014: the WAIT's own evidence digest. Unchanged digest
+                # = unchanged evidence: do not re-run this diagnostic, do not
+                # open another ticket to re-investigate it.
+                "blocker_fingerprint": replenish_res.get("blocker_fingerprint"),
+                "dry_run": bool(dry_run),
+            })
+            return 0
+        elif replenish_res.get("status") == "ALL_CANDIDATES_BLOCKED":
+            _emit_result({
+                "ok": True,
+                "code": "ALL_CANDIDATES_BLOCKED",
+                "action": "saipen status",
+                "reason": "goal-all-candidates-blocked",
+                "blockers": replenish_res.get("blockers"),
+                "detail": replenish_res.get("detail"),
+                "dry_run": bool(dry_run),
+            })
+            return 0
+        elif replenish_res.get("status") == "GOAL_GAPS_UNVERIFIED":
+            # SAIHANDOFF XIV section 8: an unsatisfied authorized objective with
+            # unverified gaps must name an executable successor, never a bare
+            # observation the agent has to interpret (and re-run) forever.
+            # The bounded analysis dispatch is the one action the evidence
+            # layer already proved; without it, `goal eval` is the goal-scoped
+            # command that re-derives the gaps from current evidence.
+            _dispatch = routed.get("discovery_dispatch") or (
+                routed.get("work_exhaustion") or {}
+            ).get("discovery_dispatch")
+            _successor = (
+                _dispatch.get("action")
+                if isinstance(_dispatch, dict) and _dispatch.get("action")
+                else "saipen goal eval"
+            )
+            _emit_result({
+                "ok": True,
+                "code": "GOAL_GAPS_UNVERIFIED",
+                "action": _successor,
+                "canonical_next_command": _successor,
+                "reason": "goal-gaps-unverified",
+                "blockers": replenish_res.get("blockers"),
+                "goals": replenish_res.get("goals"),
+                "discovery_dispatch": _dispatch,
+                "detail": replenish_res.get("detail"),
+                "dry_run": bool(dry_run),
+            })
+            return 0
+        elif replenish_res.get("status") == "GOAL_SATISFIED":
+            _unchanged, _identity_detail = source_unchanged(project_root, marker)
+            if _unchanged:
+                _emit_result({
+                    "ok": True,
+                    "code": "GOAL_SATISFIED",
+                    "goal_satisfied": True,
+                    "action": "saipen status",
+                    "reason": "goal-satisfied",
+                    "dry_run": bool(dry_run),
+                    "goals": replenish_res.get("goals"),
+                    "detail": "all declared persistent goals are satisfied; source unchanged",
+                })
+                return 0
+
     # The source gate (T-76). A terminal cycle frees a fresh discovery only
     # when the source actually moved: a `git-delta-v1` discovery against an
     # unchanged tree re-derives a verdict already held, and every admitted
@@ -3539,17 +3797,18 @@ def _continue_improve_fallthrough(
     if _unchanged:
         from saipen_engine import goal_authority as _ga
         _st, _ = parse_state_or_error(codec.read_doc(_state_path(project_root)))
-        # T-1875 (SRC-304): a quiescent campaign is a claim the grant must
-        # prove. `is_continuous_maintenance` reads only the STATE tuple, so
-        # emitting QUIESCENT on it alone let a state file assert a standing
-        # campaign. The proven predicate keeps the same public shape while
-        # making the claim falsifiable.
+        from saipen_engine.work_exhaustion import verified_quiescence
+
         _is_cm = _ga.continuous_maintenance_proven(project_root, _st or {})
+        _quiescent = verified_quiescence(routed.get("work_exhaustion"))
+        _certificate_status = (routed.get("work_exhaustion") or {}).get("status")
         _emit_result(
             {
                 "ok": True,
-                "code": "CONTINUE_QUIESCENT_IDLE" if _is_cm else "CONTINUE_IDLE_SOURCE_UNCHANGED",
-                "quiescent": _is_cm,
+                "code": "CONTINUE_QUIESCENT_IDLE" if _quiescent else (
+                    _certificate_status or INCOMPLETE_DISCOVERY
+                ),
+                "quiescent": _quiescent,
                 "continuous_maintenance": _is_cm,
                 "action": "saipen status",
                 "reason": "improve-source-unchanged",
@@ -3569,7 +3828,9 @@ def _continue_improve_fallthrough(
 
     _buf = _io.StringIO()
     with _ctxlib.redirect_stdout(_buf):
-        rc = _public_improve(project_root, [], as_json, dry_run)
+        rc = _public_improve(
+            project_root, [], as_json, dry_run, allow_dependency_maintenance=False
+        )
     raw = _buf.getvalue()
     prepared: dict = {}
     if as_json and raw.strip():
@@ -3646,9 +3907,11 @@ def _route_once(project_root: Path, *, reconciled: dict | None = None) -> dict:
     if not state_path.is_file():
         return {"emitted": {"ok": False, "code": "NOT_SAIPEN_PROJECT"}, "rc": 3}
     # T-1014: ONE recovery-manifest traversal (pending + conflicts + corrupt).
+    # T-2279: corrupt evidence no longer refuses the read-only route -- the
+    # router carries it as `recovery-corrupt` with the working inspection
+    # command, exactly like conflicts/pending carry `saipen recover`.
     pending, conflicts, _corrupt = _scan_full(project_root)
-    if _corrupt:
-        return {"emitted": _corrupt_refusal(_corrupt), "rc": 1}
+    _corrupt_ids = [rec["op_id"] for rec in _corrupt]
     try:
         snap = snapshot.ProjectSnapshot.capture(project_root, lean=True)
     except (OSError, ValueError) as exc:
@@ -3700,6 +3963,22 @@ def _route_once(project_root: Path, *, reconciled: dict | None = None) -> dict:
     # into the admitted/queued/refused verdict this route answer carries, so a
     # fresh objective is never silently substituted out of view by persisted
     # Work. Read-only: nothing here consumes the receipt.
+    # Audit VI §5: capture ONE command-scoped SourceIdentity for this read-only
+    # route pass when converge/conformance routing needs it, instead of running
+    # 3+ independent captures across crew_blocked_route and gate_route.
+    _route_source_id = None
+    if (
+        (state.get("execution_intent") == "converge" and state.get("converge_target") == "crew")
+        or str(state.get("phase") or "").upper() == "DONE"
+    ):
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from freshness import compute_source_identity as _csi_route
+
+            _route_source_id = _csi_route(project_root)
+        except Exception:
+            _route_source_id = None
+
     _queued = queued_source_projection(project_root)
     routed = route_next(
         state_text,
@@ -3713,13 +3992,22 @@ def _route_once(project_root: Path, *, reconciled: dict | None = None) -> dict:
         queued_source=_queued,
         pending_append=pending_append_projection(project_root),
         future_gate=future_gate_projection(project_root, board_text),
+        project_root=project_root,
+        corrupt_ops=_corrupt_ids,
+        source_identity=_route_source_id,
     )
     # T-1412 + T-1403 + SRC-085 M3: the SAME ordered gate chain the Result
     # wrapper applies, so `continue` can never hand out a route another surface
     # provably refuses. One owner: `router.gate_route`.
     from saipen_engine.router import gate_route
 
-    _gated = gate_route(project_root, routed, reconciled=reconciled, agent=resolved_agent)
+    _gated = gate_route(
+        project_root,
+        routed,
+        reconciled=reconciled,
+        agent=resolved_agent,
+        source_identity=_route_source_id,
+    )
     if _gated is not None:
         routed = _gated
     from saipen_engine.reconcile import checkpoint_ledger_diagnostic
@@ -3758,10 +4046,15 @@ def _route_once(project_root: Path, *, reconciled: dict | None = None) -> dict:
             "detail": routed.get("detail", ""),
             "recovery_pending": bool(pending),
             "recovery_conflict": bool(conflicts),
+            "recovery_corrupt": bool(_corrupt_ids),
             "conflict_ops": conflicts,
             "pending_ops": pending,
+            "corrupt_ops": _corrupt,
             "parked_work": parked or None,
         }
+        if _corrupt_ids:
+            emitted["inspect_command"] = f"saipen recover inspect {_corrupt_ids[0]}"
+            emitted["operator_decision_available"] = True
         for key in (
             "conformance_status",
             "canonical_next_command",
@@ -3850,6 +4143,13 @@ def _current_work(project_root: Path, board_text: str, ticket_id) -> dict | None
     }
 
 
+def _presentation_block() -> dict | None:
+    """T-2309: the stable style/language block, cached by its STYLE.md token."""
+    from saipen_engine.chat_style import presentation_summary
+
+    return presentation_summary()
+
+
 def _route_payload(
     project_root: Path,
     route: dict,
@@ -3859,6 +4159,7 @@ def _route_payload(
     kind: str | None = None,
 ) -> dict:
     """The public route projection for one computed route."""
+    from saipen_engine import goal_authority
     from saipen_engine.router import load_for_action
 
     routed = route["routed"]
@@ -3871,10 +4172,19 @@ def _route_payload(
     load_path = (
         str(Path(protocol_dir) / load.removeprefix("saipen/")) if protocol_dir and load else None
     )
+    from saipen_engine.action_envelope import build_action
+
+    ticket = routed.get("ticket") or subject
     payload = {
         "ok": True,
         "action": routed.get("action"),
-        "ticket": routed.get("ticket") or subject,
+        "ticket": ticket,
+        # SRC-475 R003: the structured machine action beside the readable
+        # command. `action` stays diagnostic; this object is the contract a
+        # dispatcher consumes without parsing response text.
+        "action_envelope": build_action(
+            project_root, routed, ticket=ticket, load_path=load_path
+        ),
         "reason": routed.get("reason"),
         "detail": routed.get("detail") or None,
         "executable_behavior": routed.get("executable_behavior"),
@@ -3894,10 +4204,13 @@ def _route_payload(
             "then execute action under its owner in this turn; respect WAIT and "
             "actual refusals. If --dry-run was requested, this is a preview only."
         ),
+        # T-2309: the first output contract travels with the first action.
+        "presentation": _presentation_block(),
         "execution_intent": state.get("execution_intent") or "normal",
         "converge_target": state.get("converge_target"),
         "goal_waves": state.get("goal_waves"),
         "goal_tickets": state.get("goal_tickets"),
+        "goal_budget": goal_authority.budget_policy(project_root),
         **{key: state[key] for key in (
             "continuation_authority", "authority_source", "authority_until", "safety_valve_mode"
         ) if key in state},
@@ -3910,6 +4223,28 @@ def _route_payload(
         "stop_reason": routed.get("stop_reason"),
         "terminal_classification": routed.get("terminal_classification"),
     }
+    # SAIHANDOFF 30.11.26: the route answer carries the separate historical
+    # truth too, so an agent that only ever lands on `continue`/`next` never
+    # has to infer completeness from prose or from `status` it did not call.
+    # SAIHANDOFF VI F06: the reconciliation already derived the layered truth
+    # from its OWN strict current read; reuse it. Only when it carries none
+    # (an ok reconciliation) fall back to the records-only view -- never a
+    # second history scan inside a routing projection.
+    try:
+        from saipen_engine.history_retention import status as _history_status
+
+        observed = (
+            reconciliation.get("history")
+            if isinstance(reconciliation, dict)
+            else None
+        )
+        payload["history"] = (
+            observed
+            if isinstance(observed, dict) and observed.get("history_status")
+            else _history_status(project_root)
+        )
+    except Exception:  # a diagnosis never fails routing
+        payload["history"] = {"history_status": "UNKNOWN", "history_complete": None}
     # SRC-274:R003: a fresh objective waiting behind this route is a FACT the
     # answer states, not something a reader infers from silence. Absent means
     # no fresh unprojected operator receipt exists at all.
@@ -3985,6 +4320,40 @@ def _route_payload(
             payload["projection_ends_at"] = (
                 "improvement discovery depends on bytes it would create; projection ends there"
             )
+    # T-2330 / SRC-490 R001-R002: ONE machine-readable continuation disposition
+    # beside the readable action. A phase name alone must not imply that another
+    # invocation is required: while a healthy declared-family gate holds the
+    # frozen tree, the routed phase step is projected as the successor action
+    # and the top-level action is withheld, instead of asking the host to run
+    # the same REVIEW/BUILD step again with nothing executable to do.
+    try:
+        from saipen_engine import continuation as _continuation
+        from saipen_engine.inflight import lane as _inflight_lane
+        from saipen_engine.paths import project_identity as _project_identity
+
+        _lane = _inflight_lane(project_root)
+        _continuation_projection = _continuation.project(
+            state,
+            routed,
+            subject=subject,
+            lane=_lane,
+            recovery_pending=bool(route.get("pending")),
+            recovery_conflict=False,
+            project_ref=_project_identity(project_root),
+        )
+        payload["continuation"] = _continuation_projection
+        if _continuation_projection["disposition"] == _continuation.AWAITING_VERIFICATION:
+            payload["pending_action"] = payload.get("action")
+            payload["action"] = None
+            payload["action_envelope"] = None
+            payload["execution_instruction"] = (
+                "AWAITING_VERIFICATION: awaited_operation names the running gate. "
+                "Do not execute another phase step for the routed objective until "
+                "its completion event; independent_work lists optional read-only "
+                "work that cannot change the frozen tree."
+            )
+    except Exception:  # a projection never breaks routing
+        payload["continuation"] = None
     return payload
 
 
@@ -4242,9 +4611,9 @@ def _continue_chain(
                 _route_once(project_root, reconciled=reconciliation) if step_ok else None
             )
             if after_route is not None and after_route["emitted"] is not None:
-                # T-1792: the chain's own write (a finish, a claim) can stale
-                # the receipt the next route needs; the same one revalidation
-                # per cc applies here.
+                # T-1792: the chain's own write can stale the receipt. The
+                # finish plan persists this repair route for restart; only a
+                # native host caller carries the hard inline deadline.
                 after_route = _auto_doctor(
                     project_root, after_route, reconciliation, doctor_budget,
                     deadline=deadline,
@@ -4513,8 +4882,14 @@ def _auto_doctor(
     remaining = _remaining()
     if (
         remaining is not None
-        and remaining < _DOCTOR_MIN_INLINE_STEP_SECONDS
+        and remaining < max(
+            _DOCTOR_MIN_INLINE_STEP_SECONDS,
+            _DOCTOR_VALIDATOR_ESTIMATE_SECONDS + _DOCTOR_MIN_INLINE_STEP_SECONDS,
+        )
     ):
+        record["defer_reason"] = "VALIDATOR_ESTIMATE_EXCEEDS_REMAINING_BUDGET"
+        record["estimated_seconds"] = _DOCTOR_VALIDATOR_ESTIMATE_SECONDS
+        record["remaining_seconds"] = round(remaining, 3)
         return _defer(record, canonical_cmd, "validate")
     budget["left"] = budget.get("left", 0) - 1
 
@@ -4664,10 +5039,15 @@ def _next_action(
     reconciliation: dict | None = None,
     fallthrough_to_improve: bool = False,
     dry_run: bool = False,
+    host_bounded: bool = False,
 ) -> int:
     # T-2109: the host boundary answers in bounded time. The clock starts
-    # BEFORE routing so the projection is charged to the budget too.
-    deadline = time.monotonic() + _continue_inline_budget_seconds()
+    # BEFORE routing so the projection is charged to the budget too. Direct
+    # CLI/in-process callers retain T-1792's unbounded canonical repair.
+    deadline = (
+        time.monotonic() + _continue_inline_budget_seconds()
+        if host_bounded else None
+    )
     route = _route_once(project_root, reconciled=reconciliation)
     doctor_budget = {"left": 5}
     if route["emitted"] is not None and fallthrough_to_improve:
@@ -4768,10 +5148,11 @@ def _explain_next(project_root: Path, as_json: bool) -> int:
     if not state_path.is_file():
         _emit({"ok": False, "code": "NOT_SAIPEN_PROJECT"}, as_json)
         return 3
+    # T-2279: corrupt evidence no longer refuses this read-only diagnostic;
+    # the router carries it as `recovery-corrupt` with the working
+    # inspection command.
     pending, conflicts, _corrupt = _scan_full(project_root)
-    if _corrupt:
-        _emit(_corrupt_refusal(_corrupt), as_json)
-        return 1
+    _corrupt_ids = [rec["op_id"] for rec in _corrupt]
     try:
         snap = snapshot.ProjectSnapshot.capture(project_root, lean=True)
     except (OSError, ValueError) as exc:
@@ -4830,6 +5211,8 @@ def _explain_next(project_root: Path, as_json: bool) -> int:
         queued_source=queued_source_projection(project_root),
         pending_append=pending_append_projection(project_root),
         future_gate=future_gate_projection(project_root, board_text),
+        project_root=project_root,
+        corrupt_ops=_corrupt_ids,
     )
     # Explain the executable route, including the same conformance and closure
     # gates used by status/next/continue. A raw route can name a refused action.
@@ -4893,6 +5276,23 @@ def _explain_next(project_root: Path, as_json: bool) -> int:
             "WAIT_USER requires human-owned information or authority"
         ),
     }
+    # SAIHANDOFF 30.11.26: every resume answers the historical truth in the
+    # SAME payload, so an agent that only calls `continue`/`next` never has to
+    # guess whether the ledger is complete, partially accepted or unrepaired.
+    # SAIHANDOFF VI F06: the capture already holds the history snapshot, so
+    # the layered truth is derived from CURRENT observed facts -- no second
+    # scan.
+    try:
+        from saipen_engine.history_retention import status as _history_status
+
+        current_errors: list[str] | None = None
+        if snap.history is not None:
+            from saipen_engine.log import snapshot_contract_errors
+
+            current_errors = snapshot_contract_errors(snap.history)
+        payload["history"] = _history_status(project_root, errors=current_errors)
+    except Exception:  # a diagnosis never fails routing
+        payload["history"] = {"history_status": "UNKNOWN", "history_complete": None}
     _emit(payload, as_json)
     return 0
 
@@ -4907,6 +5307,12 @@ def _recover(project_root: Path, args: list[str], as_json: bool, dry_run: bool =
     migrate_generation = False
     normalize_log_requested = False
     quarantine_tail_requested = False
+    accept_history_loss_requested = False
+    standing_policy_requested = False
+    standing_scope = "project"
+    standing_revoke = False
+    history_authority: str | None = None
+    history_authority_file: str | None = None
     # T-1382: the OPERATOR'S duplicate-id decision, carried as content-bound
     # record digests. `--resolve-duplicate-id <T-###>` names the duplicated
     # identity; `--keep` / `--reassign` name the two records by their digest.
@@ -5003,6 +5409,73 @@ def _recover(project_root: Path, args: list[str], as_json: bool, dry_run: bool =
             # STATE.last_event, never named by the caller.
             quarantine_tail_requested = True
             index += 1
+            continue
+        if token == "accept-history-loss":
+            # SAIHANDOFF 30.11.26: the owner-authorized exit for an explicitly
+            # retired historical boundary. It takes the captured authority
+            # receipt, never free prose, and no other argument: the edges are
+            # READ from the live ledger and the operator decision, not named.
+            accept_history_loss_requested = True
+            index += 1
+            continue
+        if token == "standing-policy":
+            # T-2280 / SAIHANDOFF VI F01/F04/F05: capture the operator's
+            # standing retention policy ONCE so eligible cleanup never repeats
+            # the per-gap ceremony. The trusted channel is the CLOSED policy
+            # capsule (`saipen authority capture --file <capsule.json>`, then
+            # --authority SRC-###, or --authority-file <capsule path>): an
+            # unrelated handoff or receipt cannot parse as a grant; the durable
+            # identity-bound record survives source receipt archival.
+            standing_policy_requested = True
+            index += 1
+            continue
+        if token == "--scope":
+            if index + 1 >= len(args):
+                return _refuse(
+                    "usage: recover standing-policy --scope <project|fleet> "
+                    "(missing scope)"
+                )
+            scope_value = args[index + 1].strip()
+            if scope_value not in ("project", "fleet"):
+                return _refuse(
+                    "recover standing-policy --scope takes 'project' or 'fleet', "
+                    f"never {scope_value!r}"
+                )
+            standing_scope = scope_value
+            index += 2
+            continue
+        if token == "--revoke":
+            standing_revoke = True
+            index += 1
+            continue
+        if token == "--authority":
+            if index + 1 >= len(args):
+                return _refuse(
+                    "usage: recover accept-history-loss --authority SRC-### "
+                    "(missing captured operator receipt)"
+                )
+            authority_value = args[index + 1].strip()
+            if re.fullmatch(r"SRC-\d+", authority_value) is None:
+                return _refuse(
+                    "recover accept-history-loss --authority takes a captured "
+                    "source receipt id (SRC-###), never free text"
+                )
+            history_authority = authority_value
+            index += 2
+            continue
+        if token == "--authority-file":
+            if index + 1 >= len(args):
+                return _refuse(
+                    "usage: recover accept-history-loss --authority-file "
+                    "<operator SAIHANDOFF path> (missing file)"
+                )
+            history_authority_file = args[index + 1].strip()
+            if not history_authority_file:
+                return _refuse(
+                    "recover accept-history-loss --authority-file needs the exact "
+                    "operator handoff document path"
+                )
+            index += 2
             continue
         if token == "--resolve-duplicate-id":
             if index + 1 >= len(args):
@@ -5120,6 +5593,9 @@ def _recover(project_root: Path, args: list[str], as_json: bool, dry_run: bool =
             "[resolve-blocker <SRC-###>] "
             "[resolve-next-action <SRC-###>] "
             "[--apply-approved-repair <repair_id>] "
+            "[accept-history-loss --authority SRC-### | --authority-file <path>] "
+            "[standing-policy [--scope project|fleet] [--revoke] "
+            "--authority SRC-### | --authority-file <path>] "
             "| recover inspect <op_id> | recover resolve <op_id> [--resolution <mode>]"
         )
     if keep_record_digest or reassign_record_digest:
@@ -5169,6 +5645,109 @@ def _recover(project_root: Path, args: list[str], as_json: bool, dry_run: bool =
         )
         _emit(resolved, as_json)
         return 0 if resolved.get("ok") else 1
+    if accept_history_loss_requested:
+        # SAIHANDOFF 30.11.26: bootstrap-independent by design. This branch
+        # runs BEFORE every ledger-reading repair and cannot be blocked by the
+        # contract it exists to retire: it reads only the tolerant snapshot,
+        # proves that the damage is exactly a missing parent edge, requires the
+        # captured authority receipt and writes one small atomic record.
+        if args or migrate_generation or normalize_log_requested or quarantine_tail_requested:
+            return _refuse(
+                "recover accept-history-loss combines with nothing else; it reads "
+                "the retired edges from the live ledger"
+            )
+        if not dry_run and _negotiate_capability(project_root) == "read-only":
+            return _capability_refusal(as_json)
+        if history_authority and history_authority_file:
+            return _refuse(
+                "recover accept-history-loss takes ONE authority: either "
+                "`--authority SRC-###` or `--authority-file <handoff>`, not both"
+            )
+        from saipen_engine.history_retention import accept as accept_history_loss
+
+        authority_policy = None
+        if not history_authority and not history_authority_file:
+            # T-2294 R002: an already-captured standing retention policy is
+            # spendable directly; refusing to spend it here deadlocked
+            # projects whose only remaining action was accept-history-loss
+            # (SAIHANDOFF 03.12.26, _BZDECOMP). Fail closed with the
+            # bounded observation when nothing effective is captured.
+            from saipen_engine.history_retention import (
+                standing_policy,
+                standing_policy_observation,
+            )
+
+            authority_policy = standing_policy(project_root)
+            if authority_policy is None:
+                _emit(
+                    {
+                        "ok": False,
+                        "code": "AUTHORITY_REQUIRED",
+                        "detail": "no effective standing retention policy is "
+                        "captured for this project; capture it once with "
+                        "`saipen recover standing-policy --authority-file "
+                        "<operator SAIHANDOFF path>`, or pass `--authority "
+                        "SRC-###` / `--authority-file <handoff>` explicitly",
+                        "standing_policy": standing_policy_observation(project_root),
+                    },
+                    as_json,
+                )
+                return 1
+        accepted = accept_history_loss(
+            project_root,
+            _agent_for(project_root),
+            authority=history_authority,
+            dry_run=dry_run,
+            authority_file=history_authority_file,
+            authority_policy=authority_policy,
+        )
+        _emit(accepted.to_dict(), as_json)
+        return 0 if accepted.ok else 1
+    if standing_policy_requested:
+        # T-2280 / SAIHANDOFF VI F01: the ONE place the operator's standing
+        # retention policy is captured. Authority is the CLOSED capsule the
+        # operator supplied (captured via `saipen authority capture`, spent
+        # here through --authority SRC-### or --authority-file <capsule>).
+        # The durable identity-bound record under
+        # `.saipen/recovery/history-retention/policy.json` (project) or the
+        # bound home's (fleet) is what `continue` later spends; it survives
+        # restart, source receipt archival and ticket closure, and it can be
+        # revoked only through the same capsule authority.
+        if args or migrate_generation or normalize_log_requested or quarantine_tail_requested:
+            return _refuse(
+                "recover standing-policy combines with nothing else; it captures "
+                "the operator's standing retention policy"
+            )
+        if accept_history_loss_requested:
+            return _refuse(
+                "recover standing-policy and accept-history-loss are separate "
+                "decisions; run them one at a time"
+            )
+        if not dry_run and _negotiate_capability(project_root) == "read-only":
+            return _capability_refusal(as_json)
+        from saipen_engine.history_retention import establish_standing_policy
+
+        established = establish_standing_policy(
+            project_root,
+            _agent_for(project_root),
+            authority_file=history_authority_file,
+            authority=history_authority,
+            scope=standing_scope,
+            revoke=standing_revoke,
+            dry_run=dry_run,
+        )
+        _emit(established.to_dict(), as_json)
+        return 0 if established.ok else 1
+    if history_authority is not None or history_authority_file is not None:
+        route = (
+            f"--authority {history_authority}"
+            if history_authority
+            else f'--authority-file "{history_authority_file}"'
+        )
+        return _refuse(
+            "recover --authority/--authority-file mean nothing without "
+            f"`accept-history-loss`; run `saipen recover accept-history-loss {route}`"
+        )
     if quarantine_tail_requested:
         # A targeted repair like `normalize-log`: it runs before the
         # pending-operation machinery, which reads the ledger this repair
@@ -5390,10 +5969,15 @@ def _recover(project_root: Path, args: list[str], as_json: bool, dry_run: bool =
 
         plan_ops = []
         for op_id in pending:
-            record, err = decode_operation_record(
+            # decode_operation_record returns a strict dict, never a
+            # (record, err) tuple; a 2-tuple unpack here silently read
+            # record='ok', err='record' (truthy -> plan always empty) and a
+            # refusal dict raised ValueError (T-2294 R004).
+            decoded = decode_operation_record(
                 project_root, project_root / ".saipen" / "recovery" / "ops" / op_id
             )
-            if not err:
+            if decoded.get("ok"):
+                record = decoded["record"]
                 plan_ops.append(
                     {
                         "op_id": op_id,
@@ -5404,20 +5988,34 @@ def _recover(project_root: Path, args: list[str], as_json: bool, dry_run: bool =
                         ],
                     }
                 )
-        _emit(
-            {
-                "ok": True,
-                "code": "DRY_RUN_PLAN",
-                "action": "recover",
-                "pending_ops": pending,
-                "plan": plan_ops,
-                "adopt_legacy": adopt_legacy,
-                "attest_legacy_done": attest_legacy_done,
-                "resolve_blocker": resolve_blocker,
-                "detail": "planned replay targets; no writes",
-            },
-            as_json,
-        )
+            else:
+                plan_ops.append(
+                    {
+                        "op_id": op_id,
+                        "decode": "REFUSED",
+                        "code": decoded.get("code"),
+                        "detail": decoded.get("detail"),
+                    }
+                )
+        payload = {
+            "ok": True,
+            "code": "DRY_RUN_PLAN",
+            "action": "recover",
+            "pending_ops": pending,
+            "plan": plan_ops,
+            "conflicts": _conflicts,
+            "adopt_legacy": adopt_legacy,
+            "attest_legacy_done": attest_legacy_done,
+            "resolve_blocker": resolve_blocker,
+            "detail": "planned replay targets; no writes",
+        }
+        if _conflicts:
+            payload["conflict_ops"] = _conflicts
+            payload["detail"] = (
+                "planned replay targets; unresolved conflict(s) block settlement: "
+                + ", ".join(_conflicts)
+            )
+        _emit(payload, as_json)
         return 0
     if _negotiate_capability(project_root) == "read-only":
         return _capability_refusal(as_json)
@@ -5812,6 +6410,13 @@ def _crew_liveness(
     silently re-printed forever. Any carrier without a fingerprint is engine
     progress (a mechanical stage executed, or the circuit finished) and clears
     the projection. Read-only sessions and --dry-run never write it.
+
+    T-2358: one CREW_BLOCKED shape is NOT an actionable carrier -- the circuit
+    held by closure-blocking tickets. The same state is WAIT_EXTERNAL in the
+    automation transport (T-2343), because its resolution needs the named
+    external/operator action, not another poll. Calling that repetition an
+    "execution/conformance failure" was a false accusation against a correct
+    wait, so that shape reports a truthful non-stall boundary instead.
     """
     if dry_run or capability == "read-only":
         return {}
@@ -5823,6 +6428,30 @@ def _crew_liveness(
     if not fingerprint:
         liveness_clear(project_root)
         return {}
+    if (getattr(result, "code", None) or data.get("code")) == "CREW_BLOCKED":
+        # ONE owner decides "this block is the external boundary":
+        # crew_blocked_wait returns a WAIT only for closure-blocking tickets,
+        # never for ordinary workable work or missing convergence evidence.
+        from saipen_engine.crew import crew_blocked_wait
+
+        reason = str(data.get("reason") or "")
+        problems = [part.strip() for part in reason.split(";") if part.strip()]
+        wait = crew_blocked_wait(data.get("plan"), problems)
+        if wait:
+            liveness_clear(project_root)
+            return {
+                "liveness": {
+                    "stalled": False,
+                    "verdict": "CREW_BLOCKED_EXTERNAL",
+                    "blocked_by": re.findall(r"T-\d+", wait),
+                    "detail": (
+                        "the circuit has no executable action; the named "
+                        "closure-blocking ticket(s) are an external/operator "
+                        "boundary, so repeating this command cannot change the "
+                        "state -- do not poll"
+                    ),
+                }
+            }
     verdict = record_actionable(project_root, str(fingerprint))
     if verdict["stalled"]:
         return {
@@ -5899,6 +6528,8 @@ def _start(project_root: Path, args: list[str], as_json: bool, dry_run: bool) ->
             )
             return 2
         text = decoded
+    task_file_arg: str | None = None
+    task_attachment: dict | None = None
     if opts.get("file") is not None:
         # T-1363 field finding: a long request cannot be transcribed as hex by
         # a weak model -- measured, twice, corrupted both times. A file written
@@ -5907,8 +6538,10 @@ def _start(project_root: Path, args: list[str], as_json: bool, dry_run: bool) ->
         source = Path(opts["file"])
         if not source.is_absolute():
             source = project_root / source
+        task_file_arg = str(source)
         try:
-            text = source.read_text(encoding="utf-8-sig")
+            raw_bytes = source.read_bytes()
+            text = raw_bytes.decode("utf-8-sig")
         except (OSError, UnicodeDecodeError) as exc:
             _emit(
                 {
@@ -5920,6 +6553,17 @@ def _start(project_root: Path, args: list[str], as_json: bool, dry_run: bool) ->
                 as_json,
             )
             return 2
+        # SRC-490 R003: the delivery identity is recorded beside the request,
+        # so the exact source bytes stay distinguishable from a model-authored
+        # summary and are preserved before any requirement derivation.
+        import hashlib as _hashlib
+
+        task_attachment = {
+            "delivery": "host_file",
+            "path": task_file_arg,
+            "sha256": _hashlib.sha256(raw_bytes).hexdigest(),
+            "size_bytes": len(raw_bytes),
+        }
         if opts.get("hex") is not None or positional:
             _emit(
                 {
@@ -5975,6 +6619,8 @@ def _start(project_root: Path, args: list[str], as_json: bool, dry_run: bool) ->
         verify=opts.get("verify"),
         dry_run=dry_run,
         supersede_ingress=supersede_ingress,
+        task_file=task_file_arg,
+        attachment=task_attachment,
     )
     if result.get("code") == "STARTED":
         state_path = _state_path(project_root)
@@ -6002,6 +6648,13 @@ def _start(project_root: Path, args: list[str], as_json: bool, dry_run: bool) ->
             f"Do not claim or mutate source for {result.get('ticket')}; "
             f"execute {result.get('action')} for {result.get('active_ticket')}."
         )
+    # T-2309: the first output contract travels with the first action, so the
+    # normal bootstrap does not cost a separate style call before any work.
+    from saipen_engine.chat_style import presentation_summary
+
+    presentation = presentation_summary()
+    if presentation:
+        result.setdefault("presentation", presentation)
     _emit(result, as_json)
     return 0 if result.get("ok") else 1
 
@@ -6061,10 +6714,24 @@ def _converge_home_binding(
         return 1
     home_access, _home_reason = persisted_home_access(fields.get("saipen_home"))
     if home_access == HOME_USABLE:
+        # T-2292 / SAIHANDOFF IX Wave A: a USABLE but divergent named home is
+        # not dead. Byte divergence between two legitimate installs of the
+        # same generation (the dev source and its installed projection) is an
+        # evidence-attribution fact, and the executing engine silently taking
+        # the binding on alternate invocation is the measured E-25434 /
+        # E-25437 / E-25523 oscillation. Only a strictly NEWER running
+        # generation upgrades a usable binding; anything else keeps it.
+        from saipen_engine.install_identity import (
+            diagnose_install_mismatch,
+            generation_upgrade,
+        )
+
+        if not generation_upgrade(diagnose_install_mismatch(fields.get("saipen_home"))):
+            return None
         if (
             not allow_divergent
             or fields.get("execution_intent") not in ("goal", "converge")
-            or binding_brake(fields) is not None
+            or binding_brake(fields, root=project_root) is not None
         ):
             return None
         from saipen_engine.board import operator_gates
@@ -6085,6 +6752,206 @@ def _converge_home_binding(
     return 1
 
 
+def _reconciliation_signature(reconciliation: dict) -> tuple:
+    """The identity of a refusal for chain-progress detection (F03).
+
+    Two refusals with the same signature name the same condition: repeating
+    the same recovery against it cannot advance the state, so the chain must
+    stop instead of looping. The signature is the code, the advertised route
+    and the decision set -- never timestamps or incidental prose.
+    """
+    decisions = reconciliation.get("operator_decisions") or []
+    return (
+        str(reconciliation.get("code") or ""),
+        str(reconciliation.get("canonical_next_command") or ""),
+        str(reconciliation.get("terminal_disposition") or ""),
+        tuple(
+            sorted(
+                (
+                    str(item.get("command") or ""),
+                    tuple(sorted(str(t) for t in item.get("tickets") or ())),
+                )
+                for item in decisions
+                if isinstance(item, dict)
+            )
+        ),
+    )
+
+
+def _retired_range_adoption_decision(reconciliation: dict) -> list[str] | None:
+    """The ticket ids of an adoption refusal the ACCEPTED range explains.
+
+    T-2280 / SAIHANDOFF V F02: RECONCILE_REAUTH_REQUIRED carries several
+    decision kinds; only the legacy-adoption refusals whose records the
+    refusal itself proves fell inside the owner-accepted retired range
+    (``retired_range: true``) are historical consequences of an accepted
+    loss. Any other decision in the set -- a board repair approval, a
+    lifecycle refusal, a counter refusal -- makes the whole refusal genuine:
+    partial auto-adoption could only split an operator's plan.
+    """
+    if str(reconciliation.get("code") or "") != "RECONCILE_REAUTH_REQUIRED":
+        return None
+    decisions = reconciliation.get("operator_decisions") or []
+    refused = reconciliation.get("refused") or []
+    if not decisions or not refused:
+        return None
+    ids: list[str] = []
+    for item in refused:
+        if not isinstance(item, dict):
+            return None
+        if str(item.get("kind") or "") != "attest":
+            return None  # a non-adoption refusal keeps the refusal genuine
+        if item.get("retired_range") is not True:
+            return None  # an unproven record stays an operator decision
+        tid = str(item.get("ticket") or "")
+        if re.fullmatch(r"T-\d+", tid) is None:
+            return None
+        ids.append(tid)
+    advertised: set[str] = set()
+    for item in decisions:
+        if not isinstance(item, dict):
+            return None
+        command = str(item.get("command") or "")
+        if not command.startswith("saipen recover --adopt-legacy"):
+            return None  # a pending decision of another kind stays genuine
+        advertised.update(str(t) for t in (item.get("tickets") or ()))
+    if not advertised or advertised != set(ids):
+        return None  # the advertised plan must answer exactly these records
+    return sorted(set(ids))
+
+
+def _eligible_automatic_recovery(reconciliation: dict, project_root: Path) -> bool:
+    """True when the standing policy pre-authorizes this refusal's class."""
+    from saipen_engine.history_retention import ACCEPTANCE_ROUTE, policy_permits, standing_policy
+
+    if reconciliation.get("code") == "HISTORY_LEDGER_CORRUPT" and (
+        reconciliation.get("canonical_next_command") == ACCEPTANCE_ROUTE
+    ):
+        try:
+            return policy_permits(standing_policy(project_root), "missing-parent-edge")
+        except Exception:  # noqa: BLE001 - never invent authority
+            return False
+    if _retired_range_adoption_decision(reconciliation) is not None:
+        try:
+            return policy_permits(standing_policy(project_root), "retired-range-adoption")
+        except Exception:  # noqa: BLE001 - never invent authority
+            return False
+    return False
+
+
+def _successor_advertisement(
+    project_root: Path, reconciliation: dict, *, progressed: bool
+) -> dict:
+    """The automatic-successor fields, or the honest no-progress stop.
+
+    SAIHANDOFF VII Wave B: the durable continuation ledger records how the
+    last invocation ended. An eligible remaining refusal advertises the
+    deferred successor while progress just happened or the condition is
+    fresh; when the SAME refusal ended the PREVIOUS invocation with no
+    progress either, a fresh successor would only repeat it, so the payload
+    reports `automatic_recovery_status: no-progress` instead -- the host's
+    retry loop stops, the scoped route stays executable by hand, and a
+    genuine operator decision is never masked (the envelope never reached
+    here for one).
+    """
+    if not _eligible_automatic_recovery(reconciliation, project_root):
+        return {}
+    from saipen_engine.history_retention import (
+        continuation_signature_key,
+        read_continuation_progress,
+    )
+
+    signature = _reconciliation_signature(reconciliation)
+    prior = read_continuation_progress(project_root)
+    if (
+        prior is not None
+        and prior.get("signature") == continuation_signature_key(signature)
+        and prior.get("progressed") is False
+        and not progressed
+    ):
+        return {
+            "automatic_recovery_status": "no-progress",
+            "automatic_recovery_note": (
+                "the same eligible refusal ended two successive continuations "
+                "without progress; an automatic successor would only repeat "
+                "it -- this condition needs operator attention, and the "
+                "scoped route below remains executable by hand"
+            ),
+        }
+    return {
+        "automatic_recovery_command": "saipen continue",
+        "automatic_recovery_note": (
+            "the remaining condition is pre-authorized by the "
+            "standing operator policy; a fresh `saipen continue` "
+            "executes it inline and resumes the objective"
+        ),
+    }
+
+
+def _next_automatic_recovery(reconciliation: dict, project_root: Path):
+    """Execute the ONE next eligible inline recovery, or None (F03 chain).
+
+    Returns ``(recovery_result_dict_or_None, reconciled_after)``: the second
+    element is the reconciliation to judge next (the same refusal when the
+    class is not eligible, the post-repair one when a recovery executed);
+    the first is None when the recovery verb itself refused -- no progress
+    happened and the chain's signature check decides what remains.
+    Fail-closed: a refusal outside the two standing-policy classes changes
+    nothing, and the recovery verb itself re-proves its own damage class.
+    """
+    from saipen_engine.history_retention import ACCEPTANCE_ROUTE, policy_permits, standing_policy
+
+    policy = standing_policy(project_root)
+    if reconciliation.get("code") == "HISTORY_LEDGER_CORRUPT" and (
+        reconciliation.get("canonical_next_command") == ACCEPTANCE_ROUTE
+    ):
+        if not policy_permits(policy, "missing-parent-edge"):
+            return None
+        from saipen_engine.history_retention import accept as _accept_history_loss
+
+        accepted = _accept_history_loss(
+            project_root,
+            _agent_for(project_root),
+            authority_policy=policy,
+        )
+        if not accepted.ok:
+            return None, reconciliation
+        from saipen_engine.reconcile import reconcile_protocol_state
+
+        reconciled = reconcile_protocol_state(
+            project_root, _agent_for(project_root), dry_run=False
+        )
+        return accepted.to_dict(), reconciled
+    adoption_ids = _retired_range_adoption_decision(reconciliation)
+    if adoption_ids is not None:
+        if not policy_permits(policy, "retired-range-adoption"):
+            return None
+        from saipen_engine.reconcile import reconcile_protocol_state
+
+        adopted = reconcile_protocol_state(
+            project_root,
+            _agent_for(project_root),
+            dry_run=False,
+            adopt_legacy=tuple(adoption_ids),
+        )
+        if not adopted.get("ok"):
+            # The adoption itself refused: no state changed; the (possibly
+            # new) refusal is judged by the chain's signature check.
+            return None, adopted
+        return (
+            {
+                "code": "LEGACY_ADOPTED",
+                "message": (
+                    "adopted the retired-range BOARD records under the "
+                    f"standing operator policy: {', '.join(adoption_ids)}"
+                ),
+                "tickets": adoption_ids,
+            },
+            adopted,
+        )
+    return None
+
+
 def _continue(
     project_root: Path,
     args: list[str],
@@ -6092,6 +6959,7 @@ def _continue(
     dry_run: bool,
     *,
     shortcut: bool = False,
+    host_bounded: bool = False,
 ) -> int:
     """Resume the persisted execution intent through the canonical router.
 
@@ -6104,6 +6972,8 @@ def _continue(
     """
     from saipen_engine.commands import resume_policy
 
+    host_bounded = host_bounded or "--host-bounded" in args
+    args = [arg for arg in args if arg != "--host-bounded"]
     if tuple(args) not in resume_policy()["arguments"]:
         detail = (
             "Use: gg <objective>"
@@ -6153,17 +7023,91 @@ def _continue(
         _emit(_corrupt_refusal(corrupt), as_json)
         return 1
     if conflicts:
-        _emit(
-            {
-                "ok": False,
-                "code": "RECOVERY_CONFLICT",
-                "op_ids": conflicts,
-                "detail": "continuation cannot guess through unresolved recovery conflict(s): "
-                + ", ".join(conflicts),
-            },
-            as_json,
-        )
-        return 1
+        # T-2294 R003 (SAIHANDOFF 03.12.26, _BZDECOMP): a byte-clean
+        # post-verify CONFLICT whose only failure is an unaccepted
+        # missing-parent edge is spendable through the captured standing
+        # retention policy BEFORE the refusal -- the closed deadlock
+        # (continue refuses RECOVERY_CONFLICT, resolve fails NEEDS_REPAIR,
+        # accept-history-loss demanded re-supplied authority) had no single
+        # exit. Only a genuinely conflicting op still refuses, and now it
+        # names the inspect route instead of a null next command.
+        from saipen_engine.reconcile import recovery_conflict_guidance
+
+        guidance = recovery_conflict_guidance(project_root, conflicts)
+        if guidance.get("spend_standing_policy") and not dry_run:
+            from saipen_engine.history_retention import accept as accept_history_loss
+
+            accepted = accept_history_loss(
+                project_root,
+                _agent_for(project_root),
+                authority_policy=guidance.get("policy"),
+            )
+            if accepted.ok:
+                # The acceptance removed the ledger gap that made the op's
+                # post-write verify fail. A byte-clean conflict whose only
+                # blocker was that gap is now resolvable as ACCEPT_LIVE --
+                # complete the escape automatically instead of demanding one
+                # more manual `recover resolve` (T-2294 R003). ACCEPT_LIVE
+                # never writes canonical bytes; a still-failing verify keeps
+                # the conflict and the refusal below names the route.
+                from saipen_engine.journal import (
+                    RESOLUTION_ACCEPT_LIVE,
+                    resolve_conflict,
+                )
+
+                for _conflict_op in list(conflicts):
+                    resolved = resolve_conflict(
+                        project_root,
+                        _conflict_op,
+                        RESOLUTION_ACCEPT_LIVE,
+                        _agent_for(project_root),
+                    )
+                    if not resolved.get("ok"):
+                        break
+                pending, conflicts, corrupt = _scan_full(project_root)
+                if corrupt:
+                    _emit(_corrupt_refusal(corrupt), as_json)
+                    return 1
+        if conflicts and guidance.get("accepted_history_gap") and not dry_run:
+            # T-2294 R006 (F02): the acceptance is ALREADY durable -- a
+            # prior process committed it and stopped before settlement, so
+            # the original policy-spend eligibility no longer applies. Execute
+            # the exact settlement `recover` performs on the byte-clean
+            # conflicts instead of refusing with a dead end. A genuinely
+            # conflicting op is never byte-clean, and re-detection after
+            # settlement keeps the refusal below as the fail-closed answer.
+            from saipen_engine.journal import (
+                RESOLUTION_ACCEPT_LIVE,
+                resolve_conflict,
+            )
+
+            for _conflict_op in list(conflicts):
+                resolved = resolve_conflict(
+                    project_root,
+                    _conflict_op,
+                    RESOLUTION_ACCEPT_LIVE,
+                    _agent_for(project_root),
+                )
+                if not resolved.get("ok"):
+                    break
+            pending, conflicts, corrupt = _scan_full(project_root)
+            if corrupt:
+                _emit(_corrupt_refusal(corrupt), as_json)
+                return 1
+        if conflicts:
+            _emit(
+                {
+                    "ok": False,
+                    "code": "RECOVERY_CONFLICT",
+                    "op_ids": conflicts,
+                    "detail": "continuation cannot guess through unresolved recovery conflict(s): "
+                    + ", ".join(conflicts),
+                    "canonical_next_command": guidance.get("next_command")
+                    or ("saipen recover inspect " + conflicts[0] if conflicts else None),
+                },
+                as_json,
+            )
+            return 1
     if pending:
         if dry_run:
             # CORE-002: `continue --dry-run` PROJECTS recovery instead of
@@ -6177,10 +7121,13 @@ def _continue(
 
             plan_ops = []
             for op_id in pending:
-                record, err = decode_operation_record(
+                # decode_operation_record returns a strict dict, never a
+                # (record, err) tuple (T-2294 R004).
+                decoded = decode_operation_record(
                     project_root, project_root / ".saipen" / "recovery" / "ops" / op_id
                 )
-                if not err:
+                if decoded.get("ok"):
+                    record = decoded["record"]
                     plan_ops.append(
                         {
                             "op_id": op_id,
@@ -6191,6 +7138,15 @@ def _continue(
                                 for t in record.get("targets", [])
                                 if isinstance(t, dict)
                             ],
+                        }
+                    )
+                else:
+                    plan_ops.append(
+                        {
+                            "op_id": op_id,
+                            "decode": "REFUSED",
+                            "code": decoded.get("code"),
+                            "detail": decoded.get("detail"),
                         }
                     )
             _emit(
@@ -6319,8 +7275,135 @@ def _continue(
             project_root, _agent_for(project_root), dry_run=dry_run
         )
     if not reconciliation.get("ok"):
-        _emit(reconciliation, as_json)
-        return 1
+        # T-2280 / SRC-461 SS3/SS7 (F05) + SAIHANDOFF V F02/F03: an
+        # administrative refusal that the operator's STANDING policy already
+        # resolves is not a stop. Continuation executes the eligible recovery
+        # inline and resumes the objective:
+        # `continue -> diagnose -> recover -> revalidate -> resume`.
+        #
+        # Eligibility is narrow and fail-closed, per refusal class:
+        #   * HISTORY_LEDGER_CORRUPT whose own route names the acceptance
+        #     (the pure missing-parent retention gap), under a standing
+        #     policy that permits the class;
+        #   * RECONCILE_REAUTH_REQUIRED whose every operator decision is a
+        #     legacy adoption the refusal itself proves fell inside the
+        #     owner-ACCEPTED retired range (`retired_range: true`), under a
+        #     standing policy that permits that class -- the measured
+        #     AUDAPACK shape: the adoption decisions were the direct
+        #     consequence of the accepted loss, not new ambiguities.
+        # Never in a read-only or preview session, and the recovery verbs
+        # themselves re-prove the damage class. Anything else keeps the
+        # refusal with its executable route: a genuine operator decision is
+        # still a decision (SS6). A preview that cannot execute the recovery
+        # still must not understate what the next mutable `continue` will do
+        # (SS7: the recovery is an automatic successor action, never a
+        # request for the operator to type it).
+        #
+        # F03: recovery CHAINS. A successful repair must not stop the
+        # continuation when another eligible administrative condition is
+        # revealed underneath (history gap -> acceptance -> legacy adoption ->
+        # objective). The chain is progress-aware, never an unbounded retry:
+        # each step must materially change the state (a written record, new
+        # adoption events), an identical refusal after a step ends the chain,
+        # and a refusal that names no eligible class ends it. Remaining
+        # genuine restrictions stay scoped; independent authorized work
+        # stays actionable; no extra manual `cc` is owed for another
+        # recoverable administrative condition.
+        from saipen_engine.history_retention import (
+            ACCEPTANCE_ROUTE,
+            policy_permits,
+            standing_policy,
+        )
+
+        auto_recoveries: list[dict] = []
+        planned_automatic = False
+        read_only_session = _negotiate_capability(project_root) == "read-only"
+        # The refusal signature that ended the previous step: an identical
+        # signature proves no progress and stops the chain (no retry loop).
+        seen_signatures: set[tuple] = set()
+        for _step in range(8):  # bounded: every step must advance or end
+            if dry_run or read_only_session:
+                if _step == 0 and _eligible_automatic_recovery(
+                    reconciliation, project_root
+                ):
+                    planned_automatic = True
+                break
+            signature = _reconciliation_signature(reconciliation)
+            if signature in seen_signatures:
+                break  # an unchanged refusal after a repair is not progress
+            seen_signatures.add(signature)
+            step = _next_automatic_recovery(reconciliation, project_root)
+            if step is None:
+                break
+            recovered, reconciliation = step
+            if recovered is not None:
+                auto_recoveries.append(recovered)
+        if not reconciliation.get("ok"):
+            # F05 (SAIHANDOFF VI §7): the bounded inline envelope is a
+            # technical deadline, never an operator-facing ceiling. When the
+            # chain ends while the remaining refusal is STILL
+            # standing-policy-eligible, the payload names the executable
+            # DEFERRED automatic successor -- a fresh `saipen continue` -- so
+            # the host resumes across the execution boundary without another
+            # manual cc, with no new scheduler: the durable records make the
+            # replay idempotent (an accepted boundary is ALREADY_ACCEPTED,
+            # never a duplicate transaction).
+            #
+            # SAIHANDOFF VII Wave B: the advertisement is durable-progress
+            # gated. Two consecutive invocations that ended on the SAME
+            # eligible refusal without progress mean no step can move the
+            # condition; a fresh successor would only repeat what the host
+            # already ran, so the payload reports the state honestly instead
+            # and the scoped route stays executable by hand.
+            successor_fields = _successor_advertisement(
+                project_root, reconciliation, progressed=bool(auto_recoveries)
+            )
+            if successor_fields and not (dry_run or read_only_session):
+                from saipen_engine.history_retention import record_continuation_progress
+
+                record_continuation_progress(
+                    project_root,
+                    signature=_reconciliation_signature(reconciliation),
+                    refusal_code=reconciliation.get("code"),
+                    progressed=bool(auto_recoveries),
+                )
+            if auto_recoveries:
+                # One or more repairs succeeded yet reconciliation still
+                # refuses: report both truths rather than hiding either
+                # (never a false CURRENT_PASS and never a silent swallowed
+                # repair). The remaining refusal keeps its scoped route and
+                # restriction; independent engineering stays available.
+                _emit(
+                    {
+                        **reconciliation,
+                        "automatic_history_acceptance": auto_recoveries[0],
+                        **(
+                            {"automatic_recoveries": auto_recoveries}
+                            if len(auto_recoveries) > 1
+                            else {}
+                        ),
+                        **successor_fields,
+                    },
+                    as_json,
+                )
+                return 1
+            if planned_automatic:
+                _emit(
+                    {
+                        **reconciliation,
+                        **successor_fields,
+                    },
+                    as_json,
+                )
+                return 1
+            _emit({**reconciliation, **successor_fields}, as_json)
+            return 1
+        # The standing policy cleared every eligible refusal inline; the
+        # continuation below routes the original objective from the
+        # reconciled state. The durable acceptance/adoption records under
+        # .saipen/recovery/history-retention/ and the adoption DEC events are
+        # the single journal of that recovery (no duplicate events); the
+        # success payload below still reports the resulting history status.
     # A dry-run reports the reconciliation alongside the canonical command
     # plan.  It must not return early as ``REPAIRED``: aliases and explicit
     # continue have one observable route, and callers still need to see what
@@ -6374,12 +7457,13 @@ def _continue(
             reconciliation=reconciliation,
             fallthrough_to_improve=True,
             dry_run=dry_run,
+            host_bounded=host_bounded,
         )
 
     if execution_intent == "goal":
         from saipen_engine.goal_authority import budget_exhausted
 
-        if budget_exhausted(state):
+        if budget_exhausted(state, project_root):
             from saipen_engine.operations import reauthorize_valve
 
             result = reauthorize_valve(project_root, actor, dry_run=dry_run)
@@ -6400,12 +7484,19 @@ def _continue(
 
     # Goal (untripped or freshly reauthorized) and converge both derive the
     # next action from the same STATE/BOARD/complete-LOG snapshot as `next`.
+    if not dry_run:
+        from saipen_engine import operator_task as _ot
+
+        _ot.consume_continuation_ingress(
+            project_root, session_id=_ot.host_session(), consumed_by="continue"
+        )
     return _next_action(
         project_root,
         as_json,
         reconciliation=reconciliation,
         fallthrough_to_improve=True,
         dry_run=dry_run,
+        host_bounded=host_bounded,
     )
 
 
@@ -6980,6 +8071,14 @@ _TICKET_DONE_OPTIONS = {
     "--invalidated-by": "invalidation_evidence",
 }
 _TICKET_BLOCK_OPTIONS = {"--scope": "scope", "--retry_not_before": "retry_not_before"}
+#: T-1540: `ticket reblock` may also REPLACE a stale free-text reason on the
+#: same machine class. The option is reblock-only; block/unblock keep their
+#: existing grammar and take `--reason` from their positional payload.
+_REBLOCK_OPTIONS = {
+    "--scope": "scope",
+    "--retry_not_before": "retry_not_before",
+    "--reason": "reason",
+}
 #: `ticket retire` grammar. The first three are MANDATORY and each one is a
 #: separate refusal: a reason outside the registered set, evidence that does
 #: not resolve to a canonical event or an owned artifact, and an authority
@@ -7321,6 +8420,7 @@ def _source_append_command(
         supersedes=supersedes,
         label=opts["label"],
         actor=_agent_for(project_root),
+        task_file=opts["file"],
     )
     _emit(result, as_json)
     return 0 if result.get("ok") else 1
@@ -7348,6 +8448,11 @@ def _source(project_root: Path, args: list[str], as_json: bool, dry_run: bool) -
       retire <SRC>      retire a STALE, non-actionable receipt: cold copy of
                         the original bytes, tombstone out of CURRENT gating
                         (mutating; reason classes in SOURCES.md)
+      repair-contract <SRC>
+                        restore a seed-residue Contract head from the newest
+                        surviving immutable revision, rebuilding the coverage
+                        skeleton with UNKNOWN dispositions (mutating; refuses
+                        every other shape)
 
     SOURCE BODY IS DATA: captured text is never routed as a command.
     """
@@ -7359,8 +8464,9 @@ def _source(project_root: Path, args: list[str], as_json: bool, dry_run: bool) -
                 "ok": False,
                 "code": "VALIDATION_FAILED",
                 "detail": "source needs a subcommand: capture|status|show|delta|req|"
-                "disp|quarantine|link|close|archive|purge|retire|recover|reconcile|normalize|"
-                "append|apply-append|appends",
+                "disp|quarantine|link|close|archive|purge|retire|mark-body-lost|"
+                "accept-work-loss|decompose-closed|recover|reconcile|normalize|"
+                "repair-contract|append|apply-append|appends",
             },
             as_json,
         )
@@ -7418,6 +8524,183 @@ def _source(project_root: Path, args: list[str], as_json: bool, dry_run: bool) -
         )
         _emit(result.to_dict(), as_json)
         return 0 if result.ok else 1
+    if action == "mark-body-lost":
+        # T-2325: record a provably absent active source body as immutable
+        # SOURCE_BODY_LOST with witnessed owner authority, without fabricating
+        # body bytes, contract, coverage, or PASS.
+        _opts, _pos, _opt_err = _parse_value_options(
+            rest[1:],
+            {
+                "--authority": "authority",
+                "--authority-file": "authority_file",
+                "--evidence": "evidence",
+            },
+        )
+        _mbl_usage = (
+            "source mark-body-lost needs <SRC-###> --evidence <TEXT> "
+            "[--authority SRC-### | --authority-file PATH]"
+        )
+        if not rest or not re.fullmatch(r"SRC-\d+", rest[0], re.IGNORECASE):
+            _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": _mbl_usage}, as_json)
+            return 2
+        if _opt_err:
+            _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": _opt_err}, as_json)
+            return 2
+        if _pos:
+            _emit(
+                {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": f"source mark-body-lost takes <SRC-###>; surplus: {' '.join(_pos)}",
+                },
+                as_json,
+            )
+            return 2
+        if not dry_run and _negotiate_capability(project_root) == "read-only":
+            return _capability_refusal(as_json)
+        _ho = _ensure_handover(project_root, as_json, dry_run)
+        if _ho is not None:
+            return _ho
+        from saipen_engine.operations import mark_source_body_lost as _mark_body_lost
+
+        result = _mark_body_lost(
+            project_root,
+            rest[0].upper(),
+            _agent_for(project_root),
+            authority=_opts.get("authority") or None,
+            authority_file=_opts.get("authority_file") or None,
+            evidence=str(_opts.get("evidence") or ""),
+            dry_run=dry_run,
+        )
+        _emit(result.to_dict(), as_json)
+        return 0 if result.ok else 1
+    if action == "accept-work-loss":
+        # F1: record authority-witnessed ROW_LOST Work absence as immutable
+        # SOURCE_WORK_LOST, archiving original receipt bytes verbatim, marking
+        # open requirements HISTORY_LOST (non-PASS terminal), and never
+        # fabricating PASS evidence or a Work row.
+        _cov_unrec = False
+        _raw_rest = list(rest[1:])
+        _filtered_rest: list[str] = []
+        _cov_unrec_dup = False
+        for _tok in _raw_rest:
+            if _tok == "--coverage-unrecoverable":
+                if _cov_unrec:
+                    _cov_unrec_dup = True
+                _cov_unrec = True
+            else:
+                _filtered_rest.append(_tok)
+        _opts, _pos, _opt_err = _parse_value_options(
+            _filtered_rest,
+            {
+                "--work": "work",
+                "--authority": "authority",
+                "--authority-file": "authority_file",
+                "--note": "note",
+                "--coverage-loss-authority": "coverage_loss_authority",
+                "--coverage-loss-authority-file": "coverage_loss_authority_file",
+                "--coverage-loss-evidence": "coverage_loss_evidence",
+            },
+        )
+        _awl_usage = (
+            "source accept-work-loss needs <SRC-###> --work <T-###> "
+            "(--authority <SRC-###> | --authority-file <PATH>) [--note <TEXT>] "
+            "[--coverage-unrecoverable --coverage-loss-authority <SRC-###>|--coverage-loss-authority-file <PATH> "
+            "--coverage-loss-evidence <TEXT>]"
+        )
+        if not rest or not re.fullmatch(r"SRC-\d+", rest[0], re.IGNORECASE):
+            _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": _awl_usage}, as_json)
+            return 2
+        if _cov_unrec_dup:
+            _emit(
+                {"ok": False, "code": "VALIDATION_FAILED", "detail": "duplicate option --coverage-unrecoverable"},
+                as_json,
+            )
+            return 2
+        if _opt_err:
+            _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": _opt_err}, as_json)
+            return 2
+        if _pos or not _opts.get("work"):
+            _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": _awl_usage}, as_json)
+            return 2
+        if not dry_run and _negotiate_capability(project_root) == "read-only":
+            return _capability_refusal(as_json)
+        _ho = _ensure_handover(project_root, as_json, dry_run)
+        if _ho is not None:
+            return _ho
+        from saipen_engine.operations import accept_source_work_loss as _accept_work_loss
+
+        result = _accept_work_loss(
+            project_root,
+            rest[0].upper(),
+            str(_opts["work"]).upper(),
+            _agent_for(project_root),
+            authority=_opts.get("authority") or None,
+            authority_file=_opts.get("authority_file") or None,
+            note=str(_opts.get("note") or ""),
+            coverage_unrecoverable=_cov_unrec,
+            coverage_loss_authority=_opts.get("coverage_loss_authority") or None,
+            coverage_loss_authority_file=_opts.get("coverage_loss_authority_file") or None,
+            coverage_loss_evidence=str(_opts.get("coverage_loss_evidence") or ""),
+            dry_run=dry_run,
+        )
+        _emit(result.to_dict(), as_json)
+        return 0 if result.ok else 1
+    if action == "decompose-closed":
+        # T-2327: post-closure requirement decomposition preserving closed
+        # receipt immutability while creating/binding an active successor
+        # receipt and Work for unresolved obligations.
+        _opts, _pos, _opt_err = _parse_value_options(
+            rest[1:],
+            {"--clauses-file": "clauses_file", "--work": "work"},
+        )
+        _dc_usage = (
+            "source decompose-closed needs <SRC-###> --clauses-file <JSON-PATH> "
+            "[--work T-###]"
+        )
+        if not rest or not re.fullmatch(r"SRC-\d+", rest[0], re.IGNORECASE):
+            _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": _dc_usage}, as_json)
+            return 2
+        if _opt_err:
+            _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": _opt_err}, as_json)
+            return 2
+        if _pos or not _opts.get("clauses_file"):
+            _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": _dc_usage}, as_json)
+            return 2
+        try:
+            _raw_clauses = Path(_opts["clauses_file"]).expanduser().read_text(encoding="utf-8-sig")
+            _parsed_clauses = json.loads(_raw_clauses)
+            if isinstance(_parsed_clauses, dict) and isinstance(_parsed_clauses.get("clauses"), list):
+                _parsed_clauses = _parsed_clauses["clauses"]
+            if not isinstance(_parsed_clauses, list):
+                raise ValueError("clauses file must contain a JSON list or {\"clauses\": [...]}")
+        except (OSError, ValueError) as exc:
+            _emit(
+                {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": f"clauses file unreadable: {exc}",
+                },
+                as_json,
+            )
+            return 2
+        if not dry_run and _negotiate_capability(project_root) == "read-only":
+            return _capability_refusal(as_json)
+        _ho = _ensure_handover(project_root, as_json, dry_run)
+        if _ho is not None:
+            return _ho
+        from saipen_engine.operations import decompose_closed_source as _decompose_closed
+
+        result = _decompose_closed(
+            project_root,
+            rest[0].upper(),
+            _agent_for(project_root),
+            clauses=_parsed_clauses,
+            successor_work=_opts.get("work") or None,
+            dry_run=dry_run,
+        )
+        _emit(result.to_dict(), as_json)
+        return 0 if result.ok else 1
     if action == "link":
         # T-1437: canonical multi-work membership. ONE source receipt may
         # legitimately produce several Work items; this adds ONE Work to the
@@ -7456,31 +8739,43 @@ def _source(project_root: Path, args: list[str], as_json: bool, dry_run: bool) -
         receipt_id = rest[0].upper()
         work_id = str(_opts.get("work") or "").strip()
         if dry_run:
-            meta = (
-                _intake_mod._read_meta(project_root, receipt_id)
-                if _intake_mod._valid_receipt_id(receipt_id)
-                else None
-            )
-            if meta is None:
-                _emit(
-                    {
-                        "ok": False,
-                        "code": "SOURCE_RECEIPT_MISSING",
-                        "detail": f"{receipt_id} is not on the active intake surface",
-                    },
-                    as_json,
-                )
+            try:
+                plan, outcome = _intake_mod._plan_link_work_to(project_root, receipt_id, work_id)
+            except (OSError, PermissionError, ValueError) as exc:
+                _emit(_intake_mod._write_refusal(exc), as_json)
                 return 1
-            members = sorted(_intake_mod.linked_works(meta))
+            if outcome is not None:
+                if outcome.get("ok"):
+                    _emit(
+                        {
+                            "ok": True,
+                            "code": "DRY_RUN_PLAN",
+                            "receipt": receipt_id,
+                            "work": work_id,
+                            "linked_work": outcome.get("linked_work"),
+                            "linked_works": outcome.get("linked_works"),
+                            "would_add": False,
+                            "targets": [],
+                            "writes": 0,
+                        },
+                        as_json,
+                    )
+                    return 0
+                _emit(outcome, as_json)
+                return 2 if outcome.get("code") == "INVALID_ID" else 1
+            assert plan is not None
             _emit(
                 {
                     "ok": True,
                     "code": "DRY_RUN_PLAN",
+                    "op_id": plan.op_id,
+                    "operation": plan.operation,
                     "receipt": receipt_id,
                     "work": work_id,
-                    "linked_work": meta.get("linked_work"),
-                    "linked_works": members,
-                    "would_add": work_id not in members,
+                    "linked_work": plan.expected.get("linked_work"),
+                    "linked_works": plan.expected.get("linked_works"),
+                    "would_add": True,
+                    "targets": [t.path for t in plan.targets],
                     "writes": 0,
                 },
                 as_json,
@@ -7533,38 +8828,35 @@ def _source(project_root: Path, args: list[str], as_json: bool, dry_run: bool) -
 
         if dry_run:
             receipt_id = rest[0].upper()
-            if not _intake_mod._valid_receipt_id(receipt_id):
-                _emit(
-                    {
-                        "ok": False,
-                        "code": "INVALID_ID",
-                        "detail": f"source rebind needs <SRC-###>, got {receipt_id!r}",
-                    },
-                    as_json,
+            try:
+                plan, refusal = _intake_mod._plan_rebind_work_to(
+                    project_root,
+                    receipt_id,
+                    _rebind_work,
+                    reason=_rebind_reason,
+                    authority=_rebind_authority,
                 )
-                return 2
-            meta = _intake_mod._read_meta(project_root, receipt_id)
-            if meta is None:
-                _emit(
-                    {
-                        "ok": False,
-                        "code": "SOURCE_RECEIPT_MISSING",
-                        "detail": f"{receipt_id} is not on the active intake surface",
-                    },
-                    as_json,
-                )
+            except (OSError, PermissionError, ValueError) as exc:
+                _emit(_intake_mod._write_refusal(exc), as_json)
                 return 1
+            if refusal is not None:
+                _emit(refusal, as_json)
+                return 2 if refusal.get("code") == "INVALID_ID" else 1
+            assert plan is not None
             _emit(
                 {
                     "ok": True,
                     "code": "DRY_RUN_PLAN",
+                    "op_id": plan.op_id,
+                    "operation": plan.operation,
                     "receipt": receipt_id,
                     "work": _rebind_work,
-                    "linked_work": meta.get("linked_work"),
-                    "linked_works": sorted(_intake_mod.linked_works(meta)),
-                    "would_rebind": str(meta.get("linked_work") or "").strip() != _rebind_work,
+                    "linked_work": plan.expected.get("previous_linked_work"),
+                    "linked_works": plan.expected.get("linked_works"),
+                    "would_rebind": True,
                     "reason": _rebind_reason,
                     "authority": _rebind_authority,
+                    "targets": [t.path for t in plan.targets],
                     "writes": 0,
                 },
                 as_json,
@@ -7772,6 +9064,29 @@ def _source(project_root: Path, args: list[str], as_json: bool, dry_run: bool) -
         _emit(result, as_json)
         return 0 if result.get("ok") else 1
 
+    if action == "repair-contract":
+        # T-2012/SRC-383: a Contract head reset to the seed residue while its
+        # immutable revisions survive leaves every gate answering
+        # CONTRACT_DRIFT and retirement refuses under live Work (T-1476), so
+        # the ONE deadlock shape gets ONE canonical repair. The verb restores
+        # the newest revision's exact bytes; it never invents a clause or a
+        # disposition.
+        if len(rest) != 1 or not re.fullmatch(r"SRC-\d+", rest[0], re.IGNORECASE):
+            _emit(
+                {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": "source repair-contract needs exactly <SRC-###>",
+                },
+                as_json,
+            )
+            return 2
+        if not dry_run and _negotiate_capability(project_root) == "read-only":
+            return _capability_refusal(as_json)
+        result = intake.repair_contract_head(project_root, rest[0], dry_run=dry_run)
+        _emit(result, as_json)
+        return 0 if result.get("ok") else 1
+
     if action == "recover":
         # T-2050: the survey alone was a dead end for a row an earlier scrub
         # moved while an ACTIVE receipt still names it. `--confirm` performs the
@@ -7849,6 +9164,18 @@ def _source(project_root: Path, args: list[str], as_json: bool, dry_run: bool) -
         if not result.get("ok"):
             _emit(result, as_json)
             return 1
+        if result.get("body_lost"):
+            auth = result.get("authority") or {}
+            print(
+                f"{result.get('receipt')}: SOURCE_BODY_LOST\n"
+                f"source_sha256: {result.get('source_sha256')}\n"
+                f"missing_body_path: {result.get('missing_body_path')}\n"
+                f"linked_work: {result.get('linked_work')}\n"
+                f"authority: {auth.get('kind')}:{auth.get('ref')} ({auth.get('sha256')})\n"
+                f"recorded_at: {result.get('recorded_at')} ({result.get('event_id')})\n"
+                f"search_evidence: {result.get('search_evidence')}"
+            )
+            return 0
         print(result["body"])
         return 0
 
@@ -8451,13 +9778,13 @@ def _source_dry_run_plan(project_root: Path, action: str, rest: list[str], as_js
 
 
 def _context(project_root: Path, args: list[str], as_json: bool, dry_run: bool) -> int:
-    """saipen context cold|hot|audit|orient (read-only)."""
+    """saipen context cold|hot|audit|orient|mission (read-only)."""
     if not args:
         _emit(
             {
                 "ok": False,
                 "code": "VALIDATION_FAILED",
-                "detail": "context needs a mode: cold|hot|audit|orient",
+                "detail": "context needs a mode: cold|hot|audit|orient|mission",
             },
             as_json,
         )
@@ -8465,6 +9792,118 @@ def _context(project_root: Path, args: list[str], as_json: bool, dry_run: bool) 
     mode = args[0]
     handoff_path = None
     surplus = args[1:]
+    if mode == "mission":
+        from saipen_engine.context import context_mission
+        from saipen_engine.log import HistoryOwnershipError
+
+        mission_ticket: str | None = None
+        mission_owner: str | None = None
+        mission_scopes: list[str] = []
+        active_scopes_map: dict[str, list[str]] | None = None
+        idx = 0
+        while idx < len(surplus):
+            tok = surplus[idx]
+            if tok == "--ticket" and idx + 1 < len(surplus):
+                mission_ticket = surplus[idx + 1]
+                idx += 2
+            elif tok.startswith("--ticket="):
+                mission_ticket = tok.split("=", 1)[1]
+                idx += 1
+            elif tok == "--owner" and idx + 1 < len(surplus):
+                mission_owner = surplus[idx + 1]
+                idx += 2
+            elif tok.startswith("--owner="):
+                mission_owner = tok.split("=", 1)[1]
+                idx += 1
+            elif tok == "--scope" and idx + 1 < len(surplus):
+                mission_scopes.extend(
+                    p.strip() for p in surplus[idx + 1].split(",") if p.strip()
+                )
+                idx += 2
+            elif tok.startswith("--scope="):
+                mission_scopes.extend(
+                    p.strip() for p in tok.split("=", 1)[1].split(",") if p.strip()
+                )
+                idx += 1
+            elif tok == "--active-scopes-json" and idx + 1 < len(surplus):
+                raw_scopes_json = surplus[idx + 1]
+                idx += 2
+                try:
+                    parsed_scopes = json.loads(raw_scopes_json)
+                    if not isinstance(parsed_scopes, dict):
+                        raise ValueError("active scopes must be a JSON object")
+                    active_scopes_map = parsed_scopes
+                except ValueError as exc:
+                    _emit(
+                        {
+                            "ok": False,
+                            "code": "VALIDATION_FAILED",
+                            "detail": f"invalid --active-scopes-json: {exc}",
+                        },
+                        as_json,
+                    )
+                    return 2
+            elif tok.startswith("--active-scopes-json="):
+                raw_scopes_json = tok.split("=", 1)[1]
+                idx += 1
+                try:
+                    parsed_scopes = json.loads(raw_scopes_json)
+                    if not isinstance(parsed_scopes, dict):
+                        raise ValueError("active scopes must be a JSON object")
+                    active_scopes_map = parsed_scopes
+                except ValueError as exc:
+                    _emit(
+                        {
+                            "ok": False,
+                            "code": "VALIDATION_FAILED",
+                            "detail": f"invalid --active-scopes-json: {exc}",
+                        },
+                        as_json,
+                    )
+                    return 2
+            else:
+                _emit(
+                    {
+                        "ok": False,
+                        "code": "VALIDATION_FAILED",
+                        "detail": f"context mission has unknown argument: {tok}",
+                    },
+                    as_json,
+                )
+                return 2
+        try:
+            payload = context_mission(
+                project_root,
+                ticket_id=mission_ticket,
+                write_paths=mission_scopes or None,
+                active_scopes=active_scopes_map,
+                owner_id=mission_owner,
+                current_agent=_agent_for(project_root),
+            )
+        except (HistoryOwnershipError, OSError) as exc:
+            _emit(
+                {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": f"history-ownership: {type(exc).__name__}: {exc}",
+                },
+                as_json,
+            )
+            return 1
+        if as_json or not payload.get("ok"):
+            _emit(payload, as_json)
+        else:
+            conv = payload.get("convergence") or {}
+            wq = payload.get("work_queue") or {}
+            blk = payload.get("blockers") or {}
+            print(
+                f"mission convergence={conv.get('status')} "
+                f"complete={conv.get('project_complete')} "
+                f"queue_empty={conv.get('queue_empty')} "
+                f"runnable={wq.get('runnable_total')} "
+                f"blocked={blk.get('total_blocked')}"
+            )
+        return 0 if payload.get("ok") else 1
     if mode == "orient" and surplus[:1] == ["--handoff"] and len(surplus) >= 2:
         handoff_path = surplus[1]
         surplus = surplus[2:]
@@ -8496,7 +9935,7 @@ def _context(project_root: Path, args: list[str], as_json: bool, dry_run: bool) 
             {
                 "ok": False,
                 "code": "VALIDATION_FAILED",
-                "detail": f"unknown context mode {mode!r}; use cold|hot|audit|orient",
+                "detail": f"unknown context mode {mode!r}; use cold|hot|audit|orient|mission",
             },
             as_json,
         )
@@ -8529,8 +9968,6 @@ def _context(project_root: Path, args: list[str], as_json: bool, dry_run: bool) 
         _emit(result.to_dict(), as_json)
         return 1
     if mode == "audit":
-        import json
-
         payload = result.to_dict()
         payload.pop("ok", None)
         payload.pop("code", None)
@@ -9344,22 +10781,61 @@ def _lock_command(project_root: Path, args: list[str], as_json: bool) -> int:
         )
         return 2
     payload = lock_status(project_root)
+    # The holder answer is only half a stall diagnosis: a writer can also be
+    # waiting on an unsettled journal. Both facts are read-only and bound to
+    # the SAME project root, so they travel in one answer.
+    try:
+        from saipen_engine.journal import scan_pending
+
+        pending, conflicts = scan_pending(project_root)
+    except (OSError, ValueError):
+        pending, conflicts = [], []
+    corrupt = [op for op in pending if isinstance(op, dict) and op.get("corrupt")]
+    payload["recovery"] = {
+        "pending_operations": len(pending),
+        "conflict_operations": len(conflicts),
+        "corrupt_receipts": len(corrupt),
+        "settlement": "clean" if not pending and not conflicts else "needs_recovery",
+    }
     if as_json:
         _emit(payload, as_json)
         return 0
     print(f"code: {payload['code']}")
     print(f"lock: {payload['state']} ({payload['path']})")
+    print(
+        "project: {}  mode: {}  retry_safe: {}".format(
+            payload.get("project_root"),
+            payload.get("mode"),
+            payload.get("retry_safe"),
+        )
+    )
     if payload.get("detail"):
         print(payload["detail"])
+    if payload.get("held_for_seconds") is not None:
+        print(f"held_for_seconds: {payload['held_for_seconds']}")
     holder = payload.get("holder") or payload.get("last_holder")
     if isinstance(holder, dict):
         print(
-            "holder: pid {}  acquired_at: {}  command: {}".format(
+            "holder: pid {}  alive: {}  acquired_at: {}  started_at: {}  reused: {}  command: {}".format(
                 holder.get("pid"),
+                holder.get("alive"),
                 holder.get("acquired_at") or "unknown",
+                holder.get("process_started_at") or "unknown",
+                bool(holder.get("reused")),
                 holder.get("command") or "unknown",
             )
         )
+    waiting = payload.get("waiting") or []
+    print(f"waiting ({payload.get('waiting_scope')}): {len(waiting)}")
+    recovery = payload.get("recovery") or {}
+    print(
+        "recovery: {}  pending: {}  conflicts: {}  corrupt: {}".format(
+            recovery.get("settlement"),
+            recovery.get("pending_operations"),
+            recovery.get("conflict_operations"),
+            recovery.get("corrupt_receipts"),
+        )
+    )
     return 0
 
 
@@ -9772,6 +11248,92 @@ def _brief(project_root: Path, as_json: bool) -> int:
     return 0
 
 
+def _mail_deliver(project_root: Path, args: list[str], as_json: bool, dry_run: bool) -> int:
+    """`saipen mail deliver <message_id>`: the pending-directive transport leg.
+
+    The pending envelope owns the exact bytes, project lineage and Work. This
+    command only completes that existing delivery; ``--to`` names the current
+    path of an already-bound project (relocation) and ``--workspace`` names
+    the mailbox carrier when the caller has no bound environment.
+    """
+    from saipen_engine import mailbox
+
+    message_id = None
+    to_path = None
+    workspace = None
+    surplus: list[str] = []
+    items = list(args)
+    index = 0
+    while index < len(items):
+        item = items[index]
+        if item in ("--to", "--workspace") and index + 1 < len(items):
+            if item == "--to":
+                to_path = items[index + 1]
+            else:
+                workspace = items[index + 1]
+            index += 2
+        elif item.startswith("--to=") and len(item) > len("--to="):
+            to_path = item[len("--to=") :]
+            index += 1
+        elif item.startswith("--workspace=") and len(item) > len("--workspace="):
+            workspace = item[len("--workspace=") :]
+            index += 1
+        elif message_id is None and not item.startswith("-"):
+            message_id = item
+            index += 1
+        else:
+            surplus.append(item)
+            index += 1
+    usage = "mail deliver needs <message_id> [--to PATH] [--workspace PATH]"
+    if message_id is None or surplus:
+        _emit(
+            {
+                "ok": False,
+                "code": "VALIDATION_FAILED",
+                "detail": usage + (f"; surplus: {' '.join(surplus)}" if surplus else ""),
+            },
+            as_json,
+        )
+        return 2
+    if workspace is not None and not workspace.strip():
+        _emit(
+            {"ok": False, "code": "VALIDATION_FAILED", "detail": "--workspace needs a path"},
+            as_json,
+        )
+        return 2
+    binding = None if workspace else mailbox.bound_workspace(project_root=project_root)
+    carrier = Path(workspace) if workspace else (binding[0] if binding else None)
+    if carrier is None:
+        _emit(
+            {
+                "ok": False,
+                "code": "MAILBOX_NOT_CONFIGURED",
+                "detail": "no mailbox is bound; run saipen mail init",
+                "canonical_next_command": "saipen mail init",
+            },
+            as_json,
+        )
+        return 1
+    if not dry_run and _negotiate_capability(project_root) == "read-only":
+        return _capability_refusal(as_json)
+    if dry_run:
+        _emit(
+            {
+                "ok": True,
+                "code": "MAIL_DELIVER_PLANNED",
+                "message_id": message_id,
+                "workspace": str(carrier),
+                "to": to_path,
+                "detail": "nothing delivered; --dry-run",
+            },
+            as_json,
+        )
+        return 0
+    result = mailbox.deliver_pending(carrier, message_id, project_root=to_path)
+    _emit(result, as_json)
+    return 0 if result.get("ok") else 1
+
+
 def _mail(project_root: Path, args: list[str], as_json: bool, dry_run: bool) -> int:
     """`saipen mail`: the per-user SAIMAIL mailbox binding (SRC-136, T-1557).
 
@@ -9787,7 +11349,7 @@ def _mail(project_root: Path, args: list[str], as_json: bool, dry_run: bool) -> 
 
     options = [item for item in args if item != "--json"]
     if not options:
-        binding = mailbox.bound_workspace()
+        binding = mailbox.bound_workspace(project_root=project_root)
         default = mailbox.default_workspace()
         payload = {
             "ok": True,
@@ -9803,6 +11365,8 @@ def _mail(project_root: Path, args: list[str], as_json: bool, dry_run: bool) -> 
             payload["canonical_next_command"] = "saipen mail init"
         _emit(payload, as_json)
         return 0
+    if options[0] == "deliver":
+        return _mail_deliver(project_root, options[1:], as_json, dry_run)
     if options[0] != "init":
         _emit(
             {
@@ -9850,18 +11414,46 @@ def _mail(project_root: Path, args: list[str], as_json: bool, dry_run: bool) -> 
         return 2
     if not dry_run and _negotiate_capability(project_root) == "read-only":
         return _capability_refusal(as_json)
+    saipen_home = mailbox.project_saipen_home(project_root)
     if dry_run:
+        bound = mailbox.bound_workspace(project_root=project_root)
+        if workspace is None and bound is not None:
+            _emit(
+                {
+                    "ok": True,
+                    "code": "MAIL_INIT_ALREADY_BOUND",
+                    "workspace": str(bound[0]),
+                    "source": bound[1],
+                    "detail": "nothing written; an initialized mailbox is already bound",
+                },
+                as_json,
+            )
+            return 0
+        planned = (
+            workspace
+            or mailbox.durable_workspace(saipen_home)
+            or mailbox.default_workspace()
+            or "<no per-user home>"
+        )
         _emit(
             {
                 "ok": True,
                 "code": "MAIL_INIT_PLANNED",
-                "workspace": str(workspace or mailbox.default_workspace() or "<no per-user home>"),
+                "workspace": str(planned),
                 "detail": "nothing written; --dry-run",
             },
             as_json,
         )
         return 0
-    result = mailbox.provision(project_root, _agent_for(project_root), workspace=workspace)
+    prior = mailbox.bound_workspace(project_root=project_root)
+    result = mailbox.provision(
+        project_root, _agent_for(project_root), workspace=workspace, saipen_home=saipen_home
+    )
+    after = mailbox.bound_workspace(project_root=project_root)
+    if prior and after and prior[0] != after[0]:
+        # A durable owner replaced a machine-local binding: copy unique pending
+        # directives forward, never overwrite, never delete the source copy.
+        result["pending_migration"] = mailbox.migrate_pending(prior[0], after[0])
     result["canonical_next_command"] = "saipen status"
     _emit(result, as_json)
     return 0 if result["ok"] else 1
@@ -10211,7 +11803,21 @@ def _human_refusal_lines(payload: dict) -> list[str]:
     conformance = payload.get("conformance_status")
     if isinstance(conformance, dict) and conformance.get("status"):
         lines.append(f"conformance: {conformance['status']}")
+        receipt = conformance.get("receipt")
+        bf = receipt.get("blocking_findings") if isinstance(receipt, dict) else None
+        problems = bf.get("problems") if isinstance(bf, dict) else None
+        if isinstance(problems, list) and problems:
+            lines.append(f"blocking ({len(problems)}):")
+            for item in problems[:3]:
+                if isinstance(item, dict) and item.get("detail"):
+                    lines.append(f"  - {item['detail']}")
+            if len(problems) > 3:
+                lines.append(f"  - ... and {len(problems) - 3} more")
     command = payload.get("canonical_next_command")
+    if not command:
+        # T-2279: the corrupt-evidence refusal names the one command that
+        # works on corrupt evidence -- the read-only inspection.
+        command = payload.get("inspect_command")
     if not command:
         decisions = [
             item.get("command")
@@ -10229,6 +11835,24 @@ def _human_refusal_lines(payload: dict) -> list[str]:
     resume = payload.get("resume_command")
     if isinstance(resume, str) and resume.strip():
         lines.append(f"then: {resume}")
+    evidence = payload.get("evidence")
+    if isinstance(evidence, dict):
+        # T-2279: `recover inspect` on corrupt evidence SHOWS the inventory
+        # in the human form too -- the operator settles the receipt on these
+        # facts, and a JSON-only evidence block hides them from exactly the
+        # reader the fail-closed gate names.
+        files = evidence.get("files") or []
+        if files:
+            listing = ", ".join(
+                f"{item.get('name')} ({item.get('bytes')} bytes)" for item in files[:8]
+            )
+            lines.append(f"evidence: {listing}")
+        manifest_error = evidence.get("manifest_error")
+        if isinstance(manifest_error, str) and manifest_error.strip():
+            lines.append(f"manifest: {manifest_error}")
+        settlement = evidence.get("settlement")
+        if isinstance(settlement, str) and settlement.strip():
+            lines.append(f"settle: {settlement}")
     return lines
 
 
@@ -10380,6 +12004,18 @@ def _emit(payload: dict, as_json: bool) -> None:
         value = payload.get(key)
         if value is not None and value != []:
             print(f"{key}: {value}")
+    _corrupt_records = payload.get("corrupt_ops") or []
+    if _corrupt_records:
+        # T-2279: the human status keeps its eyes under corrupt evidence.
+        # The banner states the exact scope (new canonical writes), the
+        # working inspection command and the operator decision -- a reader
+        # never has to infer "the protocol is blocked" from a refusal.
+        print("Recovery: CORRUPT evidence -- blocks new canonical writes only;"
+              " read-only commands still work")
+        for _rec in _corrupt_records[:4]:
+            print(f"  {_rec.get('op_id')}: {_rec.get('detail', '')}")
+        print(f"  inspect: {payload.get('corrupt_inspect_command')}")
+        print("  settle: operator decision (OPERATOR_DECISION_REQUIRED)")
     _visible_readiness = payload.get("readiness")
     if isinstance(_visible_readiness, dict) and _visible_readiness.get("status"):
         # T-1862: the human surface must not answer `phase: DONE` alone while
@@ -10512,6 +12148,35 @@ def _canonical_proof_levels() -> list[str]:
     return levels
 
 
+def _run_dependency_maintenance(dry_run: bool = False) -> dict | None:
+    """The existing improve maintenance owner invokes dependency maintenance.
+
+    A real (non-plan) assignment runs one serialized updater move; the
+    updater's own interval cache makes this at most one upstream query per
+    day. A dry-run plans nothing on the machine. An unavailable or failed
+    dependency move is reported and never blocks the improve assignment.
+    """
+    if dry_run or os.environ.get("SAIPEN_SKIP_DEPENDENCY_MAINTENANCE") == "1":
+        return None
+    try:
+        from rust_anything_update import apply as _dependency_apply
+
+        dep = _dependency_apply()
+        return {
+            key: dep.get(key)
+            for key in (
+                "ok", "code", "current_version", "latest_version",
+                "pending_version", "retry_after_utc", "detail",
+            )
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "code": "DEPENDENCY_MAINTENANCE_UNAVAILABLE",
+            "detail": type(exc).__name__,
+        }
+
+
 def _runtime_identity() -> str:
     """The runtime identifier supplied by the adapter/environment, else unknown
     (T-992/§5). This is an untrusted input, never mechanically detected model
@@ -10528,7 +12193,14 @@ def _runtime_identity() -> str:
     return value
 
 
-def _improve(project_root: Path, args: list[str], as_json: bool, dry_run: bool) -> int:
+def _improve(
+    project_root: Path,
+    args: list[str],
+    as_json: bool,
+    dry_run: bool,
+    *,
+    allow_dependency_maintenance: bool = True,
+) -> int:
     """saipen improve -- the meta-control command family (T-554, T-606,
     DOGFOOD V T-615..T-618).
 
@@ -10562,6 +12234,7 @@ def _improve(project_root: Path, args: list[str], as_json: bool, dry_run: bool) 
         return 1
 
     from improve import archive_cycle, complete_cycle, cycle_dir, derive_status, write_sweep_entry
+    from improve import submit_project_token as _submit_project_token
 
     from improve import _sweep_records
     import re as _re
@@ -10703,6 +12376,19 @@ def _improve(project_root: Path, args: list[str], as_json: bool, dry_run: bool) 
                 else:
                     derived = derive_status(report_path, roster, report_text, sweep, seat_id=seat)
                     seats.append({"seat": seat, "role": roster_role, **derived})
+            bookkeeping = protocol_git_status(project_root, cycle)
+            canonical = json.dumps(bookkeeping, sort_keys=True, separators=(",", ":"))
+            from saipen_engine.journal import hash_bytes
+
+            digest = hash_bytes(canonical.encode("utf-8"))
+            if shared["bookkeeping"] is None:
+                shared["bookkeeping"] = bookkeeping
+                shared["sha256"] = digest
+                bookkeeping_ref = {"$ref": "bookkeeping", "sha256": digest}
+            elif digest == shared["sha256"]:
+                bookkeeping_ref = {"$ref": "bookkeeping", "sha256": digest}
+            else:
+                bookkeeping_ref = bookkeeping
             rows.append(
                 {
                     "cycle": cycle.name,
@@ -10711,11 +12397,12 @@ def _improve(project_root: Path, args: list[str], as_json: bool, dry_run: bool) 
                     "invalid": invalid,
                     "manifest_errors": manifest_errors[:3],
                     "sweep_errors": sweep_errors[:3],
-                    "bookkeeping": protocol_git_status(project_root, cycle),
+                    "bookkeeping": bookkeeping_ref,
                 }
             )
         return rows
 
+    shared = {"bookkeeping": None, "sha256": None}
     action = args[0] if args and not args[0].startswith("--") else None
     # CORE-002 / T-1784: under --dry-run the improve MUTATORS (submit,
     # complete, rebind, cycle-complete, abort, retire) take their real branch
@@ -10742,6 +12429,17 @@ def _improve(project_root: Path, args: list[str], as_json: bool, dry_run: bool) 
                 as_json,
             )
             return 1
+        # T-2321 / SAIHANDOFF XXII: the existing improve maintenance owner is
+        # the production invocation of dependency maintenance. The updater's
+        # own 24h cache makes this at most one upstream query per interval; an
+        # unavailable or failed dependency move never blocks the improve
+        # assignment. Never trigger dependency maintenance from `continue` (cc)
+        # fallthrough (SRC-487 §6: no network access on cc).
+        dependency_maintenance = (
+            _run_dependency_maintenance(dry_run)
+            if allow_dependency_maintenance
+            else None
+        )
         role = "core"
         session_id = None
         explicit_new = False
@@ -10820,6 +12518,7 @@ def _improve(project_root: Path, args: list[str], as_json: bool, dry_run: bool) 
                 },
                 "scope": {"phase": state.get("phase") or "?", "task": state.get("task") or ""},
                 "proof_levels": proof_levels,
+                "dependency_maintenance": dependency_maintenance,
                 "schema": "cycle + seat/report + RUN-N/IMP-NNN composite finding "
                 "ref; a submitted RUN body carries NO '## RUN N' heading of its "
                 "own and must contain either at least one IMP-<n> finding line "
@@ -10831,8 +12530,12 @@ def _improve(project_root: Path, args: list[str], as_json: bool, dry_run: bool) 
                 "write_boundary": "RUNs append via saipen improve submit; report "
                 "completion via saipen improve complete; no raw "
                 "report/MANIFEST/SWEEP editing",
+                # T-196: one path-safe project spelling for both advertised
+                # routes; the roster's report basename owns the token (the
+                # manifest project_identity may be `_ffs`-shaped and refused).
                 "next": f"perform the semantic audit, then: saipen improve submit "
-                f"{active_cycle} {seat_id} SAIPEN <findings.json>",
+                f"{active_cycle} {seat_id} "
+                f"{_submit_project_token(report_path)} <findings.json>",
             },
             as_json,
         )
@@ -11179,7 +12882,13 @@ def _improve(project_root: Path, args: list[str], as_json: bool, dry_run: bool) 
     if action == "status":
         rows = _cycle_statuses()
         if as_json:
-            _emit({"ok": True, "code": "IMPROVE_STATUS", "cycles": rows}, as_json)
+            _emit({
+                "ok": True,
+                "code": "IMPROVE_STATUS",
+                "cycles": rows,
+                "bookkeeping": shared["bookkeeping"],
+                "bookkeeping_sha256": shared["sha256"],
+            }, as_json)
         else:
             for row in rows:
                 print(f"{row['cycle']} ({row['cycle_status']})")
@@ -11583,7 +13292,14 @@ def _improve(project_root: Path, args: list[str], as_json: bool, dry_run: bool) 
     return 2
 
 
-def _public_improve(project_root: Path, args: list[str], as_json: bool, dry_run: bool) -> int:
+def _public_improve(
+    project_root: Path,
+    args: list[str],
+    as_json: bool,
+    dry_run: bool,
+    *,
+    allow_dependency_maintenance: bool = True,
+) -> int:
     """Normalize expected Improve writer contention at the public boundary."""
     # CORE-002: verify/status/sweep-queue are read-only; bare improve and
     # submit/complete/sweep/cycle-complete/abort/clean mutate and must
@@ -11597,7 +13313,13 @@ def _public_improve(project_root: Path, args: list[str], as_json: bool, dry_run:
     from improve import ImproveError
 
     try:
-        return _improve(project_root, args, as_json, dry_run)
+        return _improve(
+            project_root,
+            args,
+            as_json,
+            dry_run,
+            allow_dependency_maintenance=allow_dependency_maintenance,
+        )
     except ImproveError as exc:
         # A rejected Improve mutation must leave through the structured
         # result contract like every other refusal. ImproveError subclasses
@@ -11932,9 +13654,26 @@ def _host_entry(
     }
     print("SAIPEN_ENTRY " + json.dumps(summary, ensure_ascii=False), file=sys.stderr, flush=True)
     sys.stdout.flush()
-    return subprocess.run(
-        [*resolved["exec_prefix"], *command], cwd=resolved["project_root"]
-    ).returncode
+    # Capture and relay instead of handing the child the parent's raw handles:
+    # a host that reroutes or replaces the parent's streams (a pipe, a StringIO,
+    # a UI console) would otherwise lose every byte the child printed, and its
+    # exit code alone would look like a silent success. The relay preserves both
+    # streams' bytes and the child's exact exit status.
+    child = subprocess.run(
+        [*resolved["exec_prefix"], *command], cwd=resolved["project_root"],
+        capture_output=True,
+    )
+    for stream, data in ((sys.stdout, child.stdout), (sys.stderr, child.stderr)):
+        if not data:
+            continue
+        buffer = getattr(stream, "buffer", None)
+        if buffer is not None:
+            buffer.write(data)
+            buffer.flush()
+        else:
+            stream.write(data.decode("utf-8", "replace"))
+            stream.flush()
+    return child.returncode
 
 
 #: T-1327 TARGET D: the exact fields the OpenCode guard requires of EVERY Fleet
@@ -11984,7 +13723,31 @@ def _init_command(
     from saipen_engine.init_project import InitRefused, bootstrap_project
 
     seat = agent_opt or os.environ.get("SAIPEN_AGENT") or "saipen"
-    root = Path(project_root_opt).resolve() if project_root_opt else Path.cwd().resolve()
+    cwd = Path.cwd().resolve()
+    if project_root_opt is None:
+        from saipen_engine.paths import resolve_project_root
+
+        existing = resolve_project_root(start=cwd)
+        if existing.ok and existing.root is not None:
+            _emit(
+                {
+                    "ok": False,
+                    "code": "INIT_REFUSED",
+                    "detail": (
+                        f"a SAIPEN project already governs {cwd}: {existing.root}; "
+                        "use that project instead of minting a second .saipen"
+                    ),
+                },
+                as_json,
+            )
+            return 1
+    from saipen_engine.paths import git_worktree_root
+
+    root = (
+        Path(project_root_opt).resolve()
+        if project_root_opt
+        else (git_worktree_root(cwd) or cwd)
+    )
     if args:
         _emit(
             {
@@ -12020,7 +13783,13 @@ def _init_command(
         )
         return 1
     except InitRefused as exc:
-        _emit({"ok": False, "code": "INIT_REFUSED", "detail": str(exc)}, as_json)
+        payload = {"ok": False, "code": "INIT_REFUSED", "detail": str(exc)}
+        extra = getattr(exc, "payload", {}) or {}
+        if extra.get("access"):
+            payload["access"] = extra["access"]
+            payload["access_code"] = extra.get("code")
+            payload["operator_required"] = bool(extra["access"].get("operator_required"))
+        _emit(payload, as_json)
         return 1
     payload = {"ok": True, "code": "INIT_COMPLETED", **written}
     payload["route"] = "saipen start '<the first goal>'"
@@ -13230,6 +14999,331 @@ def _response_cli(args: list[str], as_json: bool, project_root_opt: str | None) 
         return 1
 
 
+def _hygiene_run(
+    project_root: Path, rest: list[str], as_json: bool, dry_run: bool
+) -> int:
+    """`saipen hygiene run <class> --producer NAME [-- <command...>]`.
+
+    The canonical producer: allocations go through project_hygiene.new_run (the
+    only production call site of artifact_path), the run owns a RUN.json marker
+    and lease, and an executed command settles the run as settled/failed. A
+    failed run keeps its diagnostics until an explicit review resolves it.
+    """
+    import subprocess
+
+    from saipen_engine import project_hygiene
+
+    usage = (
+        "saipen hygiene run <class> --producer NAME [--run-id ID] [--pin] "
+        "[-- <command...>]"
+    )
+    cls = None
+    producer = "saipen"
+    run_id = None
+    pin = False
+    command: list[str] = []
+    index = 0
+    while index < len(rest):
+        token = rest[index]
+        if token == "--":
+            command = list(rest[index + 1 :])
+            break
+        if token == "--producer" and index + 1 < len(rest):
+            producer = rest[index + 1]
+            index += 2
+            continue
+        if token == "--run-id" and index + 1 < len(rest):
+            run_id = rest[index + 1]
+            index += 2
+            continue
+        if token == "--pin":
+            pin = True
+            index += 1
+            continue
+        if cls is None and not token.startswith("--"):
+            cls = token
+            index += 1
+            continue
+        _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": usage}, as_json)
+        return 2
+    if cls is None:
+        _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": usage}, as_json)
+        return 2
+    if pin and not command:
+        _emit(
+            {
+                "ok": False,
+                "code": "VALIDATION_FAILED",
+                "detail": "pin is available when the run settles; run a command or settle it later",
+                "canonical_next_command": usage,
+            },
+            as_json,
+        )
+        return 2
+    if dry_run:
+        _emit(
+            {
+                "ok": True,
+                "code": "DRY_RUN",
+                "operation": "hygiene-run",
+                "class": cls,
+                "producer": producer,
+                "run_id": run_id,
+                "command": command,
+            },
+            as_json,
+        )
+        return 0
+    if _negotiate_capability(project_root) == "read-only":
+        return _capability_refusal(as_json)
+    try:
+        created = project_hygiene.new_run(project_root, cls, producer, run_id=run_id)
+    except (OSError, ValueError) as exc:
+        _emit(
+            {
+                "ok": False,
+                "code": "VALIDATION_FAILED",
+                "detail": f"{type(exc).__name__}: {exc}",
+                "canonical_next_command": "saipen hygiene status",
+            },
+            as_json,
+        )
+        return 1
+    run_dir = Path(created["run"])
+    exit_code = None
+    if command:
+        try:
+            child = subprocess.run(
+                command, cwd=run_dir, capture_output=True, timeout=24 * 3600
+            )
+            child_out, child_err, exit_code = child.stdout, child.stderr, child.returncode
+        except subprocess.TimeoutExpired as exc:
+            child_out = exc.stdout or b""
+            child_err = exc.stderr or b""
+            exit_code = "TIMEOUT"
+        except OSError as exc:
+            child_out, child_err, exit_code = b"", str(exc).encode("utf-8"), "UNAVAILABLE"
+        if as_json:
+            # A machine answer stays ONE parseable object: the child's streams
+            # travel as bounded tails, never spliced in front of the JSON.
+            created["stdout_tail"] = child_out.decode("utf-8", "replace")[-4096:]
+            created["stderr_tail"] = child_err.decode("utf-8", "replace")[-4096:]
+        else:
+            for stream, data in ((sys.stdout, child_out), (sys.stderr, child_err)):
+                if not data:
+                    continue
+                buffer = getattr(stream, "buffer", None)
+                if buffer is not None:
+                    buffer.write(data)
+                    buffer.flush()
+                else:
+                    stream.write(data.decode("utf-8", "replace"))
+                    stream.flush()
+        settled = project_hygiene.settle(
+            run_dir,
+            state="settled" if exit_code == 0 else "failed",
+            detail=None if exit_code == 0 else f"command exited {exit_code}",
+            pinned=pin,
+        )
+        if settled.get("ok"):
+            created.update(
+                state=settled.get("state"),
+                settled_at=settled.get("settled_at"),
+                pinned=settled.get("pinned"),
+            )
+            if settled.get("detail"):
+                created["detail"] = settled["detail"]
+    created.update(
+        code="HYGIENE_RUN",
+        exit_code=exit_code,
+        command=command,
+        next_action=(
+            None
+            if command
+            else f"saipen hygiene settle {created['run']}"
+        ),
+    )
+    _emit(created, as_json)
+    return 0 if exit_code in (None, 0) else 1
+
+
+def _hygiene_settle(
+    project_root: Path, rest: list[str], as_json: bool, dry_run: bool
+) -> int:
+    """`saipen hygiene settle <run-dir> [--failed --note TEXT] [--pin]`."""
+    from saipen_engine import project_hygiene
+
+    usage = "saipen hygiene settle <run-dir> [--failed --note TEXT] [--pin]"
+    directory = None
+    failed = False
+    note = None
+    pin = False
+    index = 0
+    while index < len(rest):
+        token = rest[index]
+        if token == "--failed":
+            failed = True
+            index += 1
+            continue
+        if token == "--pin":
+            pin = True
+            index += 1
+            continue
+        if token == "--note" and index + 1 < len(rest):
+            note = rest[index + 1]
+            index += 2
+            continue
+        if directory is None and not token.startswith("--"):
+            directory = token
+            index += 1
+            continue
+        _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": usage}, as_json)
+        return 2
+    if directory is None or (failed and not (note or "").strip()):
+        _emit(
+            {
+                "ok": False,
+                "code": "VALIDATION_FAILED",
+                "detail": "settle needs a run directory; --failed also needs --note",
+                "canonical_next_command": usage,
+            },
+            as_json,
+        )
+        return 2
+    if dry_run:
+        _emit(
+            {
+                "ok": True,
+                "code": "DRY_RUN",
+                "operation": "hygiene-settle",
+                "run": directory,
+                "state": "failed" if failed else "settled",
+            },
+            as_json,
+        )
+        return 0
+    if _negotiate_capability(project_root) == "read-only":
+        return _capability_refusal(as_json)
+    payload = project_hygiene.settle(
+        directory, state="failed" if failed else "settled", detail=note, pinned=pin
+    )
+    _emit(payload, as_json)
+    return 0 if payload.get("ok") else 1
+
+
+def _hygiene_resolve_failure(
+    project_root: Path, rest: list[str], as_json: bool, dry_run: bool
+) -> int:
+    """`saipen hygiene resolve-failure <run-dir> --note TEXT`."""
+    from saipen_engine import project_hygiene
+
+    usage = "saipen hygiene resolve-failure <run-dir> --note TEXT"
+    directory = None
+    note = None
+    index = 0
+    while index < len(rest):
+        token = rest[index]
+        if token == "--note" and index + 1 < len(rest):
+            note = rest[index + 1]
+            index += 2
+            continue
+        if directory is None and not token.startswith("--"):
+            directory = token
+            index += 1
+            continue
+        _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": usage}, as_json)
+        return 2
+    if directory is None or not (note or "").strip():
+        _emit(
+            {
+                "ok": False,
+                "code": "VALIDATION_FAILED",
+                "detail": "resolve-failure needs the run directory and a --note",
+                "canonical_next_command": usage,
+            },
+            as_json,
+        )
+        return 2
+    if dry_run:
+        _emit(
+            {
+                "ok": True,
+                "code": "DRY_RUN",
+                "operation": "hygiene-resolve-failure",
+                "run": directory,
+            },
+            as_json,
+        )
+        return 0
+    if _negotiate_capability(project_root) == "read-only":
+        return _capability_refusal(as_json)
+    payload = project_hygiene.mark_failure_reviewed(directory, note)
+    _emit(payload, as_json)
+    return 0 if payload.get("ok") else 1
+
+
+def _hygiene_command(
+    project_root: Path | None, args: list[str], as_json: bool, dry_run: bool
+) -> int:
+    """Project artifact placement and proven-owned cleanup."""
+    from saipen_engine import project_hygiene
+
+    usage = (
+        "saipen hygiene status|audit|init|clean [--apply] [--review-failures]|"
+        "migrate [--apply]|run <class> --producer NAME [-- <command...>]|"
+        "settle <run-dir> [--failed --note TEXT] [--pin]|"
+        "resolve-failure <run-dir> --note TEXT"
+    )
+
+    def finish(payload, *, syntax=False):
+        _emit(payload, as_json)
+        return 0 if payload.get("ok") else (2 if syntax else 1)
+
+    if project_root is None:
+        _emit({"ok": False, "code": "NOT_SAIPEN_PROJECT", "detail": usage}, as_json)
+        return 3
+    action = args[0] if args else ""
+    if action in {"status", "audit"} and len(args) == 1:
+        payload = project_hygiene.status(project_root) if action == "status" else project_hygiene.audit(project_root)
+    elif action == "run":
+        return _hygiene_run(project_root, args[1:], as_json, dry_run)
+    elif action == "settle":
+        return _hygiene_settle(project_root, args[1:], as_json, dry_run)
+    elif action == "resolve-failure":
+        return _hygiene_resolve_failure(project_root, args[1:], as_json, dry_run)
+    elif dry_run and action in {"init", "clean", "migrate"}:
+        return finish({
+            "ok": True,
+            "code": "DRY_RUN",
+            "operation": f"hygiene-{action}",
+            "workspace_root": str(project_hygiene.workspace_root(project_root)),
+        })
+    elif action == "clean" and set(args[1:]) <= {"--apply", "--review-failures"}:
+        if "--apply" in args[1:] and not dry_run and _negotiate_capability(project_root) == "read-only":
+            return _capability_refusal(as_json)
+        payload = project_hygiene.clean(
+            project_root,
+            dry_run=dry_run or "--apply" not in args[1:],
+            reviewed_failures="--review-failures" in args[1:],
+        )
+    elif action in {"init", "migrate"} and len(args) <= 2 and (
+        len(args) == 1 or args[1] == "--apply"
+    ):
+        apply = len(args) == 2 or action == "init"
+        if apply and not dry_run and _negotiate_capability(project_root) == "read-only":
+            return _capability_refusal(as_json)
+        if action == "init":
+            payload = project_hygiene.initialize(project_root)
+        else:
+            payload = project_hygiene.migrate(project_root, apply=apply and not dry_run)
+            payload["dry_run"] = dry_run or not apply
+    else:
+        _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": usage}, as_json)
+        return 2
+    _emit(payload, as_json)
+    return 0 if payload.get("ok") else 1
+
+
 def _storage_command(
     project_root: Path | None, args: list[str], as_json: bool, dry_run: bool
 ) -> int:
@@ -13446,7 +15540,357 @@ from saipen_engine.cli_grammar import (
 )
 
 
-def main(argv: list[str] | None = None) -> int:
+def _goal_management(
+    project_root: Path,
+    subcmd: str,
+    rest: list[str],
+    as_json: bool,
+    dry_run: bool,
+) -> int:
+    """Dispatch `saipen goal <management-verb>` without ever entering a goal pivot (T-2188).
+
+    Read-only verbs (`propose`, `status`, `list`, `eval`) are DIAGNOSTIC and run
+    even under `read-only` capability. Mutating verbs (`add`, `pause`, `resume`)
+    write only `.saipen/goals/<id>.json` and enforce capability + `--dry-run`.
+    `replenish` fails closed with zero mutation so no management verb can fall
+    through to `goal_entry`.
+    """
+    from saipen_engine import discovery_providers, goal_authority, persistent_goal
+    from saipen_engine.log import read_history_snapshot
+    from saipen_engine.safeid import InvalidIdError, validate_safe_id
+
+    if subcmd == "propose":
+        until = "continuous_maintenance"
+        idx = 0
+        while idx < len(rest):
+            arg = rest[idx]
+            if arg == "--until" and idx + 1 < len(rest):
+                until = rest[idx + 1]
+                idx += 2
+            elif arg.startswith("--until="):
+                until = arg.split("=", 1)[1]
+                idx += 1
+            else:
+                _emit(
+                    {
+                        "ok": False,
+                        "code": "VALIDATION_FAILED",
+                        "detail": "Use: saipen goal propose [--until <continuous_maintenance|goal_complete>]",
+                    },
+                    as_json,
+                )
+                return 2
+        st, st_err = parse_state_or_error(codec.read_doc(project_root / ".saipen" / "STATE.md"))
+        if st_err:
+            _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": st_err}, as_json)
+            return 1
+        history = read_history_snapshot(project_root, lean=True).events
+        proposal = goal_authority.propose_capsule(project_root, st, history, until=until)
+        _emit(proposal, as_json)
+        return 0 if proposal.get("ok") else 1
+
+    if subcmd == "status":
+        if rest:
+            _emit(
+                {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": "Use: saipen goal status",
+                },
+                as_json,
+            )
+            return 2
+        st, st_err = parse_state_or_error(codec.read_doc(project_root / ".saipen" / "STATE.md"))
+        if st_err:
+            _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": st_err}, as_json)
+            return 1
+        desc = goal_authority.describe(project_root, st)
+        goals = persistent_goal.list_goals(project_root)
+        _emit(
+            {
+                "ok": True,
+                "code": "GOAL_STATUS",
+                "execution_intent": st.get("execution_intent"),
+                "authority": desc,
+                "persistent_goals": [g.to_dict() for g in goals],
+                "goal_count": len(goals),
+            },
+            as_json,
+        )
+        return 0
+
+    if subcmd == "list":
+        if rest:
+            _emit(
+                {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": "Use: saipen goal list",
+                },
+                as_json,
+            )
+            return 2
+        goals = persistent_goal.list_goals(project_root)
+        _emit(
+            {
+                "ok": True,
+                "code": "GOAL_LIST",
+                "goals": [g.to_dict() for g in goals],
+                "count": len(goals),
+            },
+            as_json,
+        )
+        return 0
+
+    if subcmd == "eval":
+        if len(rest) > 1 or (rest and rest[0].startswith("-")):
+            _emit(
+                {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": "Use: saipen goal eval [<goal_id>]",
+                },
+                as_json,
+            )
+            return 2
+        if rest:
+            target = persistent_goal.get_goal(project_root, rest[0])
+            if target is None:
+                _emit(
+                    {
+                        "ok": False,
+                        "code": "VALIDATION_FAILED",
+                        "detail": f"persistent goal not found: {rest[0]}",
+                    },
+                    as_json,
+                )
+                return 1
+            targets = [target]
+        else:
+            targets = persistent_goal.list_goals(project_root)
+        evaluations: list[dict] = []
+        for g in targets:
+            provider = discovery_providers.get_provider(g.evidence_provider)
+            if provider is None:
+                evaluations.append(
+                    {
+                        "goal_id": g.goal_id,
+                        "ok": False,
+                        "code": "VALIDATION_FAILED",
+                        "detail": f"unknown discovery provider: {g.evidence_provider}",
+                    }
+                )
+            else:
+                ev = provider.evaluate(project_root, g)
+                evaluations.append(
+                    {
+                        "goal_id": g.goal_id,
+                        "ok": True,
+                        "paused": g.paused,
+                        "evaluation": ev.to_dict(),
+                    }
+                )
+        _emit(
+            {
+                "ok": True,
+                "code": "GOAL_EVAL",
+                "evaluations": evaluations,
+                "count": len(evaluations),
+            },
+            as_json,
+        )
+        return 0
+
+    if subcmd in ("pause", "resume"):
+        if len(rest) != 1 or rest[0].startswith("-"):
+            _emit(
+                {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": f"Use: saipen goal {subcmd} <goal_id>",
+                },
+                as_json,
+            )
+            return 2
+        if not dry_run and _negotiate_capability(project_root) == "read-only":
+            return _capability_refusal(as_json)
+        goal_id = rest[0]
+        goal = persistent_goal.get_goal(project_root, goal_id)
+        if goal is None:
+            _emit(
+                {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": f"persistent goal not found: {goal_id}",
+                },
+                as_json,
+            )
+            return 1
+        goal.paused = subcmd == "pause"
+        if not dry_run:
+            persistent_goal.save_goal(project_root, goal)
+        _emit(
+            {
+                "ok": True,
+                "code": "GOAL_PAUSED" if subcmd == "pause" else "GOAL_RESUMED",
+                "goal_id": goal.goal_id,
+                "paused": goal.paused,
+                "dry_run": dry_run,
+            },
+            as_json,
+        )
+        return 0
+
+    if subcmd == "add":
+        objective: str | None = None
+        scope = persistent_goal.SCOPE_RESEARCH
+        provider_name = "evidence_gap_ledger"
+        backlog_source = ""
+        positional: list[str] = []
+        idx = 0
+        while idx < len(rest):
+            arg = rest[idx]
+            if arg == "--objective" and idx + 1 < len(rest):
+                objective = rest[idx + 1]
+                idx += 2
+            elif arg.startswith("--objective="):
+                objective = arg.split("=", 1)[1]
+                idx += 1
+            elif arg == "--scope" and idx + 1 < len(rest):
+                scope = rest[idx + 1].strip().upper()
+                idx += 2
+            elif arg.startswith("--scope="):
+                scope = arg.split("=", 1)[1].strip().upper()
+                idx += 1
+            elif arg == "--provider" and idx + 1 < len(rest):
+                provider_name = rest[idx + 1].strip()
+                idx += 2
+            elif arg.startswith("--provider="):
+                provider_name = arg.split("=", 1)[1].strip()
+                idx += 1
+            elif arg == "--backlog-source" and idx + 1 < len(rest):
+                backlog_source = rest[idx + 1].strip()
+                idx += 2
+            elif arg.startswith("--backlog-source="):
+                backlog_source = arg.split("=", 1)[1].strip()
+                idx += 1
+            elif arg.startswith("-"):
+                _emit(
+                    {
+                        "ok": False,
+                        "code": "VALIDATION_FAILED",
+                        "detail": f"unknown or incomplete goal add option: {arg}",
+                    },
+                    as_json,
+                )
+                return 2
+            else:
+                positional.append(arg)
+                idx += 1
+        if len(positional) < 2 or not (objective and objective.strip()):
+            _emit(
+                {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": (
+                        "Use: saipen goal add <goal_id> <title...> --objective <text> "
+                        "[--scope <SCOPE>] [--provider <name>] [--backlog-source <path>]"
+                    ),
+                },
+                as_json,
+            )
+            return 2
+        valid_scopes = {
+            persistent_goal.SCOPE_RESEARCH,
+            persistent_goal.SCOPE_IMPLEMENTATION,
+            persistent_goal.SCOPE_RELEASE,
+            persistent_goal.SCOPE_MAINTENANCE,
+            persistent_goal.SCOPE_TEST_CAMPAIGN,
+            persistent_goal.SCOPE_DESTRUCTIVE,
+        }
+        if scope not in valid_scopes:
+            _emit(
+                {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": f"invalid authorization_scope {scope!r}; expected one of {sorted(valid_scopes)}",
+                },
+                as_json,
+            )
+            return 2
+        if discovery_providers.get_provider(provider_name) is None:
+            _emit(
+                {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": (
+                        f"unknown discovery provider {provider_name!r}; expected one of "
+                        f"{discovery_providers.list_providers()}"
+                    ),
+                },
+                as_json,
+            )
+            return 2
+        goal_id = positional[0]
+        title = " ".join(positional[1:]).strip()
+        try:
+            validate_safe_id(goal_id, kind="goal_id")
+        except InvalidIdError as exc:
+            _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": str(exc)}, as_json)
+            return 2
+        if not dry_run and _negotiate_capability(project_root) == "read-only":
+            return _capability_refusal(as_json)
+        if persistent_goal.get_goal(project_root, goal_id) is not None:
+            _emit(
+                {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": f"goal '{goal_id}' already exists",
+                },
+                as_json,
+            )
+            return 1
+        goal = persistent_goal.PersistentGoal(
+            goal_id=goal_id,
+            project_id=project_root.name,
+            title=title,
+            objective=objective.strip(),
+            authorization_scope=scope,
+            evidence_provider=provider_name,
+            research_or_work_backlog_source=backlog_source,
+        )
+        if not dry_run:
+            try:
+                persistent_goal.register_goal(project_root, goal)
+            except (persistent_goal.DuplicateGoalError, InvalidIdError, ValueError) as exc:
+                _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": str(exc)}, as_json)
+                return 1
+        _emit(
+            {
+                "ok": True,
+                "code": "GOAL_REGISTERED",
+                "goal": goal.to_dict(),
+                "dry_run": dry_run,
+            },
+            as_json,
+        )
+        return 0
+
+    _emit(
+        {
+            "ok": False,
+            "code": "VALIDATION_FAILED",
+            "detail": (
+                f"goal {subcmd} is managed through goal evaluation and saipen continue, "
+                "never as a goal pivot"
+            ),
+        },
+        as_json,
+    )
+    return 2
+
+
+def _main_entry(argv: list[str] | None = None) -> int:
     global _ROUTE_ECHO  # noqa: PLW0603
     # ``main`` is normally one process/one invocation, but tests and embedded
     # callers may invoke it repeatedly. Route evidence belongs to THIS raw
@@ -13628,16 +16072,22 @@ def main(argv: list[str] | None = None) -> int:
             "usage: saipen (init|"
             "start '<task in one line>' [--file PATH] [--hex HEX] "
             "[--receipt SRC-###]|"
-            "continue|status|storage (status|classify|durable|ephemeral|scratch|"
+            "continue|status|hygiene (status|audit|init|clean|migrate)|storage (status|classify|durable|ephemeral|scratch|"
             "store|verify|promote|migrate)|"
             "response (render|check) --stdin|next|runtime "
             "[--prelaunch [--adapter ID] "
             "[--no-resync]|--bootstrap|--check-freshness]|search [--hex HEX]|"
-            "validate|recover|fleet (preflight|scan)|prepare|collect <producer>|"
+            "validate|recover"
+            " [accept-history-loss --authority SRC-###|"
+            "--authority-file <path>] [standing-policy [--scope project|fleet]"
+            " [--revoke] --authority SRC-###|--authority-file <path>]"
+            "|recover inspect <op_id>|recover resolve <op_id>"
+            " [--resolution <mode>]|fleet (preflight|scan)|prepare|collect <producer>|"
             "claim <T-###> [--explicit]|"
             "handoff <T-###> --to <agent> [--authority SRC-###]|"
             "transition <PHASE> [T-###] [text]|checkpoint <DEC|RUN> "
-            "[T-###] [text]|goal <text>|user-request <text> [--priority P#] "
+            "[T-###] [text]|goal (<text>|propose|status|list|eval|authorize|pause|resume|add|replenish)|"
+            "user-request <text> [--priority P#] "
             "[--verify <text>] [--needs T-X,T-Y]|ticket add <PRIORITY> <text> --verify <proof> "
             "[--needs T-X,T-Y] [--regression required]|ticket "
             "regression <T-###> required|ticket "
@@ -13655,7 +16105,8 @@ def main(argv: list[str] | None = None) -> int:
             "[--authority SRC-###|lineage-<32hex>])|ticket reasoning <T-###> --recurrence <text> "
             "--weak-model <text>|ticket requires <T-###> <CAP[@PHASE],...|none>|"
             "ticket compact <T-###>|ticket block <T-###> "
-            "<reason> [--scope ticket|goal]|ticket "
+            "<reason> [--scope ticket|goal]|ticket reblock <T-###> <CLASS> "
+            "[--scope ticket|goal] [--reason <text>]|ticket "
             "block-for <parent T-###> <blocker T-###> <reason> "
             "[--scope ticket|goal]|ticket "
             "unblock <T-###> <decision>|work contracts [T-###] [--limit N] [--offset N]|"
@@ -13819,6 +16270,27 @@ def main(argv: list[str] | None = None) -> int:
             return 3
         fail_code = getattr(project_root_res, "code", None) or "NOT_SAIPEN_PROJECT"
         _emit({"ok": False, "code": fail_code, "detail": root_reason}, as_json)
+        return 3
+    # T-2292 / SAIHANDOFF IX Wave D: on Windows the owner keeps implicit
+    # attribute rights even under a deny, so the resolver's stats succeed for
+    # a project this account may not READ -- the refusal only surfaces at the
+    # first canonical memory read, as an unparsed traceback from whichever
+    # subcommand touches STATE.md first (T-1647). One read probe at the public
+    # boundary answers it as the ONE structured runtime-unavailable refusal
+    # (SAIPEN_HOST_RUNTIME_UNAVAILABLE / permission_denied / before_admission)
+    # instead of rc=1 noise. An empty or absent STATE.md still reads fine;
+    # only a real OS denial is answered here.
+    try:
+        codec.read_doc(_state_path(project_root))
+    except OSError as _state_exc:
+        from saipen_engine.host_bootstrap import filesystem_unavailable
+
+        _emit(
+            filesystem_unavailable(
+                project_root, _state_exc, stage="before_admission", operation="project_memory"
+            ),
+            as_json,
+        )
         return 3
     if _authority == "mutation" and not dry_run:
         _interlock = _test_session_refusal(project_root)
@@ -14534,6 +17006,20 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         ticket = args[2] if len(args) > 2 and args[2].upper().startswith("T-") else None
         text = " ".join(args[3:] if ticket else args[2:])
+        if ticket is None and text:
+            _target_match = re.search(r"\[target:\s*(T-\d+)\]", text, re.IGNORECASE)
+            if _target_match:
+                _candidate = _target_match.group(1).upper()
+                try:
+                    _st = parse_state(codec.read_doc(project_root / ".saipen" / "STATE.md"))
+                except (OSError, ValueError):
+                    _st = {}
+                if (
+                    str(_st.get("phase") or "").upper()
+                    in {"SCOUT", "BUILD", "VERIFY", "REVIEW", "SHIP"}
+                    and str(_st.get("task") or "").upper() == _candidate
+                ):
+                    ticket = _candidate
         if not dry_run and _negotiate_capability(project_root) == "read-only":
             return _capability_refusal(as_json)
         _ho = _ensure_handover(project_root, as_json, dry_run)
@@ -15316,7 +17802,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             _emit(result.to_dict(), as_json)
             return 0 if result.ok else 1
-        if action in ("block", "block-for", "unblock"):
+        if action in ("block", "block-for", "unblock", "reblock"):
             if not rest or (action == "block-for" and len(rest) < 2):
                 _emit(
                     {
@@ -15325,7 +17811,11 @@ def main(argv: list[str] | None = None) -> int:
                         "detail": (
                             "ticket block-for needs <parent T-###> <blocker T-###> <reason>"
                             if action == "block-for"
-                            else f"ticket {action} needs <T-###> [reason/decision]"
+                            else (
+                                "ticket reblock needs <T-###> <CLASS> [--reason <text>]"
+                                if action == "reblock"
+                                else f"ticket {action} needs <T-###> [reason/decision]"
+                            )
                         ),
                     },
                     as_json,
@@ -15334,9 +17824,25 @@ def main(argv: list[str] | None = None) -> int:
             # `--scope ticket|goal` (CORE-003) may appear anywhere after the
             # ticket id; everything else stays the free-text reason/decision.
             option_input = rest[2:] if action == "block-for" else rest[1:]
-            _opts, _pos, _opt_err = _parse_value_options(option_input, _TICKET_BLOCK_OPTIONS)
+            _block_options = (
+                _REBLOCK_OPTIONS if action == "reblock" else _TICKET_BLOCK_OPTIONS
+            )
+            _opts, _pos, _opt_err = _parse_value_options(option_input, _block_options)
             if _opt_err:
                 _emit({"ok": False, "code": "VALIDATION_FAILED", "detail": _opt_err}, as_json)
+                return 2
+            if action == "reblock" and _opts.get("retry_not_before"):
+                _emit(
+                    {
+                        "ok": False,
+                        "code": "VALIDATION_FAILED",
+                        "detail": (
+                            "--retry_not_before describes a BLOCK; reblock changes only "
+                            "the machine class and takes no due instant"
+                        ),
+                    },
+                    as_json,
+                )
                 return 2
             if action == "unblock" and (_opts.get("scope") or _opts.get("retry_not_before")):
                 _emit(
@@ -15365,6 +17871,7 @@ def main(argv: list[str] | None = None) -> int:
                 scope=_opts.get("scope"),
                 blocked_on=rest[1] if action == "block-for" else None,
                 retry_not_before=_opts.get("retry_not_before"),
+                reason=_opts.get("reason") if action == "reblock" else None,
             )
             _emit(result.to_dict(), as_json)
             return 0 if result.ok else 1
@@ -15659,6 +18166,10 @@ def main(argv: list[str] | None = None) -> int:
             )
             _emit(result.to_dict(), as_json)
             return 0 if result.ok else 1
+        from saipen_engine.cold_recovery import GOAL_MANAGEMENT_VERBS
+
+        if command == "goal" and len(args) > 1 and args[1].lower() in GOAL_MANAGEMENT_VERBS:
+            return _goal_management(project_root, args[1].lower(), args[2:], as_json, dry_run)
         if len(args) < 2 or not args[1].strip():
             # CORE-005: bare `goal`/`gg` is zero-write and emits exactly
             # `Use: gg <objective text>` (CORE § 1.10).
@@ -15992,6 +18503,69 @@ def main(argv: list[str] | None = None) -> int:
         _emit(result.to_dict(), as_json)
         return 0 if result.ok else 1
     if command in ("ship", "push"):
+        if command == "push" and "--sync" in args[1:]:
+            sync_rest = [a for a in args[1:] if a != "--sync"]
+            sync_opts, sync_pos, sync_err = _parse_value_options(sync_rest, {"--remote": "remote"})
+            if sync_err or len(sync_pos) > 1 or (sync_opts.get("remote") and sync_pos):
+                _emit(
+                    {
+                        "ok": False,
+                        "code": "VALIDATION_FAILED",
+                        "detail": sync_err
+                        or (
+                            "push --sync accepts at most one remote name "
+                            f"(`saipen push --sync [REMOTE]`); got: {' '.join(args[1:])}"
+                        ),
+                    },
+                    as_json,
+                )
+                return 2
+            sync_remote = str(sync_opts.get("remote") or (sync_pos[0] if sync_pos else "") or "").strip() or None
+            from saipen_engine.release import ReleaseRefusal, sync_push
+            from saipen_engine.release_attempt import record_result
+
+            def _record_sync_attempt(verdict: dict, *, forbidden_by: str = "") -> None:
+                if dry_run:
+                    return
+                logged = record_result(
+                    project_root,
+                    invocation="push --sync",
+                    result=verdict,
+                    mode="sync",
+                    forbidden_by=forbidden_by,
+                )
+                if not logged.get("ok"):
+                    verdict["attempt_record_error"] = logged.get("error", "unknown")
+
+            try:
+                sync_result = sync_push(
+                    project_root,
+                    remote=sync_remote,
+                    dry_run=dry_run,
+                    current_capability=_negotiate_capability(project_root),
+                )
+            except ReleaseRefusal as exc:
+                refusal = {
+                    "ok": False,
+                    "code": exc.code,
+                    "detail": exc.detail,
+                    "canonical_next_command": getattr(exc, "next_command", None),
+                }
+                _record_sync_attempt(
+                    refusal,
+                    forbidden_by=str(getattr(exc, "forbidden_ticket", "") or ""),
+                )
+                _emit(refusal, as_json)
+                return 1
+            except ValueError as exc:
+                refusal = {"ok": False, "code": "VALIDATION_FAILED", "detail": str(exc)}
+                _record_sync_attempt(refusal)
+                _emit(refusal, as_json)
+                return 1
+            _record_sync_attempt(sync_result)
+            _emit(sync_result, as_json)
+            return 0 if sync_result.get("ok") else 1
+
         surplus = [a for a in args[1:] if not a.startswith("--")]
         unknown_flags = [a for a in args[1:] if a.startswith("--")]
         if surplus or unknown_flags:
@@ -16271,6 +18845,8 @@ def main(argv: list[str] | None = None) -> int:
         return _sub(project_root, ["spawn", "saipython"], as_json, dry_run)
     if command in ("sc", "autonomous-crew"):
         return _crew(project_root, args[1:], as_json, dry_run)
+    if command == "hygiene":
+        return _hygiene_command(project_root, args[1:], as_json, dry_run)
     if command in ("cc", "continue"):
         return _continue(
             project_root,
@@ -16278,6 +18854,7 @@ def main(argv: list[str] | None = None) -> int:
             as_json,
             dry_run,
             shortcut=command == "cc",
+            host_bounded="--host-bounded" in args[1:],
         )
     if command == "ss":
         # SRC-024 (audit/11.md): `ss` is RETIRED. It once routed to STOP and
@@ -16713,6 +19290,37 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(detail)
     return 2
+
+
+#: Per-invocation globals `_main_entry` writes while parsing one command line.
+#: `main` restores them around every call so repeated in-process invocations
+#: (tests, embedded hosts) cannot inherit a previous call's actor or roots.
+_MAIN_INVOCATION_GLOBALS = (
+    "_AGENT_OVERRIDE",
+    "_RUNTIME_INFO_OVERRIDE",
+    "_ENTRY_HINT_ROOT",
+    "_TELEGRAM_ROOT",
+    "_BOUNDARY_ROOT",
+    "_SUITE_HINT_ROOT",
+)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Re-entrant entry point: per-invocation globals never leak.
+
+    The measured defect (T-2276): an in-process `main(... --agent test-agent)`
+    left `_AGENT_OVERRIDE` set, so the NEXT in-process call routed its fixture
+    under a foreign actor, skipped its own conformance gate and never reached
+    the auto-doctor -- two continuation tests failed only when the suite ran
+    them after such a module. A one-shot process never noticed; an embedder
+    always does. Save and restore the complete set around every invocation.
+    """
+    saved = {name: globals().get(name) for name in _MAIN_INVOCATION_GLOBALS}
+    try:
+        return _main_entry(argv)
+    finally:
+        for name, value in saved.items():
+            globals()[name] = value
 
 
 if __name__ == "__main__":

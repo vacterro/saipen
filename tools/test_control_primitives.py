@@ -21,6 +21,7 @@ ROOT = TOOLS.parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 from test_fixture_support import CURRENT_STYLE_CONTRACT  # noqa: E402
+from test_hermetic_env import force_rmtree  # noqa: E402
 
 from saipen_engine.controls import (  # noqa: E402
     confirm_cut,
@@ -89,7 +90,7 @@ def _resolved_cut(
 class ControlFixture(unittest.TestCase):
     def make_project(self, *, intent: str = "normal", active: bool = False) -> Path:
         base = Path(tempfile.mkdtemp(prefix="saipen-controls-"))
-        self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+        self.addCleanup(force_rmtree, base)
         project = base / "project"
         (project / ".saipen").mkdir(parents=True)
         now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

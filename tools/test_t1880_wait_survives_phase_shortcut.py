@@ -74,6 +74,8 @@ class PhaseShortcutKeepsAnEarnedWaitTests(unittest.TestCase):
             next_action=f'"{next_action}"',
             blocker="none",
             transition_from="CLEAN",
+            last_event=1,
+            saipen_home=f'"{ROOT.as_posix()}"',
             execution_intent="goal",
             goal_tickets=20,
             goal_waves=0,

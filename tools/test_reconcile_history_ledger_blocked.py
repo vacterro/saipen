@@ -224,7 +224,19 @@ class PublicLedgerDiagnosticTests(RegressionGateFixture):
                 self.assertFalse(value["needs_local_mutation"], value)
                 self.assertFalse(value["safe_auto_repair_available"], value)
                 self.assertFalse(value["operator_decision_available"], value)
-                self.assertTrue(value["read_only_diagnosis_only"], value)
+                # T-2280 / SAIHANDOFF V F01: the terminal refusal is an
+                # ADMINISTRATIVELY scoped diagnosis -- the reconciliation
+                # mutates nothing (read_only stays the T-1324 meaning), but
+                # the session is never declared globally read-only:
+                # `read_only_diagnosis_only` is false here and true only on
+                # surfaces that are read-only diagnostics BY DESIGN.
+                self.assertEqual(value["diagnosis"],
+                                 "ADMINISTRATIVE_RECOVERY_REQUIRED", value)
+                self.assertFalse(value["read_only_diagnosis_only"], value)
+                self.assertTrue(value["read_only"], value)
+                self.assertEqual(value["restriction_scope"], "protocol_surfaces", value)
+                self.assertTrue(value["independent_engineering_available"], value)
+                self.assertNotIn("Bash", value.get("forbidden_probes") or [], value)
                 self.assertEqual(value["evidence_reference"], ".saipen/LOG.md", value)
                 self.assertIsNone(value.get("action"), value)
                 self.assertIn("immutable-ledger", value["detail"], value)

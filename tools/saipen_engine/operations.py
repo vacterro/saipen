@@ -3,9 +3,7 @@
 goal / stop (NITRO M3-M5, integrity-repaired).
 
 
-
 Every operation is PLAN / APPLY separated around an immutable OperationPlan.
-
 
 
 PLAN reads the project snapshot, validates the request, computes the intended
@@ -15,7 +13,6 @@ exact bytes for every target (encoding already applied by the codec), and
 returns the plan -- writing ZERO bytes. `--dry-run` renders the plan and
 
 nothing else.
-
 
 
 APPLY consumes THAT plan object under the writer lock: runs Recovery
@@ -31,7 +28,6 @@ is the applied op_id; the plan's bytes are the committed bytes. A commit
 failure always wins over the semantic success metadata.
 
 
-
 STATE is mutated ONLY through owned-field patches (state.patch_state): every
 
 operation declares exactly which keys it owns, everything else is preserved.
@@ -41,12 +37,11 @@ There is no `_render_state` anymore.
 """
 
 
-
 from __future__ import annotations
 
 
-
 import dataclasses
+from contextvars import ContextVar
 
 import json
 
@@ -61,7 +56,6 @@ import hashlib
 import uuid
 
 from pathlib import Path
-
 
 
 from . import codec, ownership, phases
@@ -142,7 +136,9 @@ from .board_compaction import (
 
 from .fast_check import block_parked_evidence_error, validate_texts
 
-from .goal_authority import GOAL_TICKET_CAP, GOAL_WAVE_CAP, budget_exhausted
+from .goal_authority import budget_exhausted
+from .goal_authority import GOAL_TICKET_CAP as GOAL_TICKET_CAP
+from .goal_authority import GOAL_WAVE_CAP as GOAL_WAVE_CAP
 
 from .journal import MISSING_FILE_DEPENDENCY, hash_bytes
 
@@ -166,6 +162,10 @@ from .result import Result
 
 from .state import (
 
+    CONVERGE_CONTINUE_WAIT as _CONVERGE_CONTINUE_WAIT,
+
+    CONVERGE_CREW_WAIT as _CONVERGE_CREW_WAIT,
+
     parse_state,
 
     patch_state,
@@ -185,7 +185,6 @@ from .state import (
 )
 
 
-
 #: What the `saipen checkpoint` COMMAND SURFACE accepts. Deliberately narrower
 
 #: than the LOG grammar: an operator typing a checkpoint writes a decision or a
@@ -195,15 +194,9 @@ from .state import (
 _CHECKPOINT_TAXONOMIES = {"DEC", "RUN"}
 
 
-
-
-
 def _now() -> str:
 
     return datetime.datetime.now(datetime.timezone.utc).strftime("%d.%m.%y %H:%M")
-
-
-
 
 
 def uuid4_hex() -> str:
@@ -211,21 +204,14 @@ def uuid4_hex() -> str:
     return uuid.uuid4().hex
 
 
-
-
-
 def _utc_iso() -> str:
 
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-
-
-
 class _operation_clock:
 
     """ONE frozen UTC instant for one ownership-sensitive operation.
-
 
 
     The wall clock is read exactly ONCE at the start of the operation; claim
@@ -243,7 +229,6 @@ class _operation_clock:
     time and stale on the later rerun (SRC-026 REVIEW repair).
 
 
-
     A caller that needs to pin the instant (tests, replays) passes it in; the
 
     derived strings are then deterministic functions of that instant alone.
@@ -251,15 +236,12 @@ class _operation_clock:
     """
 
 
-
     __slots__ = ("instant",)
-
 
 
     def __init__(self, instant: datetime.datetime | None = None) -> None:
 
         self.instant = instant or datetime.datetime.now(datetime.timezone.utc)
-
 
 
     @property
@@ -269,7 +251,6 @@ class _operation_clock:
         return self.instant.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-
     @property
 
     def now(self) -> str:
@@ -277,13 +258,9 @@ class _operation_clock:
         return self.instant.strftime("%d.%m.%y %H:%M")
 
 
-
-
-
 def _clock_instant(now: datetime.datetime | _operation_clock | None) -> datetime.datetime | None:
 
     """Unwrap a frozen operation clock to its instant (identity otherwise).
-
 
 
     `None` means "no fixed instant", which the shared ownership authority
@@ -299,13 +276,9 @@ def _clock_instant(now: datetime.datetime | _operation_clock | None) -> datetime
     return now
 
 
-
-
-
 class StateMalformedError(ValueError):
 
     """Raised when STATE.md is present but cannot be parsed whole.
-
 
 
     Mutators MUST fail closed with VALIDATION_FAILED/state-malformed and
@@ -317,13 +290,9 @@ class StateMalformedError(ValueError):
     """
 
 
-
-
-
 class CheckpointError(ValueError):
 
     """The checkpoint is not loadable as canonical SAIPEN state.
-
 
 
     Raised by the canonical checkpoint loader BEFORE any decode/parse when a
@@ -333,7 +302,6 @@ class CheckpointError(ValueError):
     non-canonical encoding (UTF-16/BOM). Surfaces as VALIDATION_FAILED with
 
     zero canonical writes (T-1003 / P1#3, P1#4).
-
 
 
     ``code`` names the refusal class when it is more precise than the generic
@@ -347,7 +315,6 @@ class CheckpointError(ValueError):
     """
 
 
-
     def __init__(self, message: str = "", *, code: str = "VALIDATION_FAILED"):
 
         super().__init__(message)
@@ -355,18 +322,14 @@ class CheckpointError(ValueError):
         self.code = code
 
 
-
-
-
 class HomeDeadError(ValueError):
 
     """`STATE.saipen_home` names an absolute path that is not a SAIPEN install.
 
 
-
     The bootloader cannot load the protocol the checkpoint was written against
 
-    (CORE § 1.2), so an ORDINARY mutation must refuse with HOME_REQUIRED and
+    (CORE Р вЂ™Р’В§ 1.2), so an ORDINARY mutation must refuse with HOME_REQUIRED and
 
     zero canonical writes. `saipen rebind-home --auto` is the ONE operation
 
@@ -379,13 +342,9 @@ class HomeDeadError(ValueError):
     """
 
 
-
-
-
 class HomeInaccessibleError(ValueError):
 
     """`STATE.saipen_home` is another user's install this account cannot read.
-
 
 
     Not a dead pointer (T-1647): rebinding it would move the project off its
@@ -395,13 +354,14 @@ class HomeInaccessibleError(ValueError):
     """
 
 
-
+# Only a live mutation can spend standing retention authority. Bind it to
+# the target root so nested reads cannot repair an unrelated project.
+_repair_root = ContextVar("retention_repair_root", default=None)
 
 
 def _state_guard(fn):
 
     """Convert a checkpoint/STATE raise into the operation's structured refusal.
-
 
 
     Every PUBLIC mutator must surface VALIDATION_FAILED with zero canonical
@@ -421,14 +381,23 @@ def _state_guard(fn):
     import functools
 
 
+    from inspect import signature
+    params = signature(fn)
+    mutator = "dry_run" in params.parameters or fn.__name__ == "apply_claim"
 
     @functools.wraps(fn)
-
     def wrapper(*args, **kwargs):
-
+        target = None
+        if mutator:
+            bound = params.bind(*args, **kwargs).arguments
+            if not bound.get("dry_run", False):
+                target = Path(bound["project_root"]).resolve()
+        token = _repair_root.set(target)
         try:
-
-            return fn(*args, **kwargs)
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _repair_root.reset(token)
 
         except HomeDeadError as exc:
 
@@ -463,11 +432,7 @@ def _state_guard(fn):
             raise
 
 
-
     return wrapper
-
-
-
 
 
 #: Damage classes a REPAIR PLANNER is allowed to OBSERVE.
@@ -519,7 +484,6 @@ def _state_guard(fn):
 REPAIR_OBSERVABLE = ("state", "log", "history_binding")
 
 
-
 #: The one ledger-damage class a reader may look past, and never through
 
 #: `REPAIR_OBSERVABLE`. `foreign_tail` is a suffix of the active LOG after the
@@ -543,7 +507,6 @@ REPAIR_OBSERVABLE = ("state", "log", "history_binding")
 TAIL_QUARANTINE_OBSERVABLE = ("foreign_tail",)
 
 
-
 #: What the quarantine itself reads with (T-1679). A typed head brings two more
 
 #: classes with it: a STATE the same hand left malformed, and the unauthorized
@@ -561,9 +524,6 @@ TAIL_QUARANTINE_OBSERVABLE = ("foreign_tail",)
 TYPED_HEAD_QUARANTINE_OBSERVABLE = (*TAIL_QUARANTINE_OBSERVABLE, "state", "lifecycle_authority")
 
 
-
-
-
 def _read(
 
     root: Path,
@@ -579,7 +539,6 @@ def _read(
     """Read STATE/BOARD/LOG docs + their parsed forms (normalised view).
 
 
-
     The canonical checkpoint loader: every canonical file MUST exist and be
 
     plain UTF-8 without a BOM, and STATE must actually parse, BEFORE any
@@ -591,7 +550,6 @@ def _read(
     raises the same shape so a corrupt checkpoint can never reach patch_state
 
     and leak a ValueError traceback through the public CLI (T-1003 / P1#4).
-
 
 
     `observe` names the damage classes a REPAIR PLANNER may look at --
@@ -667,7 +625,6 @@ def _read(
     from .state import parse_state_or_error
 
 
-
     state, state_error = parse_state_or_error(state_doc.text_norm)
 
     if state_error and not allow_malformed_state:
@@ -691,7 +648,6 @@ def _read(
         from .state import parse_frontmatter
 
 
-
         lenient, parse_error = parse_frontmatter(state_doc.text_norm)
 
         state = lenient if lenient is not None else {}
@@ -705,7 +661,6 @@ def _read(
     from .log import read_history_snapshot_and_logs_digest, snapshot_contract_errors
 
     from .state import CODE_HOME_INACCESSIBLE, home_refusal, running_home
-
 
 
     # The PERSISTED bootloader pointer is validated as a POINTER, separately
@@ -783,7 +738,6 @@ def _read(
     from .log import HistoryOwnershipError
 
 
-
     # Second-wave P1 ownership: a symlinked/junction/reparse/non-regular
 
     # history node is refused BEFORE reading external bytes. It surfaces as
@@ -815,7 +769,6 @@ def _read(
         from .log import foreign_tail_cut, snapshot_contract_errors as _ledger_errors
 
 
-
         if _ledger_errors(snapshot):
 
             try:
@@ -827,7 +780,6 @@ def _read(
                 _bound = None
 
             from .lifecycle_authority import journal_floor as _journal_floor
-
 
 
             foreign_tail, foreign_tail_refusal = foreign_tail_cut(
@@ -894,6 +846,36 @@ def _read(
 
     # running-install history ownership gate.
 
+    #
+
+    # T-2294 R001 (SAIHANDOFF 03.12.26, _BZDECOMP): the ownership gate is no
+
+    # longer `== running_home()`. A project bound to a dev home and invoked
+
+    # through the PATH machine runtime (or any legitimate install projection
+
+    # of the same fleet) is NOT a foreign home: its LOG.md lives with the
+
+    # project, its immutable-ledger contract is install-independent, and
+
+    # `fast_check`/`route_next` already validate it unconditionally. Gating
+
+    # only this reconcile path made the SAME project surface
+
+    # HISTORY_LEDGER_CORRUPT + the accept-history-loss route through one
+
+    # entrypoint and a bare VALIDATION_FAILED through the other, hiding the
+
+    # recovery route from the very host that was invoked. The check is
+
+    # diagnostic (read-only, never a write), so recognizing a legitimate
+
+    # projection cannot damage foreign sub-project collection -- the sub
+
+    # contract (subs.py) owns those histories, and this reader never runs on
+
+    # their roots.
+
     if (
 
         _home
@@ -902,11 +884,19 @@ def _read(
 
         and is_absolute_home(_home)
 
-        and Path(str(_home)).resolve() == running_home()
-
     ):
 
         history_problems = snapshot_contract_errors(snapshot)
+        if history_problems and _repair_root.get() == root.resolve():
+            from .history_retention import self_heal_history
+            if self_heal_history(root, history_problems):
+                # Keep the exact witnessed events and digest. Only newly
+                # accepted edges can change the verdict for this snapshot.
+                from .log import _accepted_retention_edges
+                snapshot = dataclasses.replace(
+                    snapshot, accepted_edges=_accepted_retention_edges(root)
+                )
+                history_problems = snapshot_contract_errors(snapshot)
 
         if allow_illegal_log:
 
@@ -971,7 +961,6 @@ def _read(
     from . import lifecycle_authority as _lifecycle_authority
 
 
-
     lifecycle = _lifecycle_authority.assess(root, state, board, snapshot.events)
 
     if lifecycle["status"] == _lifecycle_authority.UNAUTHORIZED:
@@ -989,7 +978,6 @@ def _read(
         observed[_lifecycle_authority.OBSERVABLE] = lifecycle["detail"]
 
     from . import goal_authority
-
 
 
     authority_preconditions = {}
@@ -1097,13 +1085,9 @@ def _read(
     return docs, state, board, log_tail
 
 
-
-
-
 def _live_before(root: Path, rel: str, doc) -> str:
 
     """The before-hash of an EXTRA target, in the journal's live convention.
-
 
 
     `codec.read_document` represents a missing file as an empty document, and
@@ -1125,9 +1109,6 @@ def _live_before(root: Path, rel: str, doc) -> str:
     return doc.raw_hash if (root / rel).exists() else ""
 
 
-
-
-
 def _target(doc, path: str, role: str, new_text: str) -> TargetPlan:
 
     """One planned write target: exact bytes + before/after hashes computed
@@ -1139,9 +1120,6 @@ def _target(doc, path: str, role: str, new_text: str) -> TargetPlan:
         path, role, doc.encode(new_text), doc.raw_hash, hash_bytes(doc.encode(new_text))
 
     )
-
-
-
 
 
 def _docs_preconditions(docs: dict, *keys: str) -> dict:
@@ -1167,13 +1145,9 @@ def _docs_preconditions(docs: dict, *keys: str) -> dict:
     return pc
 
 
-
-
-
 def _actor_provenance(state: dict, agent: str, message: str) -> str:
 
     """Record WHO performed this mutation when it is not the seated agent.
-
 
 
     CORE-001 (SRC-026:R001): event wording is NOT an authorization transition.
@@ -1189,7 +1163,6 @@ def _actor_provenance(state: dict, agent: str, message: str) -> str:
     kept the real owner's claim. The split committed (E-5941) because the fast
 
     gate had no owner invariant, and the canonical validator refused it later.
-
 
 
     What survives is exactly the useful half: out-of-band actor provenance in
@@ -1211,13 +1184,9 @@ def _actor_provenance(state: dict, agent: str, message: str) -> str:
     return message
 
 
-
-
-
 def _seat_agent(state: dict, board_text: str, agent: str) -> str:
 
     """The `STATE.agent` value a NON-TRANSFERRING mutation may persist.
-
 
 
     THE out-of-band actor rule (CORE-001): a non-transferring operation --
@@ -1231,7 +1200,6 @@ def _seat_agent(state: dict, board_text: str, agent: str) -> str:
     BOARD ownership in the same transaction and pass their own value, so
 
     they deliberately do NOT call this.
-
 
 
     Audit/17 CORE-002 (SRC-026:R001 REVIEW reopen): the previous answer
@@ -1253,7 +1221,6 @@ def _seat_agent(state: dict, board_text: str, agent: str) -> str:
         an unrelated mutation silently "healed" the corruption to B instead
 
         of exposing it.
-
 
 
     The seat rule is PRESERVATION: validate the BEFORE ownership snapshot,
@@ -1289,13 +1256,9 @@ def _seat_agent(state: dict, board_text: str, agent: str) -> str:
     return agent
 
 
-
-
-
 class OwnershipSplitError(RuntimeError):
 
     """The BEFORE ownership snapshot is corrupt; refuse, never heal.
-
 
 
     Raised by `_seat_agent` when the active ownership state it is asked to
@@ -1315,13 +1278,9 @@ class OwnershipSplitError(RuntimeError):
     """
 
 
-
-
-
 def goal_blocked_now(board_text: str, agent: str | None = None) -> list[str]:
 
     """The goal-scope blockers that ACTUALLY stop the loop right now.
-
 
 
     Empty means the loop is not goal-blocked, whatever a stale STATE says. The
@@ -1341,7 +1300,6 @@ def goal_blocked_now(board_text: str, agent: str | None = None) -> list[str]:
     from .board import goal_blocked_tickets, workable_tickets
 
 
-
     tickets = parse_board(board_text)["tickets"]
 
     if any(ticket.get("section") == "## DOING" for ticket in tickets.values()):
@@ -1355,17 +1313,15 @@ def goal_blocked_now(board_text: str, agent: str | None = None) -> list[str]:
     return goal_blocked_tickets(tickets)
 
 
-
-
-
 def _recompute_free_slot_route(
 
-    state_text: str, board_text: str, before: dict, agent: str | None = None
+    state_text: str, board_text: str, before: dict, agent: str | None = None,
+
+    *, root: Path | str | None = None
 
 ) -> str:
 
     """Re-derive the persisted `next_action` when Work is added to a FREE slot.
-
 
 
     CORE-003 / SRC-026:R003, reproduced live at E-5975: `audit/16.md` was
@@ -1379,7 +1335,6 @@ def _recompute_free_slot_route(
     a `next_action` its own `computed_next_action` disagreed with, and a cold
 
     agent following the file would have executed the wrong ticket.
-
 
 
     Deliberately narrow: only when nothing is active and no WAIT brake is
@@ -1402,6 +1357,22 @@ def _recompute_free_slot_route(
 
     if str(before.get("next_action") or "").startswith("WAIT:"):
 
+        # T-2261: a converge-conformance WAIT is a projection of a route the
+
+        # gate refused; when the gate accepts it now, this boundary is the one
+
+        # place that can replace the stale stop.
+
+        if root is not None:
+
+            from .router import converge_wait_replacement
+
+            replacement = converge_wait_replacement(root, before.get("next_action"))
+
+            if replacement:
+
+                return patch_state(state_text, {"next_action": replacement})
+
         return state_text
 
     if before.get("task") not in (None, "", "none"):
@@ -1415,7 +1386,6 @@ def _recompute_free_slot_route(
     from .router import route_next
 
 
-
     routed = route_next(state_text, board_text, current_agent=agent)
 
     if routed.get("ok") and routed.get("action"):
@@ -1425,13 +1395,9 @@ def _recompute_free_slot_route(
     return state_text
 
 
-
-
-
 def _settle_stop_reason(state_text: str, board_text: str, agent: str | None = None) -> str:
 
     """Persist `stop_reason: GOAL_BLOCKED` only while it is TRUE.
-
 
 
     Set AND cleared by the same predicate, at every boundary that can change
@@ -1447,7 +1413,6 @@ def _settle_stop_reason(state_text: str, board_text: str, agent: str | None = No
     from .state import parse_state as _parse_state
 
 
-
     blocked = goal_blocked_now(board_text, agent)
 
     current = _parse_state(state_text).get("stop_reason")
@@ -1461,9 +1426,6 @@ def _settle_stop_reason(state_text: str, board_text: str, agent: str | None = No
         return remove_state_fields(state_text, ["stop_reason"])
 
     return state_text
-
-
-
 
 
 def _event_line(
@@ -1569,9 +1531,6 @@ def _event_line(
     return event, line
 
 
-
-
-
 def _producer_event(
 
     docs: dict,
@@ -1597,7 +1556,6 @@ def _producer_event(
     """T-1326 P0: the ONLY bounded producer entry for ancillary LOG events.
 
 
-
     Any canonical writer whose message is NOT a literal -- a release note, a
 
     remote endpoint, a caller-supplied RUN/WAIT payload -- reaches LOG through
@@ -1613,13 +1571,9 @@ def _producer_event(
     return _event_line(docs, log_tail, taxonomy, ticket, agent or "", message, now, op_id)
 
 
-
-
-
 def _log_targets(docs: dict, new_log: str) -> list:
 
     """The canonical LOG target set: externalized detail artifacts, then LOG.md.
-
 
 
     T-1326 P0: an oversized event's detail artifacts join the SAME journaled
@@ -1643,13 +1597,9 @@ def _log_targets(docs: dict, new_log: str) -> list:
     ]
 
 
-
-
-
 def _regression_gate(docs: dict, ticket_id: str) -> str | None:
 
     """Why this ticket's regression pair is inadmissible, or None (CORE-001).
-
 
 
     Returns None -- silently, for every ticket -- unless the BOARD declares
@@ -1659,7 +1609,6 @@ def _regression_gate(docs: dict, ticket_id: str) -> str | None:
     gate never guesses from a description whether something is a bug fix,
 
     because a gate that reads prose is the failure this rule exists to close.
-
 
 
     When the switch is on, the pair is decided by the same
@@ -1677,7 +1626,6 @@ def _regression_gate(docs: dict, ticket_id: str) -> str | None:
     from .board import parse_board, regression_required
 
     from .log import regression_evidence
-
 
 
     try:
@@ -1703,9 +1651,7 @@ def _regression_gate(docs: dict, ticket_id: str) -> str | None:
             from .regression_execution import evidence_gate
 
 
-
             from .state import parse_state
-
 
 
             error = evidence_gate(docs["_root"], ticket_id, docs,
@@ -1729,15 +1675,11 @@ def _regression_gate(docs: dict, ticket_id: str) -> str | None:
     )
 
 
-
-
-
 def _acceptance_gate(docs: dict, ticket_id: str) -> str | None:
 
     """Use the same declared-outcome admission at REVIEW and atomic finish."""
 
     from .acceptance_contract import gate
-
 
 
     ticket = parse_board(docs["board"].text_norm)["tickets"].get(ticket_id, {})
@@ -1757,21 +1699,14 @@ def _acceptance_gate(docs: dict, ticket_id: str) -> str | None:
     return None
 
 
-
-
-
 def _refuse(code: str, detail: str = "", **extra) -> Result:
 
     return Result(ok=False, code=code, message=detail, data=extra)
 
 
-
-
-
 def _source_refusal_code(diagnostic: dict, default: str) -> str:
 
     """The closed operation code for one intake diagnostic (SRC-026:R006).
-
 
 
     Intake names its own findings. An operation answers in the closed
@@ -1791,19 +1726,14 @@ def _source_refusal_code(diagnostic: dict, default: str) -> str:
     from .errors import CODES
 
 
-
     code = diagnostic.get("code")
 
     return code if isinstance(code, str) and code in CODES else default
 
 
-
-
-
 def _iter_operation_records(root: Path):
 
     """W2-001: Yield every parseable operation.json from both ops and settled.
-
 
 
     Uses the canonical semantic receipt snapshot from journal.py instead
@@ -1817,7 +1747,6 @@ def _iter_operation_records(root: Path):
     from .journal import semantic_receipt_snapshot
 
 
-
     snapshot = semantic_receipt_snapshot(root)
 
     if snapshot.errors:
@@ -1825,9 +1754,6 @@ def _iter_operation_records(root: Path):
         return
 
     yield from snapshot.records
-
-
-
 
 
 def _strict_created_at(value: object) -> str:
@@ -1841,11 +1767,7 @@ def _strict_created_at(value: object) -> str:
     from .board import strict_iso_utc
 
 
-
     return strict_iso_utc(value)
-
-
-
 
 
 def _convergence_event_number(record: dict) -> int:
@@ -1857,9 +1779,6 @@ def _convergence_event_number(record: dict) -> int:
     match = re.match(r"E-(\d+)", str(meta.get("event_id") or ""))
 
     return int(match.group(1)) if match else -1
-
-
-
 
 
 def _latest_convergence_stage(root: Path, stage: str) -> dict | None:
@@ -1901,13 +1820,7 @@ def _latest_convergence_stage(root: Path, stage: str) -> dict | None:
     return out
 
 
-
-
-
 # --------------------------------------------------------------------------- claim
-
-
-
 
 
 #: The host session identity the adapter exports before it runs the tool that
@@ -1921,9 +1834,6 @@ def _latest_convergence_stage(root: Path, stage: str) -> dict | None:
 HOST_SESSION_ENV = "SAIPEN_HOST_SESSION"
 
 
-
-
-
 def host_session_binding(root: Path) -> str | None:
 
     """This process's claim binding for `root`, or None when unprovable."""
@@ -1933,11 +1843,7 @@ def host_session_binding(root: Path) -> str | None:
     from .paths import project_lineage_identity
 
 
-
     return claim_session_digest(project_lineage_identity(root), os.environ.get(HOST_SESSION_ENV))
-
-
-
 
 
 def _claim_fields_in_place(
@@ -1963,7 +1869,6 @@ def _claim_fields_in_place(
     line in place -- no second ticket, no duplicated fields (P0#2 adoption).
 
 
-
     Uses board.set_ticket_field, which replaces an existing field value rather
 
     than appending a duplicate and refuses (via _reject_duplicate_fields) a
@@ -1971,7 +1876,6 @@ def _claim_fields_in_place(
     malformed line that already repeats the field. Every other field on the
 
     line is preserved byte-for-byte.
-
 
 
     Every caller of this function is a seat being taken or refreshed BY THIS
@@ -2017,7 +1921,6 @@ def _claim_fields_in_place(
         from .watchdog import CLAIM_WITNESSES
 
 
-
         for key in CLAIM_WITNESSES:
 
             new = remove_ticket_field(new, key)
@@ -2043,9 +1946,6 @@ def _claim_fields_in_place(
     lines[idx] = new + suffix
 
     return "".join(lines)
-
-
-
 
 
 def _ticket_fields_in_place(
@@ -2101,9 +2001,6 @@ def _ticket_fields_in_place(
     return "".join(lines)
 
 
-
-
-
 def _project_board_mutation(
 
     root: Path,
@@ -2127,7 +2024,6 @@ def _project_board_mutation(
     """The ONE shared BOARD mutation projector (T-1326 TARGET B).
 
 
-
     Phase 1 compacts any row that was ALREADY oversized, so the caller's
 
     `propose` step operates on a legal projection. Phase 2 runs the requested
@@ -2141,7 +2037,6 @@ def _project_board_mutation(
     blocker or closure payload completes canonically instead of dying in a
 
     `BOARD_RECORD_OVERSIZE` dead-end that `ticket compact` cannot repair.
-
 
 
     Raises ValueError (never a partial write: this is PLAN-time only).
@@ -2177,9 +2072,6 @@ def _project_board_mutation(
     )
 
 
-
-
-
 def _active_claim_refusal(
 
     state: dict,
@@ -2197,7 +2089,6 @@ def _active_claim_refusal(
     """The SELF-ownership gate every ACTIVE-ticket mutation must pass
 
     (second-wave P0). Returns a refusal Result (zero canonical writes) or None.
-
 
 
     ONE shared authority (CORE-001/002): this gate CONSUMES
@@ -2299,9 +2190,6 @@ def _active_claim_refusal(
     )
 
 
-
-
-
 def _refresh_active_claim(
 
     board_text: str,
@@ -2323,15 +2211,13 @@ def _refresh_active_claim(
     claim_time in place on BOARD. Returns (new_board_text | None, ticket_id).
 
 
-
     Used by checkpoint/transition so an actively worked ticket never becomes
 
-    legally stale while its owner checkpoints/transitions (CORE § 1.4). A
+    legally stale while its owner checkpoints/transitions (CORE Р вЂ™Р’В§ 1.4). A
 
     foreign/unclaimed/non-owned DOING is NOT touched -- adoption is a separate
 
     `claim T` action, not a side effect of unrelated mutations.
-
 
 
     ONE shared authority (CORE-001): only `SELF` may refresh the active lease.
@@ -2391,9 +2277,6 @@ def _refresh_active_claim(
     )
 
 
-
-
-
 def _audit_route_basis(
 
     root: Path, tickets: dict, agent: str, now: datetime.datetime, ticket_id: str
@@ -2401,7 +2284,6 @@ def _audit_route_basis(
 ) -> str | None:
 
     """The route that continues with `ticket_id` ahead of the Pick Rule, or None.
-
 
 
     T-1757: the router owns continuation, and its audit-inbox route names Work
@@ -2423,7 +2305,6 @@ def _audit_route_basis(
         from .router import audit_inbox_projection
 
 
-
         projection = audit_inbox_projection(root)
 
         owns = audit_route_owns(projection, tickets, agent=agent, now=now)
@@ -2437,9 +2318,6 @@ def _audit_route_basis(
         return "audit route (SOURCE-AUDIT-INBOX-01)"
 
     return None
-
-
-
 
 
 def _plan_claim(
@@ -2495,7 +2373,6 @@ def _plan_claim(
     from .retirement import non_work_event
 
 
-
     if non_work_event(ticket_id, docs["_history"].events):
 
         return _refuse(
@@ -2511,7 +2388,6 @@ def _plan_claim(
         )
 
     from . import watchdog
-
 
 
     if watchdog.carrier_present() and watchdog.current_carrier(root) is None:
@@ -2599,7 +2475,6 @@ def _plan_claim(
     )
 
 
-
     if section == "## DOING":
 
         # Only this journaled claim operation may transfer a predecessor's
@@ -2611,7 +2486,6 @@ def _plan_claim(
         # the ordinary takeover route, whichever run or window stamped it.
 
         from .board import session_locked_out
-
 
 
         if (
@@ -2636,7 +2510,7 @@ def _plan_claim(
 
         # In-place adoption / lease refresh -- never a second ticket or
 
-        # duplicated fields (P0#2 / CORE § 1.4 stale/unclaimed adoption).
+        # duplicated fields (P0#2 / CORE Р вЂ™Р’В§ 1.4 stale/unclaimed adoption).
 
         if cs == ownership.FOREIGN_LIVE:
 
@@ -2991,7 +2865,6 @@ def _plan_claim(
         )
 
 
-
     if section != "## TODO":
 
         return _refuse("TICKET_NOT_WORKABLE", f"{ticket_id} is under {section}", ticket=ticket_id)
@@ -3079,7 +2952,6 @@ def _plan_claim(
         )
 
 
-
     reserved_child = reserved_continuation_child(tickets, agent=agent, now=instant)
 
     if reserved_child is not None and reserved_child["id"] != ticket_id:
@@ -3097,7 +2969,6 @@ def _plan_claim(
             blocked_on=reserved_child["id"],
 
         )
-
 
 
     # The Pick Rule's own answer, computed whether or not it is being overridden:
@@ -3143,7 +3014,6 @@ def _plan_claim(
                 top_workable=top_workable,
 
             )
-
 
 
     # `--explicit` on a ticket that WAS topmost is a redundant flag, not an
@@ -3247,7 +3117,6 @@ def _plan_claim(
     new_state = patch_state(docs["state"].text_norm, owned)
 
 
-
     errors = validate_texts(
 
         new_state, new_board, new_log, current_agent=agent, sealed_events=docs["_history"]
@@ -3261,7 +3130,6 @@ def _plan_claim(
             "VALIDATION_FAILED", "proposed state fails fast validation: " + "; ".join(errors[:5])
 
         )
-
 
 
     targets = [
@@ -3311,9 +3179,6 @@ def _plan_claim(
     )
 
 
-
-
-
 def _claim_move(
 
     board_text: str,
@@ -3335,7 +3200,6 @@ def _claim_move(
 ) -> str:
 
     """Surgical claim move: target ticket TODO -> DOING with [/] owner.
-
 
 
     T-1384: a fresh TODO -> DOING claim is the OTHER place a seat is taken by
@@ -3405,7 +3269,6 @@ def _claim_move(
     from .watchdog import CLAIM_WITNESSES
 
 
-
     for key in CLAIM_WITNESSES:
 
         marked = remove_ticket_field(marked, key)
@@ -3417,9 +3280,6 @@ def _claim_move(
     out.insert(doing_idx + 1, marked + "\n")
 
     return "".join(out)
-
-
-
 
 
 @_state_guard
@@ -3475,9 +3335,6 @@ def plan_claim(
     return _render_plan(plan)
 
 
-
-
-
 @_state_guard
 
 def apply_claim(
@@ -3523,13 +3380,7 @@ def apply_claim(
     return apply_plan(Path(project_root), plan)
 
 
-
-
-
 # ------------------------------------------------------------ attempt (T-1148)
-
-
-
 
 
 def _plan_attempt(
@@ -3559,7 +3410,6 @@ def _plan_attempt(
     """PLAN one Attempt lifecycle step (open|close) over the ACTIVE Work.
 
 
-
     An Attempt is one bounded execution episode of one agent on the claimed
 
     ticket. The op writes TWO targets in ONE transaction: the machine-owned
@@ -3571,7 +3421,6 @@ def _plan_attempt(
     does not know about, nor an episode the Work disowned.
 
 
-
     ``instant`` is the ONE frozen operation instant: every ownership decision
 
     in here evaluates against it, never a second wall-clock read.
@@ -3579,7 +3428,6 @@ def _plan_attempt(
     """
 
     from . import attempt as attempt_mod
-
 
 
     op_id = ("attempt-" + action + "-") + uuid4_hex()
@@ -3633,7 +3481,6 @@ def _plan_attempt(
                 )
 
 
-
     records, fold_errors = attempt_mod.build_attempts(docs["_history"].events)
 
     if fold_errors:
@@ -3651,9 +3498,7 @@ def _plan_attempt(
     open_ids = attempt_mod.active_attempts(records)
 
 
-
     task = state.get("task")
-
 
 
     if action == "open":
@@ -3739,7 +3584,6 @@ def _plan_attempt(
             )
 
 
-
         new_id = attempt_mod.next_attempt_id(docs["_history"].events)
 
         # CORE-003 (audit ed1f86e8): the `supersedes` predecessor MUST be the
@@ -3789,7 +3633,6 @@ def _plan_attempt(
             seal_runtime_provenance,
 
         )
-
 
 
         try:
@@ -3899,7 +3742,6 @@ def _plan_attempt(
         )
 
 
-
     # ---- close ----
 
     pointer = state.get("attempt")
@@ -3999,7 +3841,6 @@ def _plan_attempt(
             "but the STATE pointer survived -- torn state; run tools/validate.py",
 
         )
-
 
 
     # W2-002 (audit ed1f86e8): cross-agent stale-attempt recovery is a
@@ -4153,7 +3994,6 @@ def _plan_attempt(
             )
 
 
-
     text = f"attempt {pointer} close result {result} stop {stop}"
 
     if evidence:
@@ -4275,9 +4115,6 @@ def _plan_attempt(
     )
 
 
-
-
-
 @_state_guard
 
 def attempt_lifecycle(
@@ -4363,13 +4200,38 @@ def attempt_lifecycle(
     return apply_plan(Path(project_root), planned)
 
 
-
-
-
 # ------------------------------------------------------------ transition
 
 
+def _goal_budget_tripped(root: Path, state: dict, *, waves: int, tickets: int) -> bool:
 
+    """The ONE producer-side budget question (T-2271 F01/F02).
+
+
+    Counters are TELEMETRY while the valve is off; only the canonical,
+
+    project-aware policy may turn a count into an execution boundary. The
+
+    prospective STATE (including the increment this transition just made) is
+
+    what gets judged, so a custom ceiling below or above the historical 3/20
+
+    is enforced exactly where the operator set it.
+
+    """
+
+    from . import goal_authority
+
+
+    if state.get("execution_intent") != "goal":
+
+        return False
+
+    return goal_authority.budget_exhausted(
+
+        {**state, "goal_waves": waves, "goal_tickets": tickets}, root
+
+    )
 
 
 def _trip_checkpoint(
@@ -4403,7 +4265,6 @@ def _trip_checkpoint(
     """Clear a tripped goal budget in ONE operation, or say a human must decide.
 
 
-
     T-1864 (SRC-296). Reaching a cap counts WORK, never authority: the grant
 
     that authorized the first ticket authorizes the twentieth. Writing
@@ -4417,7 +4278,6 @@ def _trip_checkpoint(
     only effect was to let the engine do what it already knew how to do.
 
 
-
     The budget itself is NOT removed. It still fires, and the marker below
 
     still records that it fired; only the question "who has to be awake for
@@ -4429,7 +4289,6 @@ def _trip_checkpoint(
     grant, no protocol home -- because auto-renewing a bounded grant would
 
     fabricate authority the operator never gave.
-
 
 
     Returns (new_log, owned_updates), or None when the caller must write the
@@ -4447,8 +4306,17 @@ def _trip_checkpoint(
     from . import goal_authority
 
 
-
     prospective = {**state, "goal_waves": waves, "goal_tickets": tickets}
+
+    # F01/F02: `None` from the authority owner means EXACTLY "a human must
+    # decide", never "the counter said so". A producer that asked its own
+    # fixed comparison first turned a switched-off budget into a stale
+    # safety-valve WAIT. When the effective policy does not exhaust, there is
+    # nothing to record and nothing to ask.
+
+    if not goal_authority.budget_exhausted(prospective, root):
+
+        return new_log, {}
 
     decision = goal_authority.trip_checkpoint(root, prospective)
 
@@ -4499,9 +4367,6 @@ def _trip_checkpoint(
     )
 
 
-
-
-
 def _plan_transition(
 
     root: Path,
@@ -4541,7 +4406,6 @@ def _plan_transition(
     current = state.get("phase")
 
     from .retirement import non_work_event
-
 
 
     if destination in phases.TICKET_BEARING_PHASES and non_work_event(
@@ -4619,7 +4483,6 @@ def _plan_transition(
         )
 
 
-
     subject = None
 
     if destination in phases.TICKET_BEARING_PHASES:
@@ -4693,11 +4556,9 @@ def _plan_transition(
             )
 
 
-
     if subject and destination in {"BUILD", "REVIEW", "SHIP"}:
 
         from .intake import boundary_gate
-
 
 
         source_boundary = boundary_gate(root, subject, destination)
@@ -4717,11 +4578,9 @@ def _plan_transition(
             )
 
 
-
     if subject and destination == "SHIP":
 
         from .core_unit import evidence_command, ship_gate
-
 
 
         # T-1344/T-1828: current-cycle executed evidence is mandatory. Legacy
@@ -4749,11 +4608,9 @@ def _plan_transition(
             )
 
 
-
     if destination == "REVIEW" and current == "VERIFY":
 
         from .log import verification_evidence
-
 
 
         # T-1014: reuse the snapshot `_read` already captured -- the VERIFY
@@ -4805,7 +4662,6 @@ def _plan_transition(
             )
 
 
-
         acceptance_problem = _acceptance_gate(docs, subject)
 
         if acceptance_problem is not None:
@@ -4813,7 +4669,6 @@ def _plan_transition(
             return _refuse("INCOMPLETE_TICKET", f"VERIFY -> REVIEW: {acceptance_problem}",
 
                            phase=destination, ticket=subject)
-
 
 
     # Machine-owned marker (hostile-regression): the transition text is ALWAYS
@@ -4966,7 +4821,6 @@ def _plan_transition(
     new_state = patch_state(docs["state"].text_norm, owned)
 
 
-
     # Goal-counter mechanics (NITRO dogfood II, T-590): a VERIFY -> REVIEW
 
     # transition under execution_intent: goal is the contract point where a
@@ -5007,7 +4861,9 @@ def _plan_transition(
 
         new_log = new_log.rstrip("\n") + "\n" + dec_line + "\n"
 
-        cap_reached = new_tickets >= GOAL_TICKET_CAP
+        cap_reached = _goal_budget_tripped(
+            root, state, waves=int(state.get("goal_waves") or 0), tickets=new_tickets
+        )
 
         owned["goal_tickets"] = new_tickets
 
@@ -5042,7 +4898,6 @@ def _plan_transition(
                 owned.update(extra)
 
         new_state = patch_state(docs["state"].text_norm, owned)
-
 
 
     # Goal-wave mechanics (NITRO dogfood II, T-590): a HUNT -> ADD transition
@@ -5081,7 +4936,9 @@ def _plan_transition(
 
         new_log = new_log.rstrip("\n") + "\n" + wave_line + "\n"
 
-        cap_reached = new_waves >= GOAL_WAVE_CAP
+        cap_reached = _goal_budget_tripped(
+            root, state, waves=new_waves, tickets=int(state.get("goal_tickets") or 0)
+        )
 
         owned["goal_waves"] = new_waves
 
@@ -5120,8 +4977,7 @@ def _plan_transition(
         new_state = patch_state(docs["state"].text_norm, owned)
 
 
-
-    # SELF-owned active ticket: refresh its claim lease in place (CORE § 1.4).
+    # SELF-owned active ticket: refresh its claim lease in place (CORE Р вЂ™Р’В§ 1.4).
 
     # Target order LOG -> BOARD -> STATE.
 
@@ -5132,7 +4988,6 @@ def _plan_transition(
     )
 
     new_board = refreshed_board if refreshed_board is not None else docs["board"].text_norm
-
 
 
     # T-1669: terminal DONE projects its continuation from the SAME proposed
@@ -5164,13 +5019,11 @@ def _plan_transition(
             from .router import route_next
 
 
-
             routed = route_next(new_state, new_board, current_agent=agent)
 
             if routed.get("ok") and routed.get("action") != "saipen continue":
 
                 new_state = patch_state(new_state, {"next_action": routed["action"]})
-
 
 
     errors = validate_texts(
@@ -5186,7 +5039,6 @@ def _plan_transition(
             "VALIDATION_FAILED", "proposed state fails fast validation: " + "; ".join(errors[:5])
 
         )
-
 
 
     targets = [
@@ -5264,9 +5116,6 @@ def _plan_transition(
         op_id=op_id,
 
     )
-
-
-
 
 
 @_state_guard
@@ -5361,6 +5210,9 @@ def _t2049_settlement_checkpoint(
         subject = ticket or _gc.state_task(root)
 
         _gc.settle_ticket_completion(root, subject, agent, settlement_id=settlement_id)
+        from . import project_hygiene
+
+        project_hygiene.clean(root, dry_run=False)
 
     except Exception as exc:
         # Silent loss replaced by a durable, visible maintenance-failure
@@ -5377,14 +5229,9 @@ def _t2049_settlement_checkpoint(
             return
 
 
-
-
-
-
 def _establish_pre_build_baseline(root: Path, plan: "OperationPlan", agent: str) -> Result | None:
 
     """Establish the pre-BUILD debt baseline for a real SCOUT -> BUILD plan.
-
 
 
     Returns None when the plan is not a SCOUT -> BUILD transition (nothing to
@@ -5394,7 +5241,6 @@ def _establish_pre_build_baseline(root: Path, plan: "OperationPlan", agent: str)
     structured refusal Result when the baseline could not be established --
 
     BUILD authority is then never committed (fail-closed).
-
 
 
     Ordering invariant: the baseline is a separate journaled operation that
@@ -5414,7 +5260,6 @@ def _establish_pre_build_baseline(root: Path, plan: "OperationPlan", agent: str)
     from .debt import DebtRefusal, ensure_debt_baseline, load_snapshot
 
 
-
     def _baseline_refuse(code: object, detail: str, *, ticket: str) -> Result:
 
         # The debt baseline speaks diagnostic codes that may also appear in
@@ -5432,7 +5277,6 @@ def _establish_pre_build_baseline(root: Path, plan: "OperationPlan", agent: str)
             return _refuse("VALIDATION_FAILED", f"{text}: {detail}", ticket=ticket)
 
         return _refuse(text, detail, ticket=ticket)
-
 
 
     request = plan.semantic_request
@@ -5536,13 +5380,7 @@ def _establish_pre_build_baseline(root: Path, plan: "OperationPlan", agent: str)
     return None
 
 
-
-
-
 # ------------------------------------------------------------- checkpoint
-
-
-
 
 
 def _schema_upgrade_owned(state: dict) -> dict:
@@ -5550,7 +5388,6 @@ def _schema_upgrade_owned(state: dict) -> dict:
     """The schema/style keys a checkpoint must own to bring a legacy or
 
     missing-revision STATE up to the running current schema (second-wave P1).
-
 
 
     Protocol requires a readable legacy STATE (missing or lower
@@ -5598,13 +5435,9 @@ def _schema_upgrade_owned(state: dict) -> dict:
     return owned
 
 
-
-
-
 def _stale_work_context_refusal(state: dict, board_text: str, ticket_id: str) -> Result | None:
 
     """A lifecycle checkpoint may only name the work the project is IN (SRC-274:R002).
-
 
 
     The measured defect (F-03, 2026-10-18): a checkpoint for already-DONE
@@ -5614,7 +5447,6 @@ def _stale_work_context_refusal(state: dict, board_text: str, ticket_id: str) ->
     history recorded a lifecycle decision for work nobody was in. Existence on
 
     the board was the whole guard.
-
 
 
     The binding is STATE.task (the project's own statement of what it is
@@ -5628,7 +5460,6 @@ def _stale_work_context_refusal(state: dict, board_text: str, ticket_id: str) ->
     than minting history for a bystander. Ticket-less session checkpoints are
 
     unaffected: budget/idle notes carry no ticket by construction.
-
 
 
     A retrospective record is NOT this verb -- it has its own journal event
@@ -5704,9 +5535,6 @@ def _stale_work_context_refusal(state: dict, board_text: str, ticket_id: str) ->
         )
 
     return None
-
-
-
 
 
 def _plan_checkpoint(
@@ -5846,8 +5674,7 @@ def _plan_checkpoint(
     new_state = patch_state(docs["state"].text_norm, owned)
 
 
-
-    # SELF-owned active ticket: refresh its claim lease in place (CORE § 1.4)
+    # SELF-owned active ticket: refresh its claim lease in place (CORE Р вЂ™Р’В§ 1.4)
 
     # so an actively worked ticket never goes legally stale while its owner
 
@@ -5860,7 +5687,6 @@ def _plan_checkpoint(
     )
 
     new_board = refreshed_board if refreshed_board is not None else docs["board"].text_norm
-
 
 
     errors = validate_texts(
@@ -5876,7 +5702,6 @@ def _plan_checkpoint(
             "VALIDATION_FAILED", "proposed state fails fast validation: " + "; ".join(errors[:5])
 
         )
-
 
 
     targets = [
@@ -5922,9 +5747,6 @@ def _plan_checkpoint(
     )
 
 
-
-
-
 @_state_guard
 
 def checkpoint(
@@ -5968,11 +5790,7 @@ def checkpoint(
     return apply_plan(Path(project_root), plan)
 
 
-
-
-
 # ---------------------------------------------------------- ticket numbers
-
 
 
 # BOARD canonical ticket-line shape: a list item whose text starts with the
@@ -5981,19 +5799,16 @@ def checkpoint(
 
 # prose that merely mentions "T-900000" in a description or verify clause is
 
-# not a ticket record (T-639/§9).
+# not a ticket record (T-639/Р вЂ™Р’В§9).
 
 _BOARD_TICKET_LINE_RE = re.compile(r"^-\s*\[[ x/]\]\s*T-(\d+)\b")
-
-
-
 
 
 def next_ticket_id(board_text: str, log_text: str, history_max_ticket_id: int | None = None) -> int:
 
     """The next canonical production ticket ID, from STRUCTURED records only
 
-    (T-639/§9): canonical BOARD ticket lines (`- [ ] T-###`) and the LOG's
+    (T-639/Р вЂ™Р’В§9): canonical BOARD ticket lines (`- [ ] T-###`) and the LOG's
 
     structured `[T-###]` event field. Prose that merely mentions a T-NNN --
 
@@ -6006,7 +5821,6 @@ def next_ticket_id(board_text: str, log_text: str, history_max_ticket_id: int | 
     exclusion set is gone; structure is what keeps fixtures out.
 
 
-
     `log_text` MUST be the canonical COMPLETE history (sealed segments +
 
     active LOG.md, `log.read_history`), the same source E-IDs allocate from:
@@ -6014,7 +5828,6 @@ def next_ticket_id(board_text: str, log_text: str, history_max_ticket_id: int | 
     a sealed segment's [T-###] is durable ticket identity and must never be
 
     reissued (T-1003).
-
 
 
     PERF-004: when the caller already computed the history-wide max ticket
@@ -6048,7 +5861,6 @@ def next_ticket_id(board_text: str, log_text: str, history_max_ticket_id: int | 
     from .log import parse_log_line
 
 
-
     for line in log_text.splitlines():
 
         parsed = parse_log_line(line)
@@ -6064,9 +5876,6 @@ def next_ticket_id(board_text: str, log_text: str, history_max_ticket_id: int | 
     return (max(ids, default=0) + 1) if ids else 1
 
 
-
-
-
 def _insert_todo(board_text: str, line: str) -> str:
 
     assert_live_record(line)
@@ -6078,9 +5887,6 @@ def _insert_todo(board_text: str, line: str) -> str:
     lines.insert(todo_idx + 1, line + "\n")
 
     return "".join(lines)
-
-
-
 
 
 def _plan_handback(
@@ -6112,7 +5918,6 @@ def _plan_handback(
     """PLAN the handback of the seat to Work parked on the ACTIVE ticket (T-1473).
 
 
-
     `saipen start` parks the active Work behind a new request with the same
 
     `block-for` edge a parent takes for its child. When the request's own SCOUT
@@ -6124,7 +5929,6 @@ def _plan_handback(
     TODO, `block-for` needs a workable TODO blocker and an explicit claim
 
     refuses a blocked ticket, so the request deadlocked the Work it named.
-
 
 
     The handback is the inverse of that `block-for`, in ONE transaction: the
@@ -6262,7 +6066,6 @@ def _plan_handback(
         )
 
 
-
     holder_section = str((holder or {}).get("section") or "")
 
     event, holder_line = _event_line(
@@ -6332,7 +6135,6 @@ def _plan_handback(
     binding = host_session_binding(root)
 
 
-
     def _propose(board_text: str) -> str:
 
         if not holder_terminal:
@@ -6366,7 +6168,6 @@ def _plan_handback(
         claim = {"owner": agent, "claim_time": utc}
 
         from .watchdog import claim_witnesses, CLAIM_WITNESSES
-
 
 
         claim.update(claim_witnesses(root) if binding else {})
@@ -6410,7 +6211,6 @@ def _plan_handback(
             board_text, parked_id, claim, remove=tuple(remove), enforce_cap=False
 
         )
-
 
 
     try:
@@ -6538,9 +6338,6 @@ def _plan_handback(
     )
 
 
-
-
-
 def _ticket_targets(
 
     root: Path,
@@ -6562,6 +6359,8 @@ def _ticket_targets(
     blocked_on: str | None = None,
 
     retry_not_before: str | None = None,
+
+    reason: str | None = None,
 
 ) -> OperationPlan | Result:
 
@@ -6614,7 +6413,6 @@ def _ticket_targets(
         # is refused here too -- a dependency is not a person with a clock.
 
         from .board import _DEFERRED_OPERATOR_BLOCKER_CLASSES, deferred_operator_class
-
 
 
         _candidate = "ACTIVE_DEPENDENCY:" if action == "block-for" else str(payload or "")
@@ -6694,7 +6492,6 @@ def _ticket_targets(
     ticket = tickets[ticket_id]
 
 
-
     if action == "done":
 
         # `done` is the atomic finish operation, never a raw section move
@@ -6750,7 +6547,6 @@ def _ticket_targets(
         from .retirement import non_work_event
 
 
-
         if non_work_event(ticket_id, docs["_history"].events):
 
             return _refuse(
@@ -6789,32 +6585,84 @@ def _ticket_targets(
 
             )
 
-        current_blocker = str(ticket.get("fields", {}).get("blocker", "")).upper()
+        raw_blocker = str(ticket.get("fields", {}).get("blocker", ""))
+        current_blocker = raw_blocker.upper()
+        unblock_classification = None
+        block_events = getattr(docs.get("_history"), "events", None) or []
         if unblock_requires_operator(current_blocker):
-            # DRIFT-001/002: unblock requires operator provenance or live proof
+            # DRIFT-001/002 + T-461: an operator-owned gate needs VERIFIED
+            # operator authority. Payload text is never proof: the old gate
+            # also accepted four substrings ("authorized by operator",
+            # "operator_approved", "live_receipt", "vendor_session_probe")
+            # anywhere in the caller's own words, and no canonical verifier
+            # exists for the last two. Only the host-authority broker's
+            # operator-origin verdict (through operator_task.witness) counts,
+            # and its authenticated action must be the gate decision itself.
             from . import operator_task
 
             witness = operator_task.witness(payload, root=root)
-            has_operator = witness.get("witness") == "operator_carrier" or (
-                isinstance(witness.get("operator_origin"), dict)
-                and witness["operator_origin"].get("authenticated")
+            origin = witness.get("operator_origin")
+            has_operator = witness.get("witness") == "operator_carrier" and (
+                isinstance(origin, dict) and origin.get("action") == "resolve-gate"
             )
-            proof_tokens = (
-                "authorized by operator",
-                "operator_approved",
-                "live_receipt",
-                "vendor_session_probe",
-            )
-            has_proof = any(tok in payload.lower() for tok in proof_tokens)
-            if not has_operator and not has_proof:
+            if not has_operator:
                 head = current_blocker.strip().split(" -- ", 1)[0].strip()
-                is_vendor = "VENDOR" in head or "LIVE" in head
-                code = "VENDOR_ACCEPTANCE_BLOCKED" if is_vendor else "WAIT_USER_DECISION"
-                detail = (
-                    f"{ticket_id} is blocked on {current_blocker}; "
-                    "unblocking requires verified operator authority or authentic proof"
+                is_vendor = "VENDOR_ACCEPTANCE" in head or "LIVE_VENDOR" in head
+                acting = str(agent or "").strip()
+                authored_external = (
+                    not is_vendor
+                    and "BLOCKED_EXTERNAL" in head
+                    and bool(acting)
+                    and _newest_block_event_author(block_events, ticket_id) == acting
                 )
-                return _refuse(code, detail, ticket=ticket_id)
+                if authored_external:
+                    # T-2245: the newest block event was written by THIS
+                    # session against a measured external dependency, so the
+                    # same session may record the re-measurement that ends it.
+                    # No operator witness is invented; the ledger names the
+                    # author. A human gate or a foreign author keeps the gate.
+                    unblock_classification = "EXTERNAL_DEPENDENCY_AUTHOR_WITHDRAWN"
+                else:
+                    code = "VENDOR_ACCEPTANCE_BLOCKED" if is_vendor else "WAIT_USER_DECISION"
+                    detail = (
+                        f"{ticket_id} is blocked on {raw_blocker}; "
+                        "unblocking requires an authenticated operator decision "
+                        "(resolve-gate), not text in this payload"
+                    )
+                    return _refuse(code, detail, ticket=ticket_id)
+        else:
+            # T-461: an unrecognized blocker head is not proof that a human
+            # owns the gate, and it is also not proof that nobody does. The
+            # ticket's own claimholder may lift the blocker it authored; a
+            # foreign agent may not, and is handed the canonical reblock route.
+            shape = unblock_blocker_shape(current_blocker)
+            if shape == "unknown":
+                owner = str(ticket.get("fields", {}).get("owner", "")).strip()
+                acting = str(agent or "").strip()
+                claimholder = bool(owner) and owner == acting
+                authored = (
+                    not claimholder
+                    and bool(acting)
+                    and _newest_block_event_author(block_events, ticket_id) == acting
+                )
+                if not claimholder and not authored:
+                    head = current_blocker.strip().split(" -- ", 1)[0].strip()
+                    return _refuse(
+                        "UNKNOWN_BLOCKER_CLASS",
+                        f"{ticket_id} opens with an unrecognized blocker class "
+                        f"{head!r}; only the claimholder ({owner or 'none'}) or the "
+                        "agent whose own block event wrote the row may assert that "
+                        "classification, and this session is "
+                        f"{acting or 'unidentified'}. Declare the machine class "
+                        f"with `saipen ticket reblock {ticket_id} <CLASS>` or "
+                        "obtain an authenticated operator resolve-gate decision",
+                        ticket=ticket_id,
+                    )
+                unblock_classification = (
+                    "UNKNOWN_BLOCKER_CLASS_OWNER_ASSERTED"
+                    if claimholder
+                    else "UNKNOWN_BLOCKER_CLASS_AUTHOR_ASSERTED"
+                )
 
         if str(ticket.get("fields", {}).get("blocked_on", "")).strip():
 
@@ -6830,10 +6678,149 @@ def _ticket_targets(
 
         target_section, checkbox = "## TODO", "[ ]"
 
+    elif action == "reblock":
+        # T-461: canonical repair of a BLOCKED row's machine class. It owns
+        # ONLY the class prefix -- the original blocker bytes are archived,
+        # the reason is preserved as the tail, and the row never moves or
+        # claims. Tightening an unrecognized or non-operator class into an
+        # operator gate is always allowed (fail-closed). Loosening a gate is
+        # not a metadata edit: an operator gate is lifted by the authenticated
+        # resolve-gate UNBLOCK, and a free-prose class may only be re-declared
+        # by the claimholder that authored it.
+        if ticket["section"] != "## BLOCKED":
+            return _refuse(
+                "ILLEGAL_TICKET_LIFECYCLE",
+                f"reblock accepts only BLOCKED; {ticket_id} is under {ticket['section']}",
+                ticket=ticket_id,
+            )
+        requested = str(payload or "").strip()
+        class_problem = reblock_class_problem(requested)
+        if class_problem:
+            return _refuse("VALIDATION_FAILED", class_problem, ticket=ticket_id)
+        requested = requested.upper()
+        original = str(ticket.get("fields", {}).get("blocker", "")).strip()
+        if not original:
+            return _refuse(
+                "VALIDATION_FAILED",
+                f"{ticket_id} carries no blocker bytes to preserve",
+                ticket=ticket_id,
+            )
+        replacement = None if reason is None else str(reason).strip()
+        if replacement is not None:
+            # T-1540: the claimholder that may tighten a class may also replace
+            # a stale FREE-TEXT reason on the same class. The machine class is
+            # unchanged, the prior bytes are archived below, and the ticket
+            # stays BLOCKED. An operator-DECISION gate still owns its own
+            # words: its reason IS the authenticated resolve-gate decision, so
+            # model text may never rewrite it.
+            if not replacement:
+                return _refuse(
+                    "VALIDATION_FAILED",
+                    "reblock --reason requires non-empty replacement text",
+                    ticket=ticket_id,
+                )
+            if "\n" in replacement or "\r" in replacement:
+                return _refuse(
+                    "VALIDATION_FAILED",
+                    "reblock --reason must be one line",
+                    ticket=ticket_id,
+                )
+            leading = original.split(" -- ", 1)[0].strip().upper().split(":", 1)[0].strip()
+            if any(
+                leading.startswith(token)
+                for token in (
+                    "WAIT_USER",
+                    "OPERATOR_REQUIRED",
+                    "VENDOR_ACCEPTANCE",
+                    "LIVE_VENDOR",
+                )
+            ):
+                return _refuse(
+                    "REBLOCK_AUTHORITY_REQUIRED",
+                    f"{ticket_id} opens with operator-decision class {leading!r}; "
+                    "its reason is the authenticated resolve-gate decision and "
+                    "may not be rewritten by model text. Use `ticket unblock` "
+                    "with an authenticated operator decision",
+                    ticket=ticket_id,
+                )
+            owner = str(ticket.get("fields", {}).get("owner", "")).strip()
+            acting = str(agent or "").strip()
+            block_events = getattr(docs.get("_history"), "events", None) or []
+            authored = bool(acting) and (
+                _newest_block_event_author(block_events, ticket_id) == acting
+            )
+            if not (owner and owner == acting) and not authored:
+                return _refuse(
+                    "REBLOCK_AUTHORITY_REQUIRED",
+                    f"{ticket_id} reason replacement needs its claimholder "
+                    f"({owner or 'none'}) or the author of its newest block "
+                    f"event; this session is {acting or 'unidentified'}",
+                    ticket=ticket_id,
+                )
+            new_blocker = f"{requested} -- {redact_credentials(replacement)}"
+            if new_blocker == original:
+                return _refuse(
+                    "VALIDATION_FAILED",
+                    f"{ticket_id} already carries that blocker text",
+                    ticket=ticket_id,
+                )
+        elif original.split(" -- ", 1)[0].strip().upper() == requested:
+            return _refuse(
+                "VALIDATION_FAILED",
+                f"{ticket_id} already opens with class {requested}",
+                ticket=ticket_id,
+            )
+        elif " -- " in original:
+            _old_head, _separator, tail = original.partition(" -- ")
+            new_blocker = f"{requested} -- {tail.strip()}"
+        else:
+            new_blocker = f"{requested}: {original}"
+        prior_shape = unblock_blocker_shape(original)
+        new_is_operator = unblock_requires_operator(requested)
+        if prior_shape == "operator" and not new_is_operator:
+            return _refuse(
+                "REBLOCK_AUTHORITY_REQUIRED",
+                f"{ticket_id} opens with operator-owned class "
+                f"{original.split(' -- ', 1)[0].strip()!r}; reblocking it to "
+                f"{requested} would remove the gate. An operator gate is lifted "
+                "only by an authenticated resolve-gate decision through "
+                "`ticket unblock`, never by relabelling it",
+                ticket=ticket_id,
+            )
+        if prior_shape == "unknown" and not new_is_operator:
+            owner = str(ticket.get("fields", {}).get("owner", "")).strip()
+            acting = str(agent or "").strip()
+            if not owner or owner != acting:
+                return _refuse(
+                    "REBLOCK_AUTHORITY_REQUIRED",
+                    f"{ticket_id} carries an unrecognized blocker class; only "
+                    f"its claimholder ({owner or 'none'}) may declare a "
+                    f"non-operator class, and this session is "
+                    f"{acting or 'unidentified'}. Tightening it into an operator "
+                    "class needs no authority",
+                    ticket=ticket_id,
+                )
+        _scope = (
+            str(scope or ticket.get("fields", {}).get("blocker_scope") or DEFAULT_BLOCKER_SCOPE)
+            .strip()
+            .lower()
+        )
+        if _scope not in BLOCKER_SCOPES:
+            return _refuse(
+                "VALIDATION_FAILED",
+                f"blocker scope {_scope!r} is outside {'|'.join(BLOCKER_SCOPES)}",
+                ticket=ticket_id,
+            )
+        reblock_archive = original.encode("utf-8")
+        reblock_prior_sha = hash_bytes(reblock_archive)
+        reblock_target_rel = (
+            f".saipen/recovery/blocker-reblock/{ticket_id}/{reblock_prior_sha}.BLOCKER.md"
+        )
+        target_section, checkbox = "## BLOCKED", "[ ]"
+
     else:
 
         return _refuse("VALIDATION_FAILED", f"unknown ticket action {action!r}")
-
 
 
     # Blocking the ACTIVE DOING ticket parks the current work: the ticket
@@ -6844,7 +6831,7 @@ def _ticket_targets(
 
     # phase: BLOCKED -- that state is reserved for when no ticket anywhere is
 
-    # workable (CORE.md § 1.11), carries its own STATE.blocker + WAIT, and
+    # workable (CORE.md Р вЂ™Р’В§ 1.11), carries its own STATE.blocker + WAIT, and
 
     # contradicts a running goal intent. The block therefore neutralizes the
 
@@ -6955,7 +6942,6 @@ def _ticket_targets(
                 )
 
 
-
     is_active_block = (
 
         action in ("block", "block-for")
@@ -6989,6 +6975,14 @@ def _ticket_targets(
         )
 
     _safe_payload = redact_credentials(payload) if payload else ""
+    event_detail = _safe_payload
+    if action == "reblock":
+        event_detail = f"{_safe_payload} (prior blocker sha256 {reblock_prior_sha[:20]})"
+        if reason is not None:
+            event_detail = (
+                f"{_safe_payload} -- reason replaced "
+                f"(prior blocker sha256 {reblock_prior_sha[:20]})"
+            )
 
     event_structure = None
 
@@ -7014,7 +7008,7 @@ def _ticket_targets(
 
         + (f" -- dependency {child_id}" if action == "block-for" else "")
 
-        + (f" -- {_safe_payload}" if _safe_payload else ""),
+        + (f" -- {event_detail}" if event_detail else ""),
 
         now,
 
@@ -7036,6 +7030,9 @@ def _ticket_targets(
 
         block_payload = f"ACTIVE_DEPENDENCY:{child_id} -- {_safe_payload}"
 
+    elif action == "reblock":
+
+        block_payload = new_blocker
 
 
     def _propose_moved(board: str) -> str:
@@ -7054,7 +7051,7 @@ def _ticket_targets(
 
             block_payload,
 
-            blocker_scope=_scope if action in ("block", "block-for") else None,
+            blocker_scope=_scope if action in ("block", "block-for", "reblock") else None,
 
             retry_not_before=strict_iso_utc(_rnb) if _rnb else None,
 
@@ -7093,7 +7090,6 @@ def _ticket_targets(
             )
 
         return moved
-
 
 
     try:
@@ -7172,7 +7168,7 @@ def _ticket_targets(
 
         owned["transition_from"] = state.get("phase")
 
-    elif state.get("phase") == "DONE" and state.get("transition_from") in (
+    elif action in ("block", "block-for", "unblock") and state.get("phase") == "DONE" and state.get("transition_from") in (
 
         "SCOUT",
 
@@ -7209,7 +7205,6 @@ def _ticket_targets(
     from .router import route_next
 
 
-
     if action in ("block", "block-for", "unblock") and not str(
 
         state.get("next_action") or ""
@@ -7243,7 +7238,6 @@ def _ticket_targets(
         new_state = _settle_stop_reason(new_state, new_board, agent)
 
 
-
     planned_detail_events = (
 
         {event} if is_active_block and docs.get("_log_detail_targets") else set()
@@ -7275,6 +7269,20 @@ def _ticket_targets(
         )
 
 
+    # T-461: a reblock keeps the original blocker bytes recoverable. The
+    # archive is a first-write target, so a partial or repeated plan can never
+    # overwrite one preimage with another.
+    reblock_targets = []
+    if action == "reblock":
+        reblock_targets.append(
+            TargetPlan(
+                path=reblock_target_rel,
+                role="report",
+                content=reblock_archive,
+                before_hash="",
+                after_hash=reblock_prior_sha,
+            )
+        )
 
     targets = [
 
@@ -7286,7 +7294,63 @@ def _ticket_targets(
 
         _target(docs["state"], ".saipen/STATE.md", "state", new_state),
 
+        *reblock_targets,
+
     ]
+
+    operation_meta = {
+
+        "operation": "ticket_move",
+
+        "action": action,
+
+        "ticket": ticket_id,
+
+        "blocked_on": blocked_on,
+
+    }
+
+    result_data = {
+
+        "ok": True,
+
+        "code": "BLOCKED_FOR" if action == "block-for" else action.upper(),
+
+        "ticket": ticket_id,
+
+        "blocked_on": blocked_on,
+
+        "event_id": f"E-{event}",
+
+    }
+
+    if action == "reblock":
+
+        operation_meta["blocker_class"] = requested
+
+        operation_meta["prior_blocker_sha256"] = reblock_prior_sha
+
+        result_data.update(
+
+            {
+
+                "code": "REBLOCKED",
+
+                "blocker_class": requested,
+
+                "blocker": new_blocker,
+
+                "prior_blocker_sha256": reblock_prior_sha,
+
+                "archive": reblock_target_rel,
+
+            }
+
+        )
+
+    if action == "unblock" and unblock_classification:
+
+        result_data["unblock_classification"] = unblock_classification
 
     return build_plan(
 
@@ -7296,48 +7360,22 @@ def _ticket_targets(
 
         _identity(root),
 
-        {
-
-            "operation": "ticket_move",
-
-            "action": action,
-
-            "ticket": ticket_id,
-
-            "blocked_on": blocked_on,
-
-        },
+        operation_meta,
 
         _docs_preconditions(docs, "state", "board", "log"),
 
         targets,
 
-        {
-
-            "ok": True,
-
-            "code": "BLOCKED_FOR" if action == "block-for" else action.upper(),
-
-            "ticket": ticket_id,
-
-            "blocked_on": blocked_on,
-
-            "event_id": f"E-{event}",
-
-        },
+        result_data,
 
         op_id=op_id,
 
     )
 
 
-
-
-
 def _only_request_clauses_await(root: Path, source_gate: dict) -> bool:
 
     """True when the ONLY thing the coverage gate wants is the request's clause.
-
 
 
     That case is not a coverage problem at all: the request's clause is
@@ -7348,8 +7386,14 @@ def _only_request_clauses_await(root: Path, source_gate: dict) -> bool:
 
     """
 
-    from .intake import ensure_request_clause, is_request_clause
-
+    from .intake import (
+        REQUEST_KINDS,
+        _read_contract,
+        canonical_request_clause_text,
+        is_compound_request,
+        is_request_clause,
+        read_body,
+    )
 
 
     receipt = source_gate.get("receipt")
@@ -7362,22 +7406,34 @@ def _only_request_clauses_await(root: Path, source_gate: dict) -> bool:
 
     if not unresolved:
 
-        # A receipt whose contract has no clauses at all is the same case: the
+        # A receipt whose contract has no clauses at all is the same case ONLY
+        # when the body is one request, not a compound objective with several
+        # discrete requirements: those need per-clause derivation, so no single
+        # Work verification can settle them. Nothing is written to decide this.
+        found = read_body(root, receipt)
 
-        # clause it is missing IS its own request.
+        meta = found.get("meta") or {}
 
-        return bool(ensure_request_clause(root, receipt).get("ok"))
+        contract = _read_contract(root, receipt) or {}
+
+        body = found.get("body") or ""
+
+        return bool(
+            found.get("ok")
+            and meta.get("source_kind") in REQUEST_KINDS
+            and not contract.get("clauses")
+            and not is_compound_request(body)
+            and canonical_request_clause_text(
+                receipt, body, meta.get("source_sha256", "")
+            )
+        )
 
     return all(is_request_clause(root, receipt, rid) for rid in unresolved)
-
-
-
 
 
 def _verification_command(ticket_id: str) -> str:
 
     """The exact checkpoint that satisfies the verification-evidence gate.
-
 
 
     `log.verification_evidence` accepts a RUN event after the current VERIFY
@@ -7399,9 +7455,6 @@ def _verification_command(ticket_id: str) -> str:
     )
 
 
-
-
-
 #: The phases whose checkpoints fall after a VERIFY boundary, so a PASS written
 
 #: there can count. Before VERIFY nothing written can.
@@ -7409,13 +7462,9 @@ def _verification_command(ticket_id: str) -> str:
 _EVIDENCE_PHASES = frozenset({"VERIFY", "REVIEW", "SHIP"})
 
 
-
-
-
 def _evidence_route(ticket_id: str, reason: str, phase: str | None) -> str | None:
 
     """The move that discharges a missing-verification refusal FROM `phase`.
-
 
 
     T-1380, measured by running the old route: finish from BUILD answered
@@ -7433,15 +7482,11 @@ def _evidence_route(ticket_id: str, reason: str, phase: str | None) -> str | Non
     from .log import NO_VERIFY_BOUNDARY
 
 
-
     if reason == NO_VERIFY_BOUNDARY and phase not in _EVIDENCE_PHASES:
 
         return phases.forward_route(phase, ticket_id)
 
     return _verification_command(ticket_id)
-
-
-
 
 
 def closure_request_error(
@@ -7459,7 +7504,6 @@ def closure_request_error(
 ) -> str | None:
 
     """Why this closure request is malformed, or None (CORE-003).
-
 
 
     ONE grammar check, evaluated BEFORE any plan is built so every refusal is
@@ -7633,9 +7677,6 @@ def closure_request_error(
     return None
 
 
-
-
-
 #: A BUILD record that states plainly it carried no implementation delta.
 
 #: Measured on this repository: `RUN: build -> implementation_delta none: ...`
@@ -7647,13 +7688,9 @@ def closure_request_error(
 _NO_DELTA_BUILD_RE = re.compile(r"implementation_delta\s+none", re.IGNORECASE)
 
 
-
-
-
 def _closure_publication_state(root: Path, ticket_id: str) -> str:
 
     """`published` or `pending` for this Work's own delta (T-1866).
-
 
 
     ONE owner for the question -- `closure.publication_state` -- so the DONE
@@ -7671,15 +7708,11 @@ def _closure_publication_state(root: Path, ticket_id: str) -> str:
         from . import closure as _closure_module
 
 
-
         return _closure_module.publication_state(root, ticket_id)
 
     except (OSError, ValueError, ImportError):
 
         return "pending"
-
-
-
 
 
 def no_delta_build_events(ticket_id: str, events) -> list[dict]:
@@ -7707,13 +7740,9 @@ def no_delta_build_events(ticket_id: str, events) -> list[dict]:
     return found
 
 
-
-
-
 def latest_build_declares_no_delta(ticket_id: str, events) -> bool:
 
     """Whether this ticket's most recent BUILD record declared no delta (T-1781).
-
 
 
     A BUILD record is an event of the ticket whose text opens with `build`
@@ -7739,11 +7768,6 @@ def latest_build_declares_no_delta(ticket_id: str, events) -> bool:
     ]
 
     return bool(builds) and bool(_NO_DELTA_BUILD_RE.search(str(builds[-1].get("text") or "")))
-
-
-
-
-
 
 
 def _plan_finish_ticket(
@@ -7776,10 +7800,11 @@ def _plan_finish_ticket(
 
     invalidation_evidence: str | None = None,
 
+    dry_run: bool = False,
+
 ) -> OperationPlan | Result:
 
     """PLAN the ONE atomic ticket-closure operation (NITRO dogfood III).
-
 
 
     Closing a ticket is a cross-file transaction, not choreography: the split
@@ -7791,12 +7816,11 @@ def _plan_finish_ticket(
     the exact corruption reproduced in DOGFOOD III. ONE OperationPlan owns:
 
 
-
     LOG:   ticket completion event (and, for a release closure, ONE truthful
 
            RUN event emitted immediately before it -- `prefix_run`, T-994 /
 
-           § 15 -- so the release evidence is written by the SAME canonical
+           Р вЂ™Р’В§ 15 -- so the release evidence is written by the SAME canonical
 
            LOG machinery, never a second writer, and the journal carries a
 
@@ -7809,7 +7833,6 @@ def _plan_finish_ticket(
            previous phase), last_event -> completion event, updated, agent
 
     NEXT:  computed from the resulting proposed state by the shared router.
-
 
 
     GATE PRECONDITION (NITRO dogfood IV, T-602): the ordinary ticket
@@ -7827,7 +7850,6 @@ def _plan_finish_ticket(
     fabricated legal-looking DONE source. The SHIP gate cannot be skipped by
 
     laundering the phase history into a legal-looking final STATE.
-
 
 
     Required preconditions: exactly one BOARD.DOING, STATE.task == that
@@ -7879,7 +7901,6 @@ def _plan_finish_ticket(
     ).exists():
 
         from .storage_artifacts import validate_storage
-
 
 
         findings = validate_storage(root)
@@ -7983,7 +8004,6 @@ def _plan_finish_ticket(
     from .retirement import non_work_event
 
 
-
     if non_work_event(ticket_id, docs["_history"].events):
 
         return _refuse(
@@ -7996,37 +8016,29 @@ def _plan_finish_ticket(
 
         )
 
-    from .intake import discharge_request_clauses, work_closure_gate
+    from .intake import plan_request_clause_closure, work_closure_gate
 
 
+    _request_closure = None
 
     source_gate = work_closure_gate(root, ticket_id)
 
     if not source_gate.get("ok") and source_gate.get("code") == "SOURCE_UNRESOLVED":
 
-        # T-1379: the request's own clause is discharged by the Work's own
-
-        # verification evidence, here, at the one moment both exist. Measured
-
-        # live: `saipen start` captured a receipt with an empty contract, so
-
-        # this gate answered SOURCE_UNRESOLVED forever and the ticket the
-
-        # canonical entry command created could not be finished by any command
-
-        # the CLI offers. The evidence gate below still decides whether this
-
-        # Work proved anything -- nothing is settled without it.
-
+        # T-1379 / SAIHANDOFF AGENT_DRIFT: the request's own clause is
+        # discharged by the Work's own verification evidence, here, at the one
+        # moment both exist -- but as PLAN TARGETS inside this ONE journaled
+        # finish transaction. Writing the Source first (the old
+        # `discharge_request_clauses` call) seeded contract/coverage bytes even
+        # when this finish then refused or was only a dry run.
         from .log import verification_evidence
-
 
 
         proven, reason = verification_evidence(ticket_id, docs["_history"].events)
 
         if proven:
 
-            settled = discharge_request_clauses(
+            _request_closure = plan_request_clause_closure(
 
                 root,
 
@@ -8044,9 +8056,67 @@ def _plan_finish_ticket(
 
             )
 
-            if settled:
+            if not _request_closure.get("ok"):
 
-                source_gate = work_closure_gate(root, ticket_id)
+                return _refuse(
+
+                    _source_refusal_code(_request_closure, "SOURCE_UNRESOLVED"),
+
+                    "request clause closure could not be planned: "
+
+                    + str(_request_closure.get("detail") or _request_closure),
+
+                    ticket=ticket_id,
+
+                    receipt=(_request_closure.get("receipt") if isinstance(_request_closure, dict) else None),
+
+                    canonical_next_command=(
+
+                        _request_closure.get("canonical_next_command")
+
+                        if isinstance(_request_closure, dict)
+
+                        else None
+
+                    ),
+
+                )
+
+            source_gate = _request_closure.get("gate") or source_gate
+
+            if not source_gate.get("ok") and closure_mode is not None and not dry_run:
+
+                # Mixed source: the Work's own proof settles the request's OWN
+                # clause even though this finish will still refuse for a
+                # derived/foreign clause. Settlement is a real effect of the
+                # evidence this Work produced, not part of the refusing
+                # transaction; the ledger records it before the refusal, and
+                # a dry run or a non-own_patch closure never writes it.
+                from .intake import discharge_request_clauses
+
+                settled = discharge_request_clauses(
+
+                    root,
+
+                    ticket_id,
+
+                    evidence=f"{ticket_id} closed with verification evidence in LOG: {reason[:400]}",
+
+                    verification=(
+
+                        f"the Work this request created reached its own verification gate; "
+
+                        f"see the {ticket_id} VERIFY cycle in .saipen/LOG.md"
+
+                    ),
+
+                )
+
+                if settled:
+
+                    source_gate = work_closure_gate(root, ticket_id)
+
+                    _request_closure = None
 
         elif _only_request_clauses_await(root, source_gate):
 
@@ -8091,7 +8161,6 @@ def _plan_finish_ticket(
         try:
 
             from .closure_readiness import closure_readiness
-
 
 
             _route = closure_readiness(root, ticket_id).get("canonical_next_command")
@@ -8189,9 +8258,7 @@ def _plan_finish_ticket(
         )
 
 
-
     prev_phase = state.get("phase") or "DONE"
-
 
 
     # GATE: the canonical closure is SHIP -> DONE (CORE section 1.6). A
@@ -8251,7 +8318,6 @@ def _plan_finish_ticket(
     closure_from = prev_phase  # the ACTUAL phase: SHIP.
 
 
-
     # Attempt gate (T-1148): completion authority belongs to the Work's
 
     # verification chain, not to a live episode. An open attempt must be
@@ -8279,7 +8345,6 @@ def _plan_finish_ticket(
         )
 
 
-
     # CORE-002 (audit ed1f86e8): writer-side finish must apply the SAME
 
     # ticket-level admission rule full validation applies. The producing
@@ -8295,7 +8360,6 @@ def _plan_finish_ticket(
     try:
 
         from . import attempt as _attempt_mod
-
 
 
         _hist_events = docs.get("_history").events if docs.get("_history") else ()
@@ -8351,7 +8415,6 @@ def _plan_finish_ticket(
         )
 
 
-
     # Verification-evidence gate (T-602, closure-evidence): with the phase
 
     # chain complete, the ticket still needs explicit verification evidence
@@ -8363,7 +8426,6 @@ def _plan_finish_ticket(
     # evidence the plan was validated against.
 
     from .log import verification_evidence
-
 
 
     history_events = docs["_history"].events
@@ -8399,13 +8461,11 @@ def _plan_finish_ticket(
         )
 
 
-
     acceptance_problem = _acceptance_gate(docs, ticket_id)
 
     if acceptance_problem is not None:
 
         return _refuse("INCOMPLETE_TICKET", f"finish: {acceptance_problem}", ticket=ticket_id)
-
 
 
     # A parent parked by `ticket block-for` owns the continuation after this
@@ -8419,7 +8479,6 @@ def _plan_finish_ticket(
     # seat between child completion and parent resumption.
 
     resume_parent = continuation_parent(tickets, ticket_id, require_done=False)
-
 
 
     # T-1436: DEPENDENCY COMPLETION IS NOT A CLAIM EVENT. A parent resumed by
@@ -8471,7 +8530,6 @@ def _plan_finish_ticket(
             resume_claim_mode = "clear"
 
 
-
     # One LOG completion event naming the ACTUAL closure phase -- the event
 
     # is the provenance that the gate chain actually ended at SHIP.
@@ -8483,6 +8541,16 @@ def _plan_finish_ticket(
     # A state without a route is the dead end this audit's F-03 describes.
 
     _completion_detail = f"ticket finished via SAIOPS -- completion (from {prev_phase})"
+
+    if isinstance(source_gate, dict) and source_gate.get("accepted_body_loss"):
+
+        _lost_ids = ",".join(
+            str(item.get("receipt") or "")
+            for item in source_gate["accepted_body_loss"]
+            if item.get("receipt")
+        )
+        if _lost_ids:
+            _completion_detail += f"; accepted_body_loss {_lost_ids}"
 
     if _publication_state:
 
@@ -8496,7 +8564,7 @@ def _plan_finish_ticket(
 
         # ONE truthful RUN event emitted immediately before the completion
 
-        # event, both through the canonical LOG builder (T-994 / § 15). The
+        # event, both through the canonical LOG builder (T-994 / Р вЂ™Р’В§ 15). The
 
         # journal then carries a SINGLE LOG target whose after-bytes recovery
 
@@ -8571,7 +8639,6 @@ def _plan_finish_ticket(
         new_log = docs["log"].text_norm.rstrip("\n") + "\n" + line + "\n"
 
 
-
     if resume_parent is not None:
 
         parent_id = resume_parent["id"]
@@ -8619,7 +8686,6 @@ def _plan_finish_ticket(
         new_log = new_log.rstrip("\n") + "\n" + resume_line + "\n"
 
 
-
     # CORE-003: closure PROVENANCE. `inherited_verified` is the mode that
 
     # closes without a personal patch, so its named authority must resolve to
@@ -8633,7 +8699,6 @@ def _plan_finish_ticket(
     if _mode == "inherited_verified":
 
         from .closure import resolve_implementation_source
-
 
 
         _verdict = resolve_implementation_source(root, _impl_source)
@@ -8685,7 +8750,6 @@ def _plan_finish_ticket(
         # never claim a cohort the registry has never heard of.
 
         from . import closure as _closure
-
 
 
         try:
@@ -8769,13 +8833,11 @@ def _plan_finish_ticket(
         _registry_text = _closure.render_registry(_registry)
 
 
-
     compaction_ids = [ticket_id]
 
     if resume_parent is not None:
 
         compaction_ids.append(resume_parent["id"])
-
 
 
     def _propose_closed(board: str) -> str:
@@ -8891,7 +8953,6 @@ def _plan_finish_ticket(
         return closed
 
 
-
     try:
 
         projected = _project_board_mutation(
@@ -8925,7 +8986,6 @@ def _plan_finish_ticket(
     new_board = projected.board_text
 
     compaction_targets = list(projected.targets)
-
 
 
     # STATE: phase -> DONE, task -> none, transition_from -> the ACTUAL
@@ -8989,7 +9049,6 @@ def _plan_finish_ticket(
     from .router import route_next
 
 
-
     if resume_parent is None:
 
         routed = route_next(new_state, new_board, current_agent=agent)
@@ -9010,6 +9069,13 @@ def _plan_finish_ticket(
 
             wait = _CONVERGE_CREW_WAIT if reason == "crew-converge" else _CONVERGE_CONTINUE_WAIT
 
+        # The closure itself changes STATE/BOARD/LOG and invalidates even a
+        # CURRENT_PASS receipt. Persist the required refresh in the SAME plan:
+        # a host deadline can then defer execution without losing the action.
+        # A terminal failure still comes from the gate chain, never validation.
+        from .conformance import STATUS_CURRENT_PASS, conformance_status
+
+        receipt_status = conformance_status(root, gate="core")["status"]
         # A closure lands on DONE/none, where the persisted action is a route a
 
         # host re-dispatches. Store the gate chain's answer, never the raw one
@@ -9032,6 +9098,14 @@ def _plan_finish_ticket(
 
         )
 
+        if (
+            _mode == "own_patch"
+            and receipt_status in (STATUS_CURRENT_PASS, "NOT_RUN", "VALIDATOR_VERSION_MISMATCH")
+            and candidate == "saipen crew"
+            and projected == "saipen crew"
+        ):
+            projected = "saipen validate"
+
         if _valve_wait:
 
             new_state = patch_state(new_state, {"next_action": _valve_wait})
@@ -9039,7 +9113,6 @@ def _plan_finish_ticket(
         elif projected != "saipen continue":
 
             new_state = patch_state(new_state, {"next_action": projected})
-
 
 
     errors = validate_texts(
@@ -9057,7 +9130,6 @@ def _plan_finish_ticket(
             "proposed finish state fails fast validation: " + "; ".join(errors[:5]),
 
         )
-
 
 
     targets = [
@@ -9098,7 +9170,7 @@ def _plan_finish_ticket(
 
         )
 
-    # T-994 / § 16: the release closure OWNS the human digest. ship.md's
+    # T-994 / Р вЂ™Р’В§ 16: the release closure OWNS the human digest. ship.md's
 
     # digest is a PLAN TARGET of the same journaled closure so a ship can
 
@@ -9127,6 +9199,12 @@ def _plan_finish_ticket(
             )
 
         )
+
+    if _request_closure:
+
+        # The Source settlement is part of THIS closure, never a side write.
+
+        targets.extend(_request_closure.get("targets") or [])
 
     final_state = parse_state(new_state)
 
@@ -9168,7 +9246,13 @@ def _plan_finish_ticket(
 
         {"operation": "finish", "ticket": ticket_id},
 
-        _docs_preconditions(docs, "state", "board", "log"),
+        {
+
+            **_docs_preconditions(docs, "state", "board", "log"),
+
+            **((_request_closure or {}).get("preconditions") or {}),
+
+        },
 
         targets,
 
@@ -9177,9 +9261,6 @@ def _plan_finish_ticket(
         op_id=op_id,
 
     )
-
-
-
 
 
 _PREMISE_DISPROOF_RE = re.compile(
@@ -9215,9 +9296,6 @@ _PREMISE_DISPROOF_RE = re.compile(
 )
 
 
-
-
-
 @_state_guard
 
 def invalidation_error(
@@ -9233,7 +9311,6 @@ def invalidation_error(
 ) -> str | None:
 
     """Why this premise-disproof cannot close `ticket_id`, or None (T-406 / T-1795).
-
 
 
     The cited event must exist in this project's LOG and belong to `ticket_id`'s
@@ -9333,9 +9410,6 @@ def invalidation_error(
     return f"invalidation evidence E-{number} does not exist in this project's LOG"
 
 
-
-
-
 @_state_guard
 
 def finish_ticket(
@@ -9373,14 +9447,13 @@ def finish_ticket(
     The public `ticket done` semantics become this operation.
 
 
-
     The release closure passes `digest_text` so the human digest commits in
 
-    the SAME journaled transaction as the ticket closure (T-994 / § 16), and
+    the SAME journaled transaction as the ticket closure (T-994 / Р вЂ™Р’В§ 16), and
 
     `prefix_run` to emit its ONE truthful release RUN event through the same
 
-    canonical LOG builder (§ 15). The `digest_done` / `digest_awaiting` hints
+    canonical LOG builder (Р вЂ™Р’В§ 15). The `digest_done` / `digest_awaiting` hints
 
     are reserved for the no-publish digest shape.
 
@@ -9420,6 +9493,8 @@ def finish_ticket(
 
         invalidation_evidence=invalidation_evidence,
 
+        dry_run=dry_run,
+
     )
 
     if isinstance(plan, Result):
@@ -9441,13 +9516,7 @@ def finish_ticket(
     return applied
 
 
-
-
-
 _COHORT_ID_RE = re.compile(r"C-\d+")
-
-
-
 
 
 def _plan_bind_closed_cohort(root, ticket_id, agent, cohort_id, paths, now, utc):
@@ -9461,7 +9530,6 @@ def _plan_bind_closed_cohort(root, ticket_id, agent, cohort_id, paths, now, utc)
     from .log import verification_evidence
 
     from .safeid import prove_inside
-
 
 
     if not re.fullmatch(r"T-\d+", ticket_id or ""):
@@ -9555,7 +9623,6 @@ def _plan_bind_closed_cohort(root, ticket_id, agent, cohort_id, paths, now, utc)
         return _refuse("INCOMPLETE_TICKET", f"canonical finish and verification required: {reason}")
 
     from .intake import work_closure_gate
-
 
 
     evidence_preconditions = {
@@ -9673,11 +9740,9 @@ def _plan_bind_closed_cohort(root, ticket_id, agent, cohort_id, paths, now, utc)
                    hash_bytes(registry_bytes))]
 
 
-
     def mutate(text, event):
 
         return patch_state(text, {"last_event": event, "updated": utc, "agent": agent})
-
 
 
     return _state_only_plan(root, "ticket_bind_cohort", agent, mutate,
@@ -9693,9 +9758,6 @@ def _plan_bind_closed_cohort(root, ticket_id, agent, cohort_id, paths, now, utc)
         {"last_event", "updated", "agent"}, ticket_id=ticket_id, extra_targets=extras,
 
         evidence_preconditions=evidence_preconditions, op_id=op_id, read_once=read_once)
-
-
-
 
 
 @_state_guard
@@ -9717,9 +9779,6 @@ def bind_closed_cohort(project_root, ticket_id, agent, *, cohort_id, paths, dry_
         return _render_plan(plan)
 
     return apply_plan(root, plan)
-
-
-
 
 
 def _set_closure_fields(
@@ -9747,7 +9806,6 @@ def _set_closure_fields(
 ) -> str:
 
     """Write closure provenance onto the DONE line, surgically (CORE-003).
-
 
 
     Every mode records `closure_mode` -- including the default -- because a
@@ -9859,9 +9917,6 @@ def _set_closure_fields(
     lines[idx] = new + suffix
 
     return "".join(lines)
-
-
-
 
 
 def _move_ticket(
@@ -9994,6 +10049,38 @@ def _move_ticket(
 
             )
 
+    elif action == "reblock":
+
+        # T-461: same BLOCKED row, same checkpoint; only the machine class
+        # (and, when the caller supplied --scope, the declared scope) changes.
+        marked = ticket_line
+
+        marked = set_ticket_field(
+
+            marked,
+
+            "blocker",
+
+            escape_ticket_description(payload or "blocked"),
+
+            enforce_cap=enforce_cap,
+
+        )
+
+        if blocker_scope:
+
+            marked = set_ticket_field(
+
+                marked,
+
+                "blocker_scope",
+
+                blocker_scope,
+
+                enforce_cap=enforce_cap,
+
+            )
+
     elif action == "unblock":
 
         marked = ticket_line.replace("- [/] ", "- [ ] ", 1)
@@ -10039,13 +10126,7 @@ def _move_ticket(
     return "".join(out)
 
 
-
-
-
 # -------------------------------------------------------- Work supersession
-
-
-
 
 
 def _plan_supersede_source_settlement(
@@ -10069,7 +10150,6 @@ def _plan_supersede_source_settlement(
     """Settle OLD's attached receipts from the successor's own targeted PASS.
 
 
-
     The defect this ends, measured live on 2026-10-25 (ZAICODE A3 Quick3):
 
     Work that already owned a Source could neither be superseded (OLD carries
@@ -10081,7 +10161,6 @@ def _plan_supersede_source_settlement(
     and asked the operator to inspect protocol internals. Neither protection
 
     is weakened here -- this route is NARROWER than retirement, not a bypass:
-
 
 
     * Only the receipt's OWN request clause (`intake.is_request_clause`) may be
@@ -10111,7 +10190,6 @@ def _plan_supersede_source_settlement(
     """
 
     from . import intake as _intake
-
 
 
     verification = str((successor.get("fields") or {}).get("verify") or "").strip()
@@ -10352,9 +10430,6 @@ def _plan_supersede_source_settlement(
     return targets, preconditions, settled
 
 
-
-
-
 def _plan_supersede_ticket(
 
     root: Path,
@@ -10378,7 +10453,6 @@ def _plan_supersede_ticket(
     """Plan one terminal local Work-supersession transaction."""
 
     from . import supersession as _sup
-
 
 
     old_ticket = str(old_ticket or "").strip().upper()
@@ -10434,7 +10508,6 @@ def _plan_supersede_ticket(
         )
 
 
-
     docs, state, board, log_tail = _read(root)
 
     if board["errors"]:
@@ -10456,7 +10529,6 @@ def _plan_supersede_ticket(
     if old is None:
 
         return _refuse("TICKET_NOT_FOUND", f"{old_ticket} not on the board", ticket=old_ticket)
-
 
 
     fields = old.get("fields") or {}
@@ -10534,7 +10606,6 @@ def _plan_supersede_ticket(
         )
 
 
-
     successor = tickets.get(successor_ticket)
 
     if successor is None:
@@ -10570,9 +10641,6 @@ def _plan_supersede_ticket(
         return _refuse("SUPERSESSION_CYCLE", cycle, ticket=old_ticket)
 
 
-
-
-
     authority_problem, authority_binding = _sup.authority_error(
 
         root,
@@ -10604,7 +10672,6 @@ def _plan_supersede_ticket(
     if evidence_problem:
 
         return _refuse("SUPERSESSION_EVIDENCE_INVALID", evidence_problem, ticket=old_ticket)
-
 
 
     receipts = [
@@ -10648,9 +10715,7 @@ def _plan_supersede_ticket(
         docs.setdefault("_authority_preconditions", {}).update(source_preconditions)
 
 
-
     from .acceptance_contract import supersession_gate
-
 
 
     try:
@@ -10670,7 +10735,6 @@ def _plan_supersede_ticket(
     docs.setdefault("_authority_preconditions", {}).update(dependencies)
 
 
-
     try:
 
         seat = _seat_agent(state, docs["board"].text_norm, agent)
@@ -10686,7 +10750,6 @@ def _plan_supersede_ticket(
             ticket=old_ticket,
 
         )
-
 
 
     op_id = "supersede-" + uuid4_hex()
@@ -10728,7 +10791,6 @@ def _plan_supersede_ticket(
     )
 
     new_log = docs["log"].text_norm.rstrip("\n") + "\n" + line + "\n"
-
 
 
     def _propose_superseded(board_text: str) -> str:
@@ -10778,7 +10840,6 @@ def _plan_supersede_ticket(
         )
 
 
-
     try:
 
         projected = _project_board_mutation(
@@ -10820,13 +10881,11 @@ def _plan_supersede_ticket(
         from .router import route_next
 
 
-
         routed = route_next(new_state, new_board, current_agent=agent)
 
         if routed.get("ok"):
 
             new_state = patch_state(new_state, {"next_action": routed["action"]})
-
 
 
     errors = validate_texts(
@@ -10846,7 +10905,6 @@ def _plan_supersede_ticket(
             ticket=old_ticket,
 
         )
-
 
 
     targets = [
@@ -10914,9 +10972,6 @@ def _plan_supersede_ticket(
     )
 
 
-
-
-
 @_state_guard
 
 def supersede_ticket(
@@ -10976,13 +11031,7 @@ def supersede_ticket(
     return apply_plan(root, plan)
 
 
-
-
-
 # ------------------------------------- external implementation resolution
-
-
-
 
 
 def _plan_resolve_external_ticket(
@@ -11024,7 +11073,6 @@ def _plan_resolve_external_ticket(
     """Plan ONE external-implementation resolution transaction (SRC-088 M2).
 
 
-
     A local ticket represents a defect that was implemented in an EXTERNAL
 
     authority and is observable in the installed implementation. The local
@@ -11038,7 +11086,6 @@ def _plan_resolve_external_ticket(
     receipt binds the installed engine GENERATION, so a later dependency
 
     rollback makes the closure non-green instead of silently green.
-
 
 
     Executable checks arrive ONLY as authenticated argv plans (from the sealed
@@ -11058,7 +11105,6 @@ def _plan_resolve_external_ticket(
     from .debt import _run_verification_command, _verification_contract_digest
 
 
-
     work = str(work or "").strip().upper()
 
     authority = str(authority or "").strip()
@@ -11072,7 +11118,6 @@ def _plan_resolve_external_ticket(
     verification = list(verification or [])
 
     plans = [plan for plan in (plans or []) if isinstance(plan, dict) and plan.get("argv")]
-
 
 
     if not re.fullmatch(r"T-\d+", work):
@@ -11112,7 +11157,6 @@ def _plan_resolve_external_ticket(
             )
 
 
-
     docs, state, board, log_tail = read_once if read_once is not None else _read(root)
 
     if board["errors"]:
@@ -11138,13 +11182,11 @@ def _plan_resolve_external_ticket(
     fields = ticket.get("fields") or {}
 
 
-
     problem = _external.operator_gate_problem(ticket)
 
     if problem:
 
         return _refuse("OPERATOR_DECISION_REQUIRED", f"{work}: {problem}", ticket=work)
-
 
 
     if not runs and not plans and not verification:
@@ -11156,7 +11198,6 @@ def _plan_resolve_external_ticket(
             return _refuse(code, f"{work}: {detail}", ticket=work)
 
         plans = [contract_plan_result]
-
 
 
     if not runs and not plans and not verification:
@@ -11172,7 +11213,6 @@ def _plan_resolve_external_ticket(
             ticket=work,
 
         )
-
 
 
     already_done = False
@@ -11252,7 +11292,6 @@ def _plan_resolve_external_ticket(
         )
 
 
-
     verify_text = str(fields.get("verify") or "")
 
     digest = _external.contract_digest(work, verify_text)
@@ -11272,9 +11311,7 @@ def _plan_resolve_external_ticket(
         )
 
 
-
     from .intake import work_closure_gate
-
 
 
     gate = work_closure_gate(root, work)
@@ -11294,7 +11331,6 @@ def _plan_resolve_external_ticket(
         )
 
 
-
     try:
 
         seat = _seat_agent(state, docs["board"].text_norm, agent)
@@ -11310,7 +11346,6 @@ def _plan_resolve_external_ticket(
             ticket=work,
 
         )
-
 
 
     executed = (
@@ -11330,7 +11365,6 @@ def _plan_resolve_external_ticket(
         from .external_renewal import snapshot_problem
 
 
-
         problem = snapshot_problem(root, renewal["external_snapshot"])
 
         if problem:
@@ -11343,10 +11377,11 @@ def _plan_resolve_external_ticket(
 
     op_id = "resolve-external-" + uuid4_hex()
 
-    receipt_id = _external.next_receipt_id(root)
+    receipt_id = _external.next_receipt_id(
+        root, events=docs["_history"].events, tickets=tickets.values()
+    )
 
     from .journal import LineageRefusal, ensure_project_lineage
-
 
 
     try:
@@ -11372,7 +11407,6 @@ def _plan_resolve_external_ticket(
             ticket=work,
 
         )
-
 
 
     record = _external.build_receipt(
@@ -11488,7 +11522,6 @@ def _plan_resolve_external_ticket(
         )
 
 
-
     message = _actor_provenance(
 
         state,
@@ -11530,7 +11563,6 @@ def _plan_resolve_external_ticket(
     new_log = docs["log"].text_norm.rstrip("\n") + "\n" + line + "\n"
 
 
-
     resume_parent = continuation_parent(tickets, work, require_done=False)
 
     if resume_parent is not None:
@@ -11566,7 +11598,6 @@ def _plan_resolve_external_ticket(
         )
 
         new_log = new_log.rstrip("\n") + "\n" + resume_line + "\n"
-
 
 
     def _propose_resolved(board_text: str) -> str:
@@ -11656,13 +11687,11 @@ def _plan_resolve_external_ticket(
         return mutated
 
 
-
     compaction_ids = [work]
 
     if resume_parent is not None:
 
         compaction_ids.append(resume_parent["id"])
-
 
 
     try:
@@ -11732,13 +11761,11 @@ def _plan_resolve_external_ticket(
         from .router import route_next
 
 
-
         routed = route_next(new_state, new_board, current_agent=agent)
 
         if routed.get("ok"):
 
             new_state = patch_state(new_state, {"next_action": routed["action"]})
-
 
 
     errors = validate_texts(
@@ -11758,7 +11785,6 @@ def _plan_resolve_external_ticket(
             ticket=work,
 
         )
-
 
 
     targets = [
@@ -11834,9 +11860,6 @@ def _plan_resolve_external_ticket(
     )
 
 
-
-
-
 @_state_guard
 
 def renew_external_ticket(project_root, work, agent, *, implementation, verification_contract,
@@ -11848,7 +11871,6 @@ def renew_external_ticket(project_root, work, agent, *, implementation, verifica
     """Explicit current proof renewal; original receipt and closure remain history."""
 
     from .external_renewal import plan as renewal_plan
-
 
 
     root = Path(project_root)
@@ -11864,9 +11886,6 @@ def renew_external_ticket(project_root, work, agent, *, implementation, verifica
         return planned
 
     return _apply_external_resolution(root, planned, work)
-
-
-
 
 
 @_state_guard
@@ -11902,7 +11921,6 @@ def resolve_external_ticket(
 ) -> Result:
 
     """Resolve locally reported Work through an externally implemented fix.
-
 
 
     Executable evidence arrives either as authentic argv `plans` (the sealed
@@ -11960,9 +11978,6 @@ def resolve_external_ticket(
     return _apply_external_resolution(root, plan, work)
 
 
-
-
-
 def _apply_external_resolution(root, plan, work):
 
     """A committed FAIL observation is a failed verification, never success."""
@@ -12008,13 +12023,7 @@ def _apply_external_resolution(root, plan, work):
     return applied
 
 
-
-
-
 # ------------------------------------- legacy metadata migration (T-1435)
-
-
-
 
 
 def _plan_repair_metadata(
@@ -12044,7 +12053,6 @@ def _plan_repair_metadata(
     """Plan ONE legacy BOARD metadata migration on a historical DONE row.
 
 
-
     The validator correctly refuses a malformed machine-interpreted field, and
 
     before this operation no legal canonical move owned the repair: the Work is
@@ -12054,13 +12062,11 @@ def _plan_repair_metadata(
     immutable. Two closed classifications:
 
 
-
       EXACT_CANONICAL_MIGRATION -- the malformed token's exact `SRC-###` exists
 
       in this project AND that receipt's durable metadata links it to THIS Work.
 
       The field is replaced with the proven identity; nothing is invented.
-
 
 
       LEGACY_UNBOUND_REFERENCE -- no exact receipt proves the token. The
@@ -12070,7 +12076,6 @@ def _plan_repair_metadata(
       bytes survive in the immutable MR receipt; authority is required because
 
       dropping an unprovable historical reference is a protocol act.
-
 
 
     Refuses non-DONE rows, unproven or foreign targets, a second conflicting
@@ -12084,7 +12089,6 @@ def _plan_repair_metadata(
     from . import metadata_repair as _mr
 
 
-
     work = str(work or "").strip().upper()
 
     field = str(field or "").strip()
@@ -12092,7 +12096,6 @@ def _plan_repair_metadata(
     to_target = str(to_target or "").strip().upper()
 
     authority = str(authority or "").strip()
-
 
 
     if not re.fullmatch(r"T-\d+", work):
@@ -12142,7 +12145,6 @@ def _plan_repair_metadata(
         )
 
 
-
     docs, state, board, log_tail = _read(root)
 
     if board["errors"]:
@@ -12180,7 +12182,6 @@ def _plan_repair_metadata(
         )
 
 
-
     fields = ticket.get("fields") or {}
 
     original_value = str(fields.get(field) or "")
@@ -12188,7 +12189,6 @@ def _plan_repair_metadata(
     tokens = _mr.receipt_tokens(original_value)
 
     desired: str | None = to_target or None
-
 
 
     prior = _mr.latest_receipt_for(root, work, field)
@@ -12216,7 +12216,6 @@ def _plan_repair_metadata(
                 prior_receipt=prior.get("repair_id"),
 
             )
-
 
 
     current_is_target = tokens == [to_target] if to_target else not tokens
@@ -12256,7 +12255,6 @@ def _plan_repair_metadata(
             },
 
         )
-
 
 
     if to_target:
@@ -12346,13 +12344,11 @@ def _plan_repair_metadata(
         ]
 
 
-
     receipt_id = _mr.next_receipt_id(root)
 
     op_id = "metadata-repair-" + uuid4_hex()
 
     from .journal import LineageRefusal, ensure_project_lineage
-
 
 
     try:
@@ -12386,7 +12382,6 @@ def _plan_repair_metadata(
             ticket=work,
 
         )
-
 
 
     message = _actor_provenance(
@@ -12426,7 +12421,6 @@ def _plan_repair_metadata(
     )
 
     from .external import engine_identity as _engine_identity
-
 
 
     record = _mr.build_receipt(
@@ -12488,7 +12482,6 @@ def _plan_repair_metadata(
     new_log = docs["log"].text_norm.rstrip("\n") + "\n" + line + "\n"
 
 
-
     def _propose_repaired(board_text: str) -> str:
 
         if repaired_value is None:
@@ -12496,7 +12489,6 @@ def _plan_repair_metadata(
             return _ticket_fields_in_place(board_text, work, {}, remove=(field,), enforce_cap=False)
 
         return _ticket_fields_in_place(board_text, work, {field: repaired_value}, enforce_cap=False)
-
 
 
     try:
@@ -12540,13 +12532,11 @@ def _plan_repair_metadata(
         from .router import route_next
 
 
-
         routed = route_next(new_state, new_board, current_agent=agent)
 
         if routed.get("ok"):
 
             new_state = patch_state(new_state, {"next_action": routed["action"]})
-
 
 
     errors = validate_texts(
@@ -12566,7 +12556,6 @@ def _plan_repair_metadata(
             ticket=work,
 
         )
-
 
 
     targets = [
@@ -12634,9 +12623,6 @@ def _plan_repair_metadata(
         op_id=op_id,
 
     )
-
-
-
 
 
 def _plan_detach_needs(
@@ -12840,9 +12826,6 @@ def repair_metadata(
     return apply_plan(root, plan)
 
 
-
-
-
 def _plan_retire_source(
 
     root: Path,
@@ -12868,7 +12851,6 @@ def _plan_retire_source(
     """Plan ONE receipt-only source retirement (T-1434 M3 / SRC-088).
 
 
-
     A stale, non-actionable Source is tombstoned out of CURRENT gating while
 
     every byte it ever held is preserved: cold copy first, hot surface out, the
@@ -12884,7 +12866,6 @@ def _plan_retire_source(
     from . import intake
 
     from . import retirement as _ret
-
 
 
     receipt_id = str(receipt_id or "").strip().upper()
@@ -12910,7 +12891,6 @@ def _plan_retire_source(
             receipt=receipt_id,
 
         )
-
 
 
     docs, state, board, log_tail = _read(root)
@@ -12966,7 +12946,6 @@ def _plan_retire_source(
         )
 
 
-
     problems = _ret.source_retirement_errors(
 
         root, receipt_id, reason=reason, successor=successor, note=note
@@ -13004,7 +12983,6 @@ def _plan_retire_source(
         )
 
 
-
     try:
 
         seat = _seat_agent(state, docs["board"].text_norm, agent)
@@ -13020,7 +12998,6 @@ def _plan_retire_source(
             receipt=receipt_id,
 
         )
-
 
 
     op_id = "retire-source-" + uuid4_hex()
@@ -13098,7 +13075,6 @@ def _plan_retire_source(
         return _refuse("VALIDATION_FAILED", str(exc), receipt=receipt_id)
 
 
-
     new_state = patch_state(
 
         docs["state"].text_norm,
@@ -13114,13 +13090,11 @@ def _plan_retire_source(
         from .router import route_next
 
 
-
         routed = route_next(new_state, docs["board"].text_norm, current_agent=agent)
 
         if routed.get("ok"):
 
             new_state = patch_state(new_state, {"next_action": routed["action"]})
-
 
 
     errors = validate_texts(
@@ -13148,7 +13122,6 @@ def _plan_retire_source(
             receipt=receipt_id,
 
         )
-
 
 
     targets = [
@@ -13206,9 +13179,6 @@ def _plan_retire_source(
         op_id=op_id,
 
     )
-
-
-
 
 
 @_state_guard
@@ -13270,19 +13240,1421 @@ def retire_source(
     return apply_plan(root, plan)
 
 
+def _plan_mark_source_body_lost(
+    root: Path,
+    receipt_id: str,
+    agent: str,
+    *,
+    authority: str | None,
+    authority_file: str | None,
+    evidence: str,
+    now: str,
+    utc: str,
+) -> OperationPlan | Result:
+    """Plan ONE immutable SOURCE_BODY_LOST terminal transition (T-2325).
 
+    Records provable body loss for an active receipt with live Work while
+    requiring witnessed owner authority, preserving original metadata and
+    digest verbatim, detaching the receipt from the active validation surface,
+    and never fabricating body bytes, a Work Contract, coverage, or PASS.
+    """
+    import hashlib
+    import json
+    from . import history_retention as _hr
+    from . import intake
+
+    receipt_id = str(receipt_id or "").strip().upper()
+    evidence = str(evidence or "").strip()
+    authority = str(authority or "").strip().upper() or None
+    authority_file = str(authority_file or "").strip() or None
+
+    if not intake._valid_receipt_id(receipt_id):
+        return _refuse("INVALID_ID", f"source {receipt_id!r}", receipt=receipt_id)
+    if not evidence:
+        return _refuse(
+            "VALIDATION_FAILED",
+            f"marking {receipt_id} as SOURCE_BODY_LOST requires non-empty --evidence describing the recovery search",
+            receipt=receipt_id,
+        )
+    if authority and authority_file:
+        return _refuse(
+            "VALIDATION_FAILED",
+            "supply either --authority SRC-### or --authority-file <path>, not both",
+            receipt=receipt_id,
+        )
+
+    docs, state, board, log_tail = _read(root)
+    if board["errors"]:
+        return _refuse(
+            "VALIDATION_FAILED",
+            "BOARD parse error(s): " + "; ".join(board["errors"][:3]),
+            receipt=receipt_id,
+        )
+    index = intake._read_index(root)
+    existing_tomb = (index.get("tombstones") or {}).get(receipt_id)
+    if existing_tomb is not None:
+        if intake.is_body_lost_tombstone(existing_tomb) and not intake.body_lost_tombstone_errors(
+            root, receipt_id, existing_tomb
+        ):
+            return Result(
+                ok=True,
+                code="ALREADY_BODY_LOST",
+                message=f"{receipt_id} is already recorded as SOURCE_BODY_LOST",
+                data={
+                    "receipt": receipt_id,
+                    "status": intake.BODY_LOST_STATUS,
+                    "event_id": existing_tomb.get("event_id"),
+                    "source_sha256": existing_tomb.get("source_sha256"),
+                    "tombstone": existing_tomb,
+                },
+            )
+        return _refuse(
+            "SOURCE_ALREADY_TERMINAL",
+            f"{receipt_id} already carries a terminal tombstone; SOURCE_BODY_LOST never rewrites it",
+            receipt=receipt_id,
+        )
+
+    if receipt_id not in (index.get("active") or {}):
+        return _refuse("TICKET_NOT_FOUND", f"no active receipt {receipt_id}", receipt=receipt_id)
+
+    active_meta_rel = f".saipen/intake/active/{receipt_id}.meta.json"
+    try:
+        raw_meta_bytes = intake._read_owned_file(
+            root, active_meta_rel, kind="source metadata", max_bytes=intake._META_MAX
+        )
+        meta = json.loads(raw_meta_bytes.decode("utf-8-sig"))
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        return _refuse("SOURCE_CORRUPTION", f"{receipt_id} metadata unreadable: {exc}", receipt=receipt_id)
+    if not isinstance(meta, dict):
+        return _refuse("SOURCE_CORRUPTION", f"{receipt_id} metadata is not an object", receipt=receipt_id)
+
+    source_sha256 = str(meta.get("source_sha256") or "")
+    if not re.fullmatch(r"[0-9a-f]{64}", source_sha256):
+        return _refuse("SOURCE_CORRUPTION", f"{receipt_id} has invalid source_sha256", receipt=receipt_id)
+    original_meta_sha256 = hashlib.sha256(raw_meta_bytes).hexdigest()
+
+    # Body MUST genuinely be absent on disk.
+    try:
+        missing_body_rel = intake._canonical_body_rel(root, receipt_id, source_sha256, "active")
+    except (OSError, ValueError) as exc:
+        return _refuse("SOURCE_CORRUPTION", str(exc), receipt=receipt_id)
+    if (root / missing_body_rel).exists():
+        return _refuse(
+            "SOURCE_BODY_PRESENT",
+            f"{receipt_id} body is still present at {missing_body_rel}; SOURCE_BODY_LOST applies only when the body is provably absent",
+            receipt=receipt_id,
+        )
+
+    # Witnessed owner authority check (receipt, operator file, or standing policy).
+    auth_binding: dict[str, str]
+    if authority:
+        if authority == receipt_id:
+            return _refuse(
+                "AUTHORITY_REQUIRED",
+                f"{receipt_id} cannot authorize its own body loss",
+                receipt=receipt_id,
+            )
+        prob = _hr._authority_problem(root, authority)
+        if prob:
+            return _refuse("AUTHORITY_REQUIRED", prob, receipt=receipt_id)
+        auth_entry = (index.get("active") or {}).get(authority) or (index.get("tombstones") or {}).get(authority) or {}
+        auth_sha = str(auth_entry.get("source_sha256") or "")
+        if not re.fullmatch(r"[0-9a-f]{64}", auth_sha):
+            return _refuse(
+                "AUTHORITY_REQUIRED",
+                f"authority receipt {authority} lacks a valid source_sha256 digest",
+                receipt=receipt_id,
+            )
+        auth_binding = {"kind": "receipt", "ref": authority, "sha256": auth_sha}
+    elif authority_file:
+        prob, basename, file_sha = _hr._authority_file_proof(authority_file)
+        if prob or not basename or not file_sha:
+            return _refuse("AUTHORITY_REQUIRED", prob or "invalid authority file", receipt=receipt_id)
+        auth_binding = {"kind": "file", "ref": basename, "sha256": file_sha}
+    else:
+        policy = _hr.standing_policy(root)
+        if policy is None or not _hr.policy_permits(policy, "source-body-loss"):
+            return _refuse(
+                "AUTHORITY_REQUIRED",
+                f"marking {receipt_id} as SOURCE_BODY_LOST requires --authority SRC-###, --authority-file <path>, or an active standing policy permitting source-body-loss",
+                receipt=receipt_id,
+            )
+        auth_binding = {
+            "kind": "standing_policy",
+            "ref": str(policy.get("record_path") or f"{_hr.RETENTION_REL}/{_hr.POLICY_FILE}"),
+            "sha256": str(policy["record_sha256"]),
+        }
+
+    try:
+        seat = _seat_agent(state, docs["board"].text_norm, agent)
+    except OwnershipSplitError as exc:
+        return _refuse(
+            "VALIDATION_FAILED",
+            f"SOURCE_BODY_LOST refuses a corrupt ownership snapshot: {exc}",
+            receipt=receipt_id,
+        )
+
+    # Preserve any existing coverage/contract clauses as explicitly non-terminal
+    # (never fabricated as VERIFIED/IMPLEMENTED); fail closed on malformed or
+    # drifted coverage/contract rather than silently collapsing to empty dicts.
+    loaded_ev = intake.load_active_evidence_for_loss(
+        root, receipt_id, meta, require_coverage=False, require_contract=False
+    )
+    if not loaded_ev.get("ok"):
+        return _refuse(
+            str(loaded_ev.get("code") or "SOURCE_CORRUPTION"),
+            str(loaded_ev.get("detail") or f"{receipt_id} active evidence invalid"),
+            receipt=receipt_id,
+        )
+
+    dependent_clauses: list[dict] = []
+    extra_targets: list[TargetPlan] = []
+    archived_cov_sha: str | None = None
+    archived_con_sha: str | None = None
+    archived_revs_meta: list[dict] = []
+
+    if loaded_ev["coverage_doc"] is not None:
+        cov_rel = loaded_ev["coverage_rel"]
+        cov_raw = loaded_ev["coverage_raw"]
+        reqs = loaded_ev["coverage_doc"].get("requirements") or {}
+        for rid, entry in sorted(reqs.items()):
+            dependent_clauses.append(
+                {
+                    "rid": rid,
+                    "text": str(entry.get("text") or ""),
+                    "disposition": "UNKNOWN",
+                    "non_terminal_reason": intake.BODY_LOST_STATUS,
+                    "terminal": False,
+                }
+            )
+        cold_cov_rel = f"{intake.BODY_LOST_DIR}/{receipt_id}.coverage.json"
+        cold_cov_before = hash_bytes((root / cold_cov_rel).read_bytes()) if (root / cold_cov_rel).is_file() else ""
+        archived_cov_sha = hashlib.sha256(cov_raw).hexdigest()
+        extra_targets.append(
+            TargetPlan(cold_cov_rel, "generic", cov_raw, cold_cov_before, hash_bytes(cov_raw))
+        )
+        extra_targets.append(
+            TargetPlan(cov_rel, "generic", b"", hash_bytes(cov_raw), "", action="delete_file")
+        )
+    if loaded_ev["contract_doc"] is not None:
+        con_rel = loaded_ev["contract_rel"]
+        con_raw = loaded_ev["contract_raw"]
+        cold_con_rel = f"{intake.BODY_LOST_DIR}/{receipt_id}.contract.json"
+        cold_con_before = hash_bytes((root / cold_con_rel).read_bytes()) if (root / cold_con_rel).is_file() else ""
+        archived_con_sha = hashlib.sha256(con_raw).hexdigest()
+        extra_targets.append(
+            TargetPlan(cold_con_rel, "generic", con_raw, cold_con_before, hash_bytes(con_raw))
+        )
+        extra_targets.append(
+            TargetPlan(con_rel, "generic", b"", hash_bytes(con_raw), "", action="delete_file")
+        )
+    for rev_num, rev_rel, rev_name, rev_raw in loaded_ev["revisions"]:
+        cold_rev_rel = f"{intake.BODY_LOST_DIR}/{rev_name}"
+        cold_rev_before = hash_bytes((root / cold_rev_rel).read_bytes()) if (root / cold_rev_rel).is_file() else ""
+        archived_revs_meta.append(
+            {"revision": rev_num, "ref": cold_rev_rel, "sha256": hashlib.sha256(rev_raw).hexdigest()}
+        )
+        extra_targets.append(
+            TargetPlan(cold_rev_rel, "generic", rev_raw, cold_rev_before, hash_bytes(rev_raw))
+        )
+        extra_targets.append(
+            TargetPlan(rev_rel, "generic", b"", hash_bytes(rev_raw), "", action="delete_file")
+        )
+
+    op_id = "source-body-lost-" + uuid4_hex()
+    linked_work = meta.get("linked_work")
+    event, line = _producer_event(
+        docs,
+        log_tail,
+        "DEC",
+        _actor_provenance(
+            state,
+            agent,
+            f"SOURCE_BODY_LOST {receipt_id} -- linked_work {linked_work or 'none'}; "
+            f"source_sha256 {source_sha256}; missing {missing_body_rel}; "
+            f"authority {auth_binding['kind']}:{auth_binding['ref']} sha256:{auth_binding['sha256']}; "
+            f"evidence: {evidence}",
+        ),
+        ticket=linked_work if isinstance(linked_work, str) and re.fullmatch(r"T-\d+", linked_work) else None,
+        agent=agent,
+        now=now,
+        op_id=op_id,
+    )
+    new_log = docs["log"].text_norm.rstrip("\n") + "\n" + line + "\n"
+    event_id = f"E-{event}"
+
+    archive_meta_rel = f"{intake.BODY_LOST_DIR}/{receipt_id}.meta.json"
+    archived_meta = json.loads(json.dumps(meta))
+    archived_meta["status"] = intake.BODY_LOST_STATUS
+    archived_meta["storage_status"] = "BODY_LOST"
+    archived_meta["body_loss"] = {
+        "missing_body_path": missing_body_rel,
+        "search_evidence": evidence,
+        "authority": auth_binding,
+        "recorded_at": utc,
+        "recorded_by": agent,
+        "event_id": event_id,
+        "original_meta_sha256": original_meta_sha256,
+    }
+    archived_meta_bytes = intake._json_bytes(archived_meta)
+    archived_meta_sha256 = hashlib.sha256(archived_meta_bytes).hexdigest()
+
+    tombstone = {
+        "schema_version": intake.SCHEMA_VERSION,
+        "receipt_id": receipt_id,
+        "status": intake.BODY_LOST_STATUS,
+        "source_sha256": source_sha256,
+        "original_meta_sha256": original_meta_sha256,
+        "archived_meta_sha256": archived_meta_sha256,
+        "linked_work": linked_work,
+        "missing_body_path": missing_body_rel,
+        "search_evidence": evidence,
+        "authority": auth_binding,
+        "recorded_at": utc,
+        "recorded_by": agent,
+        "event_id": event_id,
+        "archive_ref": archive_meta_rel,
+        "archived_coverage_sha256": archived_cov_sha,
+        "archived_contract_sha256": archived_con_sha,
+        "archived_revisions": archived_revs_meta,
+        "dependent_clauses": dependent_clauses,
+        "accepted_loss": True,
+    }
+    tomb_rel = f".saipen/intake/tombstones/{receipt_id}.json"
+    tomb_bytes = intake._json_bytes(tombstone)
+
+    new_index = json.loads(json.dumps(index))
+    new_index.setdefault("active", {}).pop(receipt_id, None)
+    new_index.setdefault("tombstones", {})[receipt_id] = tombstone
+    index_rel = ".saipen/intake/index.json"
+    index_before = hash_bytes((root / index_rel).read_bytes()) if (root / index_rel).is_file() else ""
+    index_bytes = intake._json_bytes(new_index)
+
+    archive_meta_before = hash_bytes((root / archive_meta_rel).read_bytes()) if (root / archive_meta_rel).is_file() else ""
+    tomb_before = hash_bytes((root / tomb_rel).read_bytes()) if (root / tomb_rel).is_file() else ""
+
+    source_targets = [
+        TargetPlan(archive_meta_rel, "generic", archived_meta_bytes, archive_meta_before, hash_bytes(archived_meta_bytes)),
+        TargetPlan(tomb_rel, "generic", tomb_bytes, tomb_before, hash_bytes(tomb_bytes)),
+        TargetPlan(index_rel, "generic", index_bytes, index_before, hash_bytes(index_bytes)),
+        TargetPlan(active_meta_rel, "generic", b"", hash_bytes(raw_meta_bytes), "", action="delete_file"),
+        *extra_targets,
+    ]
+
+    new_state = patch_state(
+        docs["state"].text_norm,
+        {"last_event": event, "updated": utc, "agent": seat},
+    )
+    errors = validate_texts(
+        new_state,
+        docs["board"].text_norm,
+        new_log,
+        current_agent=agent,
+        sealed_events=docs["_history"],
+    )
+    if errors:
+        return _refuse(
+            "VALIDATION_FAILED",
+            "proposed SOURCE_BODY_LOST fails fast validation: " + "; ".join(errors[:5]),
+            receipt=receipt_id,
+        )
+
+    targets = [
+        *_log_targets(docs, new_log),
+        *source_targets,
+        _target(docs["state"], ".saipen/STATE.md", "state", new_state),
+    ]
+    return build_plan(
+        "source_mark_body_lost",
+        agent,
+        _identity(root),
+        {
+            "operation": "source_mark_body_lost",
+            "receipt": receipt_id,
+            "authority": auth_binding,
+            "missing_body_path": missing_body_rel,
+        },
+        _docs_preconditions(docs, "state", "log"),
+        targets,
+        {
+            "ok": True,
+            "code": intake.BODY_LOST_STATUS,
+            "receipt": receipt_id,
+            "status": intake.BODY_LOST_STATUS,
+            "source_sha256": source_sha256,
+            "original_meta_sha256": original_meta_sha256,
+            "linked_work": linked_work,
+            "missing_body_path": missing_body_rel,
+            "authority": auth_binding,
+            "event_id": event_id,
+            "archive_ref": archive_meta_rel,
+            "dependent_clauses": dependent_clauses,
+        },
+        op_id=op_id,
+    )
+
+
+@_state_guard
+def mark_source_body_lost(
+    project_root: Path | str,
+    receipt_id: str,
+    agent: str,
+    *,
+    authority: str | None = None,
+    authority_file: str | None = None,
+    evidence: str = "",
+    dry_run: bool = False,
+) -> Result:
+    """Record a provably absent active source body as immutable SOURCE_BODY_LOST (T-2325)."""
+    root = Path(project_root)
+    now, utc = _now(), _utc_iso()
+    plan = _plan_mark_source_body_lost(
+        root,
+        receipt_id,
+        agent,
+        authority=authority,
+        authority_file=authority_file,
+        evidence=evidence,
+        now=now,
+        utc=utc,
+    )
+    if isinstance(plan, Result):
+        return plan
+    if dry_run:
+        return _render_plan(plan)
+    return apply_plan(root, plan)
+
+
+def _plan_accept_source_work_loss(
+    root: Path,
+    receipt_id: str,
+    work_id: str,
+    agent: str,
+    *,
+    authority: str | None,
+    authority_file: str | None,
+    note: str,
+    coverage_unrecoverable: bool = False,
+    coverage_loss_authority: str | None = None,
+    coverage_loss_authority_file: str | None = None,
+    coverage_loss_evidence: str = "",
+    now: str,
+    utc: str,
+) -> OperationPlan | Result:
+    """Plan ONE immutable SOURCE_WORK_LOST accepted-loss transition (F1).
+
+    Closes an active source receipt whose primary Work row is provably absent
+    from BOARD.md with NO scrub evidence (`ROW_LOST`, `evidence: null`), without
+    fabricating a Work row or PASS evidence:
+      - requires witnessed operator authority (--authority SRC-### or --authority-file);
+      - validates active contract, revisions, and coverage fail-closed before mutation;
+      - preserves original receipt body AND original coverage bytes verbatim in
+        .saipen/archive/work-lost/;
+      - marks every open requirement HISTORY_LOST (non-PASS terminal class), while
+        preserving previously genuine terminal dispositions verbatim;
+      - distinguishes legitimately empty inventory from missing mandatory coverage
+        (explicitly refusing missing coverage unless separately authorized under
+        `coverage_unrecoverable`, never conflating unknown count with zero);
+      - binds all archived evidence artifacts to immutable SHA-256 digests in the
+        tombstone, archived metadata, and LOG DEC event;
+      - never touches BOARD.md and never writes IMPLEMENTED/VERIFIED/PASS.
+    """
+    import hashlib
+    import json
+    from . import board_scrub
+    from . import history_retention as _hr
+    from . import intake
+
+    receipt_id = str(receipt_id or "").strip().upper()
+    work_id = str(work_id or "").strip().upper()
+    note = str(note or "").strip()
+    authority = str(authority or "").strip().upper() or None
+    authority_file = str(authority_file or "").strip() or None
+    coverage_loss_authority = str(coverage_loss_authority or "").strip().upper() or None
+    coverage_loss_authority_file = str(coverage_loss_authority_file or "").strip() or None
+    coverage_loss_evidence = str(coverage_loss_evidence or "").strip()
+
+    if not intake._valid_receipt_id(receipt_id):
+        return _refuse("INVALID_ID", f"source {receipt_id!r}", receipt=receipt_id)
+    if not re.fullmatch(r"T-\d+", work_id):
+        return _refuse("INVALID_ID", f"work {work_id!r}", receipt=receipt_id)
+    if authority and authority_file:
+        return _refuse(
+            "VALIDATION_FAILED",
+            "supply either --authority SRC-### or --authority-file <path>, not both",
+            receipt=receipt_id,
+        )
+    if coverage_loss_authority and coverage_loss_authority_file:
+        return _refuse(
+            "VALIDATION_FAILED",
+            "supply either --coverage-loss-authority SRC-### or --coverage-loss-authority-file <path>, not both",
+            receipt=receipt_id,
+        )
+    if (coverage_loss_authority or coverage_loss_authority_file or coverage_loss_evidence) and not coverage_unrecoverable:
+        return _refuse(
+            "VALIDATION_FAILED",
+            "coverage-loss recovery options require --coverage-unrecoverable",
+            receipt=receipt_id,
+        )
+
+    docs, state, board, log_tail = _read(root)
+    if board["errors"]:
+        return _refuse(
+            "VALIDATION_FAILED",
+            "BOARD parse error(s): " + "; ".join(board["errors"][:3]),
+            receipt=receipt_id,
+        )
+    index = intake._read_index(root)
+    existing_tomb = (index.get("tombstones") or {}).get(receipt_id)
+    if existing_tomb is not None:
+        if (
+            intake.is_work_lost_tombstone(existing_tomb)
+            and existing_tomb.get("lost_work") == work_id
+            and not intake.work_lost_tombstone_errors(root, receipt_id, existing_tomb)
+        ):
+            return Result(
+                ok=True,
+                code="ALREADY_WORK_LOST",
+                message=f"{receipt_id} is already recorded as SOURCE_WORK_LOST for {work_id}",
+                data={
+                    "receipt": receipt_id,
+                    "lost_work": work_id,
+                    "status": intake.WORK_LOST_STATUS,
+                    "event_id": existing_tomb.get("event_id"),
+                    "source_sha256": existing_tomb.get("source_sha256"),
+                    "coverage_state": existing_tomb.get("coverage_state"),
+                    "requirement_count_known": existing_tomb.get("requirement_count_known"),
+                    "history_lost_requirements": existing_tomb.get("history_lost_requirements"),
+                    "tombstone": existing_tomb,
+                },
+            )
+        return _refuse(
+            "SOURCE_ALREADY_TERMINAL",
+            f"{receipt_id} already carries a terminal tombstone; SOURCE_WORK_LOST never rewrites it",
+            receipt=receipt_id,
+        )
+
+    if receipt_id not in (index.get("active") or {}):
+        return _refuse("TICKET_NOT_FOUND", f"no active receipt {receipt_id}", receipt=receipt_id)
+
+    active_meta_rel = f".saipen/intake/active/{receipt_id}.meta.json"
+    try:
+        raw_meta_bytes = intake._read_owned_file(
+            root, active_meta_rel, kind="source metadata", max_bytes=intake._META_MAX
+        )
+        meta = json.loads(raw_meta_bytes.decode("utf-8-sig"))
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        return _refuse("SOURCE_CORRUPTION", f"{receipt_id} metadata unreadable: {exc}", receipt=receipt_id)
+    if not isinstance(meta, dict):
+        return _refuse("SOURCE_CORRUPTION", f"{receipt_id} metadata is not an object", receipt=receipt_id)
+
+    linked_work = str(meta.get("linked_work") or "").strip().upper()
+    if linked_work != work_id:
+        return _refuse(
+            "WORK_LINK_MISMATCH",
+            f"{receipt_id} is linked to {linked_work or 'none'}, not {work_id}",
+            receipt=receipt_id,
+        )
+
+    tickets = board.get("tickets") or {}
+    if work_id in tickets:
+        return _refuse(
+            "WORK_ROW_PRESENT",
+            f"{work_id} is still present on BOARD.md; accept-work-loss applies only to provably lost Work rows",
+            receipt=receipt_id,
+        )
+
+    pruned_map = board_scrub.pruned_rows(root, [work_id])
+    if work_id in pruned_map:
+        return _refuse(
+            "WORK_ROW_RECOVERABLE",
+            f"{work_id} has scrub recovery evidence ({pruned_map[work_id][1]}); run `saipen source recover --confirm` instead of accept-work-loss",
+            receipt=receipt_id,
+            canonical_next_command="saipen source recover --confirm",
+        )
+
+    source_sha256 = str(meta.get("source_sha256") or "")
+    if not re.fullmatch(r"[0-9a-f]{64}", source_sha256):
+        return _refuse("SOURCE_CORRUPTION", f"{receipt_id} has invalid source_sha256", receipt=receipt_id)
+    original_meta_sha256 = hashlib.sha256(raw_meta_bytes).hexdigest()
+
+    active_body_rel = f".saipen/intake/active/{receipt_id}.md"
+    try:
+        raw_body_bytes = intake._read_owned_file(
+            root, active_body_rel, kind="source body", max_bytes=intake._BODY_MAX
+        )
+    except FileNotFoundError:
+        return _refuse(
+            "SOURCE_BODY_MISSING",
+            f"{receipt_id} body is missing at {active_body_rel}; use `saipen source mark-body-lost` instead",
+            receipt=receipt_id,
+        )
+    except (OSError, ValueError) as exc:
+        return _refuse("SOURCE_CORRUPTION", f"{receipt_id} body unreadable: {exc}", receipt=receipt_id)
+    if hashlib.sha256(raw_body_bytes).hexdigest() != source_sha256:
+        return _refuse(
+            "SOURCE_CORRUPTION",
+            f"{receipt_id} body sha256 does not match recorded source_sha256",
+            receipt=receipt_id,
+        )
+
+    def _resolve_auth(auth_rcpt: str | None, auth_fp: str | None, purpose: str) -> tuple[dict[str, str] | None, Result | None]:
+        if auth_rcpt:
+            if auth_rcpt == receipt_id:
+                return None, _refuse(
+                    "AUTHORITY_REQUIRED",
+                    f"{receipt_id} cannot authorize its own {purpose}",
+                    receipt=receipt_id,
+                )
+            prob = _hr._authority_problem(root, auth_rcpt)
+            if prob:
+                return None, _refuse("AUTHORITY_REQUIRED", prob, receipt=receipt_id)
+            auth_entry = (index.get("active") or {}).get(auth_rcpt) or (index.get("tombstones") or {}).get(auth_rcpt) or {}
+            auth_sha = str(auth_entry.get("source_sha256") or "")
+            if not re.fullmatch(r"[0-9a-f]{64}", auth_sha):
+                return None, _refuse(
+                    "AUTHORITY_REQUIRED",
+                    f"authority receipt {auth_rcpt} lacks a valid source_sha256 digest",
+                    receipt=receipt_id,
+                )
+            return {"kind": "receipt", "ref": auth_rcpt, "sha256": auth_sha}, None
+        if auth_fp:
+            prob, basename, file_sha = _hr._authority_file_proof(auth_fp)
+            if prob or not basename or not file_sha:
+                return None, _refuse("AUTHORITY_REQUIRED", prob or "invalid authority file", receipt=receipt_id)
+            return {"kind": "file", "ref": basename, "sha256": file_sha}, None
+        return None, None
+
+    auth_binding, auth_err = _resolve_auth(authority, authority_file, "work-loss acceptance")
+    if auth_err is not None:
+        return auth_err
+    if auth_binding is None:
+        return _refuse(
+            "AUTHORITY_REQUIRED",
+            f"accepting work loss for {receipt_id} ({work_id}) requires --authority SRC-### or --authority-file <path>",
+            receipt=receipt_id,
+        )
+
+    cov_auth_binding: dict[str, str] | None = None
+    if coverage_unrecoverable:
+        cov_auth_binding, cov_auth_err = _resolve_auth(
+            coverage_loss_authority, coverage_loss_authority_file, "unrecoverable-coverage recovery"
+        )
+        if cov_auth_err is not None:
+            return cov_auth_err
+        if cov_auth_binding is None:
+            return _refuse(
+                "AUTHORITY_REQUIRED",
+                f"--coverage-unrecoverable for {receipt_id} requires separate --coverage-loss-authority SRC-### or --coverage-loss-authority-file <path>",
+                receipt=receipt_id,
+            )
+        if not coverage_loss_evidence:
+            return _refuse(
+                "VALIDATION_FAILED",
+                f"--coverage-unrecoverable for {receipt_id} requires non-empty --coverage-loss-evidence",
+                receipt=receipt_id,
+            )
+
+    try:
+        seat = _seat_agent(state, docs["board"].text_norm, agent)
+    except OwnershipSplitError as exc:
+        return _refuse(
+            "VALIDATION_FAILED",
+            f"SOURCE_WORK_LOST refuses a corrupt ownership snapshot: {exc}",
+            receipt=receipt_id,
+        )
+
+    # Validate active contract, revisions, and coverage strictly fail-closed before planning any mutation.
+    loaded_ev = intake.load_active_evidence_for_loss(
+        root,
+        receipt_id,
+        meta,
+        require_coverage=not coverage_unrecoverable,
+        require_contract=not coverage_unrecoverable,
+    )
+    if not loaded_ev.get("ok"):
+        return _refuse(
+            str(loaded_ev.get("code") or "SOURCE_CORRUPTION"),
+            str(loaded_ev.get("detail") or f"{receipt_id} active evidence invalid"),
+            receipt=receipt_id,
+        )
+    if coverage_unrecoverable and loaded_ev["coverage_doc"] is not None:
+        return _refuse(
+            "VALIDATION_FAILED",
+            f"{receipt_id} active coverage exists at {loaded_ev['coverage_rel']}; do not pass --coverage-unrecoverable when coverage is present",
+            receipt=receipt_id,
+        )
+
+    op_id = "source-work-lost-" + uuid4_hex()
+    next_event_id = f"E-{(log_tail or 0) + 1}"
+
+    coverage_state = str(loaded_ev["coverage_state"])
+    requirement_count_known = coverage_state in (
+        intake.COVERAGE_STATE_PRESENT,
+        intake.COVERAGE_STATE_EMPTY,
+    )
+    req_records: list[dict] = []
+    history_lost_count: int | None = 0 if requirement_count_known else None
+    extra_targets: list[TargetPlan] = []
+
+    archive_cov_rel: str | None = None
+    archived_cov_sha: str | None = None
+    archive_orig_cov_rel: str | None = None
+    orig_cov_sha: str | None = None
+    archive_con_rel: str | None = None
+    archived_con_sha: str | None = None
+    archived_revs_meta: list[dict] = []
+
+    if loaded_ev["coverage_doc"] is not None:
+        cov_rel = loaded_ev["coverage_rel"]
+        cov_raw = loaded_ev["coverage_raw"]
+        cov_doc = json.loads(json.dumps(loaded_ev["coverage_doc"]))
+        reqs = cov_doc.get("requirements") or {}
+        hl_total = 0
+        for rid, entry in sorted(reqs.items()):
+            prior_disp = str(entry["disposition"]).upper()
+            was_open = prior_disp not in intake.TERMINAL_DISPOSITIONS
+            if was_open:
+                entry["disposition"] = intake.HISTORY_LOST_DISPOSITION
+                entry["prior_disposition"] = prior_disp
+                entry["non_terminal_reason"] = intake.WORK_LOST_STATUS
+                entry["terminal_class"] = "non_pass_accepted_loss"
+                entry["evidence"] = next_event_id
+                hl_total += 1
+            req_records.append(
+                {
+                    "rid": rid,
+                    "text": str(entry["text"]),
+                    "disposition": str(entry["disposition"]),
+                    "prior_disposition": prior_disp,
+                    "was_open": was_open,
+                    "terminal_class": "non_pass_accepted_loss" if was_open else "prior_terminal",
+                }
+            )
+        history_lost_count = hl_total
+        archived_cov_bytes = intake._json_bytes(cov_doc)
+        archive_cov_rel = f"{intake.WORK_LOST_DIR}/{receipt_id}.coverage.json"
+        archived_cov_sha = hashlib.sha256(archived_cov_bytes).hexdigest()
+        archive_orig_cov_rel = f"{intake.WORK_LOST_DIR}/{receipt_id}.coverage.original.json"
+        orig_cov_sha = hashlib.sha256(cov_raw).hexdigest()
+
+        cold_cov_before = hash_bytes((root / archive_cov_rel).read_bytes()) if (root / archive_cov_rel).is_file() else ""
+        orig_cov_before = hash_bytes((root / archive_orig_cov_rel).read_bytes()) if (root / archive_orig_cov_rel).is_file() else ""
+        extra_targets.append(
+            TargetPlan(archive_cov_rel, "generic", archived_cov_bytes, cold_cov_before, hash_bytes(archived_cov_bytes))
+        )
+        extra_targets.append(
+            TargetPlan(archive_orig_cov_rel, "generic", cov_raw, orig_cov_before, hash_bytes(cov_raw))
+        )
+        extra_targets.append(
+            TargetPlan(cov_rel, "generic", b"", hash_bytes(cov_raw), "", action="delete_file")
+        )
+    elif loaded_ev["contract_doc"] is not None:
+        # Coverage genuinely unrecoverable, but contract clauses are preserved honestly as
+        # non-PASS accepted-loss with unknown prior disposition (never conflated with 0).
+        for rid, clause in sorted((loaded_ev["contract_doc"].get("clauses") or {}).items()):
+            req_records.append(
+                {
+                    "rid": rid,
+                    "text": str(clause["text"]),
+                    "disposition": intake.HISTORY_LOST_DISPOSITION,
+                    "prior_disposition": "UNKNOWN_COVERAGE_LOST",
+                    "was_open": True,
+                    "terminal_class": "non_pass_coverage_unrecoverable",
+                }
+            )
+
+    if loaded_ev["contract_doc"] is not None:
+        con_rel = loaded_ev["contract_rel"]
+        con_raw = loaded_ev["contract_raw"]
+        archive_con_rel = f"{intake.WORK_LOST_DIR}/{receipt_id}.contract.json"
+        archived_con_sha = hashlib.sha256(con_raw).hexdigest()
+        cold_con_before = hash_bytes((root / archive_con_rel).read_bytes()) if (root / archive_con_rel).is_file() else ""
+        extra_targets.append(
+            TargetPlan(archive_con_rel, "generic", con_raw, cold_con_before, hash_bytes(con_raw))
+        )
+        extra_targets.append(
+            TargetPlan(con_rel, "generic", b"", hash_bytes(con_raw), "", action="delete_file")
+        )
+    for rev_num, rev_rel, rev_name, rev_raw in loaded_ev["revisions"]:
+        cold_rev_rel = f"{intake.WORK_LOST_DIR}/{rev_name}"
+        cold_rev_before = hash_bytes((root / cold_rev_rel).read_bytes()) if (root / cold_rev_rel).is_file() else ""
+        archived_revs_meta.append(
+            {"revision": rev_num, "ref": cold_rev_rel, "sha256": hashlib.sha256(rev_raw).hexdigest()}
+        )
+        extra_targets.append(
+            TargetPlan(cold_rev_rel, "generic", rev_raw, cold_rev_before, hash_bytes(rev_raw))
+        )
+        extra_targets.append(
+            TargetPlan(rev_rel, "generic", b"", hash_bytes(rev_raw), "", action="delete_file")
+        )
+
+    hl_label = "unknown" if history_lost_count is None else str(history_lost_count)
+    cov_auth_clause = (
+        f"; coverage_state={coverage_state}; "
+        f"coverage_loss_authority {cov_auth_binding['kind']}:{cov_auth_binding['ref']} sha256:{cov_auth_binding['sha256']}"
+        if cov_auth_binding is not None
+        else f"; coverage_state={coverage_state}"
+    )
+    event, line = _producer_event(
+        docs,
+        log_tail,
+        "DEC",
+        _actor_provenance(
+            state,
+            agent,
+            f"SOURCE_WORK_LOST {receipt_id} -- lost_work {work_id}; "
+            f"source_sha256 {source_sha256}; "
+            f"authority {auth_binding['kind']}:{auth_binding['ref']} sha256:{auth_binding['sha256']}; "
+            f"requirements_marked_history_lost={hl_label}{cov_auth_clause}; "
+            f"non-PASS accepted loss, receipt archived verbatim, no Work row fabricated"
+            + (f"; note: {note}" if note else ""),
+        ),
+        ticket=None,
+        agent=agent,
+        now=now,
+        op_id=op_id,
+    )
+    new_log = docs["log"].text_norm.rstrip("\n") + "\n" + line + "\n"
+    event_id = f"E-{event}"
+
+    archive_body_rel = f"{intake.WORK_LOST_DIR}/{receipt_id}.md"
+    archive_meta_rel = f"{intake.WORK_LOST_DIR}/{receipt_id}.meta.json"
+    archived_meta = json.loads(json.dumps(meta))
+    archived_meta["status"] = intake.WORK_LOST_STATUS
+    archived_meta["storage_status"] = "WORK_LOST"
+    work_loss_meta: dict[str, object] = {
+        "lost_work": work_id,
+        "authority": auth_binding,
+        "recorded_at": utc,
+        "recorded_by": agent,
+        "event_id": event_id,
+        "original_meta_sha256": original_meta_sha256,
+        "coverage_state": coverage_state,
+        "note": note or None,
+    }
+    if cov_auth_binding is not None:
+        work_loss_meta["coverage_loss_authority"] = cov_auth_binding
+        work_loss_meta["coverage_loss_evidence"] = coverage_loss_evidence
+    archived_meta["work_loss"] = work_loss_meta
+    archived_meta_bytes = intake._json_bytes(archived_meta)
+    archived_meta_sha256 = hashlib.sha256(archived_meta_bytes).hexdigest()
+
+    tombstone: dict[str, object] = {
+        "schema_version": intake.SCHEMA_VERSION,
+        "receipt_id": receipt_id,
+        "status": intake.WORK_LOST_STATUS,
+        "source_sha256": source_sha256,
+        "original_meta_sha256": original_meta_sha256,
+        "archived_meta_sha256": archived_meta_sha256,
+        "lost_work": work_id,
+        "authority": auth_binding,
+        "recorded_at": utc,
+        "recorded_by": agent,
+        "event_id": event_id,
+        "archive_ref": archive_body_rel,
+        "archive_meta_ref": archive_meta_rel,
+        "archive_coverage_ref": archive_cov_rel,
+        "archived_coverage_sha256": archived_cov_sha,
+        "archive_original_coverage_ref": archive_orig_cov_rel,
+        "original_coverage_sha256": orig_cov_sha,
+        "archive_contract_ref": archive_con_rel,
+        "archived_contract_sha256": archived_con_sha,
+        "archived_revisions": archived_revs_meta,
+        "coverage_state": coverage_state,
+        "requirement_count_known": requirement_count_known,
+        "requirements": req_records,
+        "history_lost_requirements": history_lost_count,
+        "accepted_loss": True,
+    }
+    if cov_auth_binding is not None:
+        tombstone["coverage_loss_authority"] = cov_auth_binding
+        tombstone["coverage_loss_evidence"] = coverage_loss_evidence
+    tomb_rel = f".saipen/intake/tombstones/{receipt_id}.json"
+    tomb_bytes = intake._json_bytes(tombstone)
+
+    new_index = json.loads(json.dumps(index))
+    new_index.setdefault("active", {}).pop(receipt_id, None)
+    new_index.setdefault("tombstones", {})[receipt_id] = tombstone
+    index_rel = ".saipen/intake/index.json"
+    index_before = hash_bytes((root / index_rel).read_bytes()) if (root / index_rel).is_file() else ""
+    index_bytes = intake._json_bytes(new_index)
+
+    archive_body_before = hash_bytes((root / archive_body_rel).read_bytes()) if (root / archive_body_rel).is_file() else ""
+    archive_meta_before = hash_bytes((root / archive_meta_rel).read_bytes()) if (root / archive_meta_rel).is_file() else ""
+    tomb_before = hash_bytes((root / tomb_rel).read_bytes()) if (root / tomb_rel).is_file() else ""
+
+    source_targets = [
+        TargetPlan(archive_body_rel, "generic", raw_body_bytes, archive_body_before, hash_bytes(raw_body_bytes)),
+        TargetPlan(archive_meta_rel, "generic", archived_meta_bytes, archive_meta_before, hash_bytes(archived_meta_bytes)),
+        TargetPlan(tomb_rel, "generic", tomb_bytes, tomb_before, hash_bytes(tomb_bytes)),
+        TargetPlan(index_rel, "generic", index_bytes, index_before, hash_bytes(index_bytes)),
+        TargetPlan(active_body_rel, "generic", b"", hash_bytes(raw_body_bytes), "", action="delete_file"),
+        TargetPlan(active_meta_rel, "generic", b"", hash_bytes(raw_meta_bytes), "", action="delete_file"),
+        *extra_targets,
+    ]
+
+    new_state = patch_state(
+        docs["state"].text_norm,
+        {"last_event": event, "updated": utc, "agent": seat},
+    )
+    errors = validate_texts(
+        new_state,
+        docs["board"].text_norm,
+        new_log,
+        current_agent=agent,
+        sealed_events=docs["_history"],
+    )
+    if errors:
+        return _refuse(
+            "VALIDATION_FAILED",
+            "proposed SOURCE_WORK_LOST fails fast validation: " + "; ".join(errors[:5]),
+            receipt=receipt_id,
+        )
+
+    targets = [
+        *_log_targets(docs, new_log),
+        *source_targets,
+        _target(docs["state"], ".saipen/STATE.md", "state", new_state),
+    ]
+    expected_payload: dict[str, object] = {
+        "ok": True,
+        "code": intake.WORK_LOST_STATUS,
+        "receipt": receipt_id,
+        "lost_work": work_id,
+        "status": intake.WORK_LOST_STATUS,
+        "source_sha256": source_sha256,
+        "original_meta_sha256": original_meta_sha256,
+        "archived_meta_sha256": archived_meta_sha256,
+        "authority": auth_binding,
+        "event_id": event_id,
+        "archive_ref": archive_body_rel,
+        "archive_meta_ref": archive_meta_rel,
+        "archive_coverage_ref": archive_cov_rel,
+        "archived_coverage_sha256": archived_cov_sha,
+        "archive_original_coverage_ref": archive_orig_cov_rel,
+        "original_coverage_sha256": orig_cov_sha,
+        "archive_contract_ref": archive_con_rel,
+        "archived_contract_sha256": archived_con_sha,
+        "archived_revisions": archived_revs_meta,
+        "coverage_state": coverage_state,
+        "requirement_count_known": requirement_count_known,
+        "requirements": req_records,
+        "history_lost_requirements": history_lost_count,
+        "accepted_loss": True,
+    }
+    if cov_auth_binding is not None:
+        expected_payload["coverage_loss_authority"] = cov_auth_binding
+        expected_payload["coverage_loss_evidence"] = coverage_loss_evidence
+    return build_plan(
+        "source_accept_work_loss",
+        agent,
+        _identity(root),
+        {
+            "operation": "source_accept_work_loss",
+            "receipt": receipt_id,
+            "lost_work": work_id,
+            "authority": auth_binding,
+            "coverage_state": coverage_state,
+        },
+        _docs_preconditions(docs, "state", "log"),
+        targets,
+        expected_payload,
+        op_id=op_id,
+    )
+
+
+@_state_guard
+def accept_source_work_loss(
+    project_root: Path | str,
+    receipt_id: str,
+    work_id: str,
+    agent: str,
+    *,
+    authority: str | None = None,
+    authority_file: str | None = None,
+    note: str = "",
+    coverage_unrecoverable: bool = False,
+    coverage_loss_authority: str | None = None,
+    coverage_loss_authority_file: str | None = None,
+    coverage_loss_evidence: str = "",
+    dry_run: bool = False,
+) -> Result:
+    """Record authority-witnessed work-row loss as immutable SOURCE_WORK_LOST (F1)."""
+    root = Path(project_root)
+    now, utc = _now(), _utc_iso()
+    plan = _plan_accept_source_work_loss(
+        root,
+        receipt_id,
+        work_id,
+        agent,
+        authority=authority,
+        authority_file=authority_file,
+        note=note,
+        coverage_unrecoverable=coverage_unrecoverable,
+        coverage_loss_authority=coverage_loss_authority,
+        coverage_loss_authority_file=coverage_loss_authority_file,
+        coverage_loss_evidence=coverage_loss_evidence,
+        now=now,
+        utc=utc,
+    )
+    if isinstance(plan, Result):
+        return plan
+    if dry_run:
+        return _render_plan(plan)
+    return apply_plan(root, plan)
+
+
+def _plan_decompose_closed_source(
+    root: Path,
+    receipt_id: str,
+    agent: str,
+    *,
+    clauses: list[dict],
+    successor_work: str | None,
+    now: str,
+    utc: str,
+) -> OperationPlan | Result:
+    """Decompose a CLOSED/ARCHIVED source receipt into an active successor carrier (T-2327).
+
+    Leaves the closed receipt's archived body, metadata, contract, coverage,
+    revisions and tombstone byte-for-byte immutable while creating or binding
+    an active successor receipt + open Work carrying both verified and
+    unresolved clauses without fabricating evidence.
+    """
+    import hashlib
+    import json
+    from . import intake
+    from .board import set_ticket_field
+
+    receipt_id = str(receipt_id or "").strip().upper()
+    successor_work = str(successor_work or "").strip().upper() or None
+    if not intake._valid_receipt_id(receipt_id):
+        return _refuse("INVALID_ID", f"source {receipt_id!r}", receipt=receipt_id)
+    if not isinstance(clauses, list) or not clauses:
+        return _refuse(
+            "VALIDATION_FAILED",
+            "post-closure decomposition requires a non-empty list of clauses",
+            receipt=receipt_id,
+        )
+
+    docs, state, board, log_tail = _read(root)
+    if board["errors"]:
+        return _refuse(
+            "VALIDATION_FAILED",
+            "BOARD parse error(s): " + "; ".join(board["errors"][:3]),
+            receipt=receipt_id,
+        )
+    index = intake._read_index(root)
+    tomb = (index.get("tombstones") or {}).get(receipt_id)
+    if tomb is None or tomb.get("status") != intake.CLOSED_STATUS:
+        return _refuse(
+            "SOURCE_NOT_CLOSED",
+            f"{receipt_id} is not a CLOSED archived receipt (use `saipen source req` before closure)",
+            receipt=receipt_id,
+        )
+    try:
+        _closed_meta, closed_contract, _closed_cov, _closed_summary = intake._closed_archive_bundle(
+            root, receipt_id, tomb, allow_active_fallback=False
+        )
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        return _refuse(
+            "SOURCE_CORRUPTION",
+            f"closed receipt {receipt_id} archive bundle is invalid: {exc}",
+            receipt=receipt_id,
+        )
+
+    historical_digests = {
+        "origin_receipt": receipt_id,
+        "origin_source_sha256": str(tomb.get("source_sha256") or ""),
+        "origin_meta_sha256": hashlib.sha256(
+            (root / f".saipen/archive/source/{receipt_id}.meta.json").read_bytes()
+        ).hexdigest(),
+        "origin_contract_sha256": hashlib.sha256(
+            (root / f".saipen/archive/source/{receipt_id}.contract.json").read_bytes()
+        ).hexdigest(),
+        "origin_coverage_sha256": hashlib.sha256(
+            (root / f".saipen/archive/source/{receipt_id}.coverage.json").read_bytes()
+        ).hexdigest(),
+        "origin_revision": int(closed_contract.get("interpretation_revision", 0)),
+    }
+
+    normalized_clauses: list[dict] = []
+    seen_origin_refs: set[str] = set()
+    for idx_i, raw in enumerate(clauses, 1):
+        if not isinstance(raw, dict):
+            return _refuse(
+                "VALIDATION_FAILED",
+                f"clause #{idx_i} must be an object",
+                receipt=receipt_id,
+            )
+        text = str(raw.get("text") or "").strip()
+        if not text:
+            return _refuse(
+                "VALIDATION_FAILED",
+                f"clause #{idx_i} requires non-empty text",
+                receipt=receipt_id,
+            )
+        clause_class = str(raw.get("class") or "requirement").strip()
+        if clause_class not in intake.CLAUSE_CLASSES:
+            return _refuse(
+                "VALIDATION_FAILED",
+                f"clause #{idx_i} has invalid class {clause_class!r}",
+                receipt=receipt_id,
+            )
+        disposition = str(raw.get("disposition") or "UNKNOWN").strip().upper()
+        if disposition not in intake.ALL_DISPOSITIONS:
+            return _refuse(
+                "VALIDATION_FAILED",
+                f"clause #{idx_i} has invalid disposition {disposition!r}",
+                receipt=receipt_id,
+            )
+        ev_val = raw.get("evidence")
+        ev_str = str(ev_val).strip() if ev_val is not None and str(ev_val).strip() else None
+        ver_val = raw.get("verification")
+        ver_str = str(ver_val).strip() if ver_val is not None and str(ver_val).strip() else None
+        # Anti-fabrication gate: never mark a clause IMPLEMENTED or VERIFIED
+        # without both executed evidence and verification.
+        if disposition in ("IMPLEMENTED", "VERIFIED") and (not ev_str or not ver_str):
+            return _refuse(
+                "VALIDATION_FAILED",
+                f"clause #{idx_i} cannot be marked {disposition} without executed evidence and verification",
+                receipt=receipt_id,
+            )
+        origin_ref = str(raw.get("origin_clause") or raw.get("rid") or f"{receipt_id}:R{idx_i:03d}").strip()
+        if origin_ref in seen_origin_refs:
+            return _refuse(
+                "VALIDATION_FAILED",
+                f"duplicate clause reference {origin_ref!r}",
+                receipt=receipt_id,
+            )
+        seen_origin_refs.add(origin_ref)
+        normalized_clauses.append(
+            {
+                "origin_clause": origin_ref,
+                "class": clause_class,
+                "text": text,
+                "actionable": clause_class in intake.ACTIONABLE_CLASSES,
+                "disposition": disposition,
+                "evidence": ev_str,
+                "verification": ver_str,
+            }
+        )
+
+    # Canonical deterministic body (content-addressed idempotency).
+    body_lines = [
+        f"# Post-Closure Requirement Decomposition of {receipt_id}",
+        "",
+        f"origin_receipt: {historical_digests['origin_receipt']}",
+        f"origin_source_sha256: {historical_digests['origin_source_sha256']}",
+        f"origin_meta_sha256: {historical_digests['origin_meta_sha256']}",
+        f"origin_contract_sha256: {historical_digests['origin_contract_sha256']}",
+        f"origin_coverage_sha256: {historical_digests['origin_coverage_sha256']}",
+        f"origin_revision: {historical_digests['origin_revision']}",
+        "",
+        "## Decomposed Clauses",
+    ]
+    for idx_i, item in enumerate(normalized_clauses, 1):
+        body_lines.append(
+            f"{idx_i}. [{item['origin_clause']}] ({item['class']}) {item['text']}"
+        )
+    body_text = "\n".join(body_lines) + "\n"
+    body_bytes = body_text.encode("utf-8")
+    successor_sha256 = hashlib.sha256(body_bytes).hexdigest()
+
+    # Idempotent replay: if a successor receipt with this exact decomposition
+    # digest already exists, return ALREADY_DECOMPOSED with zero writes.
+    for group_name in ("active", "tombstones"):
+        for cand_id, cand_entry in (index.get(group_name) or {}).items():
+            if isinstance(cand_entry, dict) and cand_entry.get("source_sha256") == successor_sha256:
+                return Result(
+                    ok=True,
+                    code="ALREADY_DECOMPOSED",
+                    message=f"{receipt_id} is already decomposed into successor {cand_id}",
+                    data={
+                        "origin_receipt": receipt_id,
+                        "successor_receipt": cand_id,
+                        "successor_work": cand_entry.get("linked_work"),
+                        "source_sha256": successor_sha256,
+                        "historical_digests": historical_digests,
+                    },
+                )
+
+    try:
+        seat = _seat_agent(state, docs["board"].text_norm, agent)
+    except OwnershipSplitError as exc:
+        return _refuse(
+            "VALIDATION_FAILED",
+            f"post-closure decomposition refuses a corrupt ownership snapshot: {exc}",
+            receipt=receipt_id,
+        )
+
+    new_index = json.loads(json.dumps(index))
+    new_receipt_id = intake._next_receipt_id(root, new_index)
+
+    # Bind to an existing open Work or allocate a fresh TODO successor Work.
+    new_board = docs["board"].text_norm
+    if successor_work:
+        ticket_obj = board["tickets"].get(successor_work)
+        if ticket_obj is None:
+            return _refuse(
+                "TICKET_NOT_FOUND",
+                f"successor work {successor_work} is not on BOARD.md",
+                receipt=receipt_id,
+                ticket=successor_work,
+            )
+        if ticket_obj.get("section") == "## DONE":
+            return _refuse(
+                "VALIDATION_FAILED",
+                f"successor work {successor_work} is already DONE; bind an open Work or omit --work to allocate one",
+                receipt=receipt_id,
+                ticket=successor_work,
+            )
+        target_work = successor_work
+        raw_line = ticket_obj.get("raw") or next(
+            (
+                ln
+                for ln in new_board.splitlines()
+                if re.match(rf"^- \[[ x/]\] {re.escape(successor_work)}\b", ln)
+            ),
+            "",
+        )
+        if not raw_line:
+            return _refuse(
+                "TICKET_NOT_FOUND",
+                f"successor work {successor_work} line missing from BOARD.md",
+                receipt=receipt_id,
+                ticket=successor_work,
+            )
+        existing_links = [
+            v.strip()
+            for v in str(ticket_obj.get("fields", {}).get("source_receipts") or "").split(",")
+            if v.strip()
+        ]
+        if new_receipt_id not in existing_links:
+            existing_links.append(new_receipt_id)
+        updated_line = set_ticket_field(raw_line, "source_receipts", ", ".join(existing_links))
+        new_board = new_board.replace(raw_line, updated_line, 1)
+    else:
+        tid = next_ticket_id(
+            docs["board"].text_norm,
+            docs["_history"].text,
+            history_max_ticket_id=getattr(docs["_history"], "max_ticket_id", None),
+        )
+        target_work = f"T-{tid}"
+        open_refs = [
+            c["origin_clause"] for c in normalized_clauses if c["disposition"] not in intake.TERMINAL_DISPOSITIONS
+        ]
+        summary_desc = (
+            f"Successor obligations decomposed from closed {receipt_id} "
+            f"({len(open_refs)} open / {len(normalized_clauses)} total)"
+        )
+        verify_desc = (
+            f"Every unresolved clause of {new_receipt_id} (from {receipt_id}) is independently "
+            "verified with executed evidence"
+        )
+        todo_line = (
+            f"- [ ] {target_work} [P1] {escape_ticket_description(summary_desc)}"
+            f" | verify: {escape_ticket_description(verify_desc)}"
+            f" | source_receipts: {new_receipt_id}"
+        )
+        new_board = _insert_todo(new_board, todo_line)
+
+    # Build successor active receipt + contract + r001 + coverage.
+    redaction, source_authority = intake._exact_authority_record(successor_sha256)
+    clause_map: dict[str, str] = {}
+    contract_clauses: dict[str, dict] = {}
+    coverage_reqs: dict[str, dict] = {}
+    for idx_i, item in enumerate(normalized_clauses, 1):
+        new_rid = f"{new_receipt_id}:R{idx_i:03d}"
+        clause_map[new_rid] = item["origin_clause"]
+        contract_clauses[new_rid] = {
+            "class": item["class"],
+            "text": item["text"],
+            "actionable": item["actionable"],
+        }
+        coverage_reqs[new_rid] = {
+            "class": item["class"],
+            "text": item["text"],
+            "actionable": item["actionable"],
+            "disposition": item["disposition"],
+            "work": target_work,
+            "evidence": item["evidence"],
+            "verification": item["verification"],
+        }
+
+    successor_meta = {
+        "schema_version": intake.SCHEMA_VERSION,
+        "receipt_id": new_receipt_id,
+        "source_kind": "user_instruction",
+        "received_at": utc,
+        "source_sha256": successor_sha256,
+        "linked_work": target_work,
+        "status": intake.ACTIVE_STATUS,
+        "amends": receipt_id,
+        "sensitive": False,
+        "redaction": redaction,
+        "source_authority": source_authority,
+        "transport": {
+            "source_encoding": "utf-8",
+            "newline_normalization": "none",
+            "transport_transform": "none",
+        },
+        "decomposed_from": {
+            **historical_digests,
+            "decomposed_at": utc,
+            "clause_map": clause_map,
+        },
+    }
+    successor_contract = {
+        "schema_version": intake.SCHEMA_VERSION,
+        "derived_from": new_receipt_id,
+        "source_sha256": successor_sha256,
+        "derived_at": utc,
+        "interpretation_revision": 1,
+        "clauses": contract_clauses,
+    }
+    successor_coverage = {
+        "schema_version": intake.SCHEMA_VERSION,
+        "receipt_id": new_receipt_id,
+        "requirements": coverage_reqs,
+    }
+    new_index.setdefault("active", {})[new_receipt_id] = {
+        "source_sha256": successor_sha256,
+        "linked_work": target_work,
+        "status": intake.ACTIVE_STATUS,
+        "received_at": utc,
+    }
+
+    op_id = "source-decompose-" + uuid4_hex()
+    open_count = sum(1 for c in normalized_clauses if c["disposition"] not in intake.TERMINAL_DISPOSITIONS)
+    event, line = _producer_event(
+        docs,
+        log_tail,
+        "DEC",
+        _actor_provenance(
+            state,
+            agent,
+            f"DECOMPOSE-CLOSED {receipt_id} -> {new_receipt_id} (work {target_work}; "
+            f"{len(normalized_clauses)} clauses, {open_count} open; "
+            f"origin_source_sha256 {historical_digests['origin_source_sha256']}; "
+            f"closed archive preserved immutable)",
+        ),
+        ticket=target_work,
+        agent=agent,
+        now=now,
+        op_id=op_id,
+    )
+    new_log = docs["log"].text_norm.rstrip("\n") + "\n" + line + "\n"
+    new_state = patch_state(
+        docs["state"].text_norm,
+        {"last_event": event, "updated": utc, "agent": seat},
+    )
+    errors = validate_texts(
+        new_state,
+        new_board,
+        new_log,
+        current_agent=agent,
+        sealed_events=docs["_history"],
+    )
+    if errors:
+        return _refuse(
+            "VALIDATION_FAILED",
+            "proposed post-closure decomposition fails fast validation: " + "; ".join(errors[:5]),
+            receipt=receipt_id,
+        )
+
+    body_rel = f".saipen/intake/active/{new_receipt_id}.md"
+    meta_rel = f".saipen/intake/active/{new_receipt_id}.meta.json"
+    con_rel = f".saipen/intake/contracts/{new_receipt_id}.json"
+    rev_rel = f".saipen/intake/contracts/{new_receipt_id}.r001.json"
+    cov_rel = f".saipen/intake/coverage/{new_receipt_id}.json"
+    index_rel = ".saipen/intake/index.json"
+
+    meta_bytes = intake._json_bytes(successor_meta)
+    con_bytes = intake._json_bytes(successor_contract)
+    cov_bytes = intake._json_bytes(successor_coverage)
+    index_bytes = intake._json_bytes(new_index)
+    index_before = hash_bytes((root / index_rel).read_bytes()) if (root / index_rel).is_file() else ""
+
+    source_targets = [
+        TargetPlan(body_rel, "generic", body_bytes, "", hash_bytes(body_bytes)),
+        TargetPlan(meta_rel, "generic", meta_bytes, "", hash_bytes(meta_bytes)),
+        TargetPlan(con_rel, "generic", con_bytes, "", hash_bytes(con_bytes)),
+        TargetPlan(rev_rel, "generic", con_bytes, "", hash_bytes(con_bytes)),
+        TargetPlan(cov_rel, "generic", cov_bytes, "", hash_bytes(cov_bytes)),
+        TargetPlan(index_rel, "generic", index_bytes, index_before, hash_bytes(index_bytes)),
+    ]
+    targets = [
+        *_log_targets(docs, new_log),
+        _target(docs["board"], ".saipen/BOARD.md", "board", new_board),
+        *source_targets,
+        _target(docs["state"], ".saipen/STATE.md", "state", new_state),
+    ]
+    return build_plan(
+        "source_decompose_closed",
+        agent,
+        _identity(root),
+        {
+            "operation": "source_decompose_closed",
+            "origin_receipt": receipt_id,
+            "successor_receipt": new_receipt_id,
+            "successor_work": target_work,
+        },
+        _docs_preconditions(docs, "state", "board", "log"),
+        targets,
+        {
+            "ok": True,
+            "code": "SOURCE_DECOMPOSED",
+            "origin_receipt": receipt_id,
+            "successor_receipt": new_receipt_id,
+            "successor_work": target_work,
+            "source_sha256": successor_sha256,
+            "clauses": len(normalized_clauses),
+            "open_clauses": open_count,
+            "historical_digests": historical_digests,
+            "clause_map": clause_map,
+            "event_id": f"E-{event}",
+        },
+        op_id=op_id,
+    )
+
+
+@_state_guard
+def decompose_closed_source(
+    project_root: Path | str,
+    receipt_id: str,
+    agent: str,
+    *,
+    clauses: list[dict],
+    successor_work: str | None = None,
+    dry_run: bool = False,
+) -> Result:
+    """Decompose a CLOSED source receipt into an active successor carrier (T-2327)."""
+    root = Path(project_root)
+    now, utc = _now(), _utc_iso()
+    plan = _plan_decompose_closed_source(
+        root,
+        receipt_id,
+        agent,
+        clauses=clauses,
+        successor_work=successor_work,
+        now=now,
+        utc=utc,
+    )
+    if isinstance(plan, Result):
+        return plan
+    if dry_run:
+        return _render_plan(plan)
+    return apply_plan(root, plan)
 
 
 # ----------------------------------------------------------- retirement
 
 
-
-
-
 def _remove_ticket(board_text: str, ticket_id: str) -> tuple[str, str, str]:
 
     """Delete one ticket's physical BOARD record.
-
 
 
     Returns (new_board, exact_record, section_heading). BOARD is a scheduling
@@ -13348,9 +14720,6 @@ def _remove_ticket(board_text: str, ticket_id: str) -> tuple[str, str, str]:
     return "".join(out), record, section
 
 
-
-
-
 def _retire_targets(
 
     root: Path,
@@ -13378,7 +14747,6 @@ def _retire_targets(
     """PLAN one canonical retirement. Writes zero bytes.
 
 
-
     Every gate below is a fail-closed refusal evaluated BEFORE any target is
 
     built, in the order a hostile reader attacks them: grammar, then proof of
@@ -13392,7 +14760,6 @@ def _retire_targets(
     from . import intake as _intake
 
     from . import retirement as _ret
-
 
 
     if not re.fullmatch(r"T-\d+", ticket_id):
@@ -13462,7 +14829,6 @@ def _retire_targets(
     else:
 
         discovery_event = None
-
 
 
     op_id = "retire-" + uuid4_hex()
@@ -13602,7 +14968,6 @@ def _retire_targets(
         )
 
 
-
     # A finished ticket is history. Retirement answers "this never belonged
 
     # here"; a DONE row already asserts the opposite and carries verification
@@ -13640,7 +15005,6 @@ def _retire_targets(
         )
 
 
-
     receipts = [
 
         part.strip().upper()
@@ -13650,7 +15014,6 @@ def _retire_targets(
         if part.strip()
 
     ]
-
 
 
     # AUTHORITY. A GRANT, not a mention: the operator's own stored bytes must
@@ -13694,7 +15057,6 @@ def _retire_targets(
         return _refuse("RETIREMENT_AUTHORITY_REQUIRED", authority_problem, ticket=ticket_id)
 
 
-
     # EVIDENCE. A canonical event that precedes this retirement, or an owned
 
     # artifact whose digest is bound into every record. Free text is a claim.
@@ -13714,7 +15076,6 @@ def _retire_targets(
     if discovery_problem:
 
         return _refuse("VALIDATION_FAILED", discovery_problem, ticket=ticket_id)
-
 
 
     # IDENTITY. Digest and linkage, both directions, fail closed on either.
@@ -13772,7 +15133,6 @@ def _retire_targets(
             )
 
 
-
     # SEAT. Retirement is a non-transferring mutation (CORE-001): the seat is
 
     # PRESERVED, and a corrupt ownership snapshot is refused rather than
@@ -13794,7 +15154,6 @@ def _retire_targets(
             ticket=ticket_id,
 
         )
-
 
 
     # A parent parked on THIS ticket owns the continuation. Retirement is not
@@ -13872,7 +15231,6 @@ def _retire_targets(
             )
 
 
-
     message = _actor_provenance(
 
         state,
@@ -13934,7 +15292,6 @@ def _retire_targets(
     event_id = f"E-{event}"
 
 
-
     try:
 
         new_board, record_text, _section = _remove_ticket(docs["board"].text_norm, ticket_id)
@@ -13984,7 +15341,6 @@ def _retire_targets(
         )
 
 
-
     if parent_id:
 
         parent_fields = resume_parent.get("fields", {})
@@ -14005,7 +15361,7 @@ def _retire_targets(
 
             # The restored active ticket's owner IS the seat: STATE and BOARD
 
-            # never commit an execution-owner split (CORE § 1.4).
+            # never commit an execution-owner split (CORE Р вЂ™Р’В§ 1.4).
 
             "agent": restored_owner,
 
@@ -14044,13 +15400,11 @@ def _retire_targets(
             from .router import route_next
 
 
-
             routed = route_next(new_state, new_board, current_agent=agent)
 
             if routed.get("ok"):
 
                 new_state = patch_state(new_state, {"next_action": routed["action"]})
-
 
 
     errors = validate_texts(
@@ -14070,7 +15424,6 @@ def _retire_targets(
             ticket=ticket_id,
 
         )
-
 
 
     shared = _ret.shared_fields(
@@ -14156,7 +15509,6 @@ def _retire_targets(
         return _refuse("VALIDATION_FAILED", str(exc), ticket=ticket_id)
 
 
-
     targets = [
 
         *_log_targets(docs, new_log),
@@ -14230,9 +15582,6 @@ def _retire_targets(
     )
 
 
-
-
-
 def _retirement_event_oversize(
 
     docs: dict,
@@ -14254,7 +15603,6 @@ def _retirement_event_oversize(
     """Refuse an event the LOG would externalize.
 
 
-
     Every other producer may move an oversized event into a `detail_ref`
 
     artifact. A retirement event may not: the validator proves each forensic
@@ -14268,7 +15616,6 @@ def _retirement_event_oversize(
     """
 
     from .log import MAX_NEW_EVENT_BYTES, render_event
-
 
 
     rendered = render_event(
@@ -14316,9 +15663,6 @@ def _retirement_event_oversize(
     return None
 
 
-
-
-
 def _bind_legacy_retirement(
 
     root: Path,
@@ -14360,7 +15704,6 @@ def _bind_legacy_retirement(
     """Re-affirm a schema-1 retirement under the current contract.
 
 
-
     Schema 1 is what the first T-1370 slice wrote: free-text evidence and an
 
     authority proven by identifier presence. Such a record is not valid
@@ -14382,7 +15725,6 @@ def _bind_legacy_retirement(
     from . import intake as _intake
 
     from . import retirement as _ret
-
 
 
     if note is not None:
@@ -14478,7 +15820,6 @@ def _bind_legacy_retirement(
         return _refuse("VALIDATION_FAILED", discovery_problem, ticket=ticket_id)
 
 
-
     # The ledger must back the legacy record before anything is bound to it: a
 
     # hand-written schema-1 file would otherwise be laundered into schema 2.
@@ -14548,7 +15889,6 @@ def _bind_legacy_retirement(
                 ticket=ticket_id,
 
             )
-
 
 
     message = _actor_provenance(
@@ -14756,9 +16096,6 @@ def _bind_legacy_retirement(
     )
 
 
-
-
-
 @_state_guard
 
 def retire_ticket(
@@ -14786,7 +16123,6 @@ def retire_ticket(
 ) -> Result:
 
     """Retire misrouted/invalid Work without ever claiming it was done.
-
 
 
     The third verdict the protocol was missing (see `retirement.py`). It is
@@ -14838,13 +16174,9 @@ def retire_ticket(
     return apply_plan(root, plan)
 
 
-
-
-
 def _is_placeholder_verify(verify: str) -> bool:
 
     """A verify value that proves nothing about DONE (NITRO dogfood II).
-
 
 
     Python owns mechanics, not missing semantic content: a ticket's verify
@@ -14870,9 +16202,6 @@ def _is_placeholder_verify(verify: str) -> bool:
         or (cleaned.startswith("verify:") and len(cleaned) < 12)
 
     )
-
-
-
 
 
 def _ticket_add_route(priority: str, description: str, regression: str = "") -> str:
@@ -14908,7 +16237,108 @@ def _ticket_add_route(priority: str, description: str, regression: str = "") -> 
     return f"saipen ticket add {priority} '{text}' --verify '<how DONE is proven>'"
 
 
+def _duplicate_source_admission(
+    root: Path,
+    tickets: dict,
+    description: str,
+    verify: str,
+) -> Result | None:
+    """T-2222: refuse to mint Work for a Source a live Work already owns.
 
+    The guard reads one identity from the canonical finding renderings only
+    (``finding_route.admission_subject``) and resolves it through the SAME
+    resolver a continuation uses. It runs on the plan's own ``_read`` snapshot;
+    the plan preconditions carry the BOARD/LOG/STATE digests, so a board that
+    changed between planning and apply refuses the whole operation instead of
+    letting a stale admission decision through.
+
+    DONE_ONLY and NO_OWNER still admit: a closed Work is history, and a
+    genuinely unowned classified finding is new Work the engine owes. Only a
+    live owner -- or an ambiguity the caller must resolve itself -- blocks
+    creation.
+    """
+    from . import finding_route
+
+    identities = finding_route.admission_identities(description, verify)
+    if len(identities) > 1:
+        # T-2221: one admission cannot repair two identities. Picking the first
+        # would silently drop the second and admit a duplicate under it.
+        return _refuse(
+            "DUPLICATE_WORK_AMBIGUOUS",
+            f"the request names more than one finding identity ({', '.join(identities)}); "
+            "name the one identity this Work repairs instead of admitting both",
+            subjects=identities,
+        )
+    if not identities:
+        return None
+    subject = identities[0]
+    subject_kind = "event" if subject.startswith("E-") else "source"
+    try:
+        resolved = finding_route.resolve(
+            root,
+            {"subject_kind": subject_kind, "subject_id": subject, "rule_id": ""},
+            tickets,
+        )
+    except Exception:  # a broken resolver never blocks admission
+        return None
+    if resolved.get("code") == "ROUTED_TO_OWNER":
+        owner = resolved.get("owner")
+        return _refuse(
+            "DUPLICATE_WORK_OWNED",
+            f"{subject} is already owned by live {owner} "
+            f"({resolved.get('linkage')}); claim the existing Work instead of "
+            "minting a duplicate",
+            subject=subject,
+            owner=owner,
+            linkage=resolved.get("linkage"),
+            owner_blocker=resolved.get("owner_blocker"),
+            canonical_next_command=(
+                f"saipen claim {owner}" if resolved.get("owner_claimable") is not False else None
+            ),
+        )
+    if resolved.get("code") == "AMBIGUOUS":
+        return _refuse(
+            "DUPLICATE_WORK_AMBIGUOUS",
+            f"{subject} is claimed by more than one live Work; name the owner "
+            "explicitly instead of minting another",
+            subject=subject,
+            live=resolved.get("live") or [],
+        )
+    if resolved.get("code") == "DEBT_EVIDENCE_UNREADABLE":
+        # T-2221: the subject may already be owned; the accepted-debt evidence
+        # that would prove it could not be validated. Fail closed instead of
+        # minting the duplicate the unreadable record was meant to prevent.
+        return _refuse(
+            "DUPLICATE_WORK_AMBIGUOUS",
+            f"{subject} cannot be admitted while the accepted-debt evidence "
+            f"is unreadable ({resolved.get('detail')}); repair the registry "
+            "and retry instead of minting Work from an unproved identity",
+            subject=subject,
+            debt_evidence=resolved.get("detail"),
+        )
+    text_owners = finding_route.receipt_text_owners(tickets, description, verify)
+    if resolved.get("code") in ("NO_OWNER", "DONE_ONLY"):
+        if len(text_owners) > 1:
+            return _refuse(
+                "DUPLICATE_WORK_AMBIGUOUS",
+                f"the same finding text is already carried by more than one live "
+                f"Work ({', '.join(text_owners)}); name the owner explicitly "
+                "instead of minting another",
+                subject=subject,
+                live=text_owners,
+            )
+        if text_owners:
+            text_owner = text_owners[0]
+            return _refuse(
+                "DUPLICATE_WORK_OWNED",
+                f"the same finding text is already carried by live {text_owner}; "
+                "claim it instead of minting the same ticket again",
+                subject=subject,
+                owner=text_owner,
+                linkage="receipt-text-work",
+                canonical_next_command=f"saipen claim {text_owner}",
+            )
+    return None
 
 
 @_state_guard
@@ -15073,6 +16503,14 @@ def ticket_add(
 
             return _refuse("TICKET_NOT_FOUND", f"dangling needs: {need}")
 
+    duplicate = _duplicate_source_admission(
+        root, board["tickets"], description, verify
+    )
+
+    if duplicate is not None:
+
+        return duplicate
+
     # T-1326 TARGET D: `semantic_*` is the redacted VALUE; `description`/
 
     # `verify` below are its BOARD SERIALIZATION. The full serialized record is
@@ -15122,7 +16560,6 @@ def ticket_add(
         op_id,
 
     )
-
 
 
     new_projection = prepare_new(
@@ -15183,8 +16620,7 @@ def ticket_add(
 
     new_state = patch_state(docs["state"].text_norm, owned)
 
-    new_state = _recompute_free_slot_route(new_state, new_board, _state, agent)
-
+    new_state = _recompute_free_slot_route(new_state, new_board, _state, agent, root=root)
 
 
     errors = validate_texts(
@@ -15200,7 +16636,6 @@ def ticket_add(
             "VALIDATION_FAILED", "proposed state fails fast validation: " + "; ".join(errors[:5])
 
         )
-
 
 
     targets = [
@@ -15258,13 +16693,9 @@ def ticket_add(
     return apply_plan(root, plan)
 
 
-
-
-
 def _foreign_field_skew(state: dict) -> str | None:
 
     """Refuse a foreign-field repair when the project is NEWER than this runtime.
-
 
 
     A field this runtime does not know may belong to a later canonical writer;
@@ -15278,7 +16709,6 @@ def _foreign_field_skew(state: dict) -> str | None:
     """
 
     from .state import running_protocol_major
-
 
 
     running = running_protocol_major()
@@ -15304,9 +16734,6 @@ def _foreign_field_skew(state: dict) -> str | None:
         )
 
     return None
-
-
-
 
 
 @_state_guard
@@ -15720,9 +17147,6 @@ def compact_board(
     return apply_plan(root, plan)
 
 
-
-
-
 @_state_guard
 
 def ticket_verify(
@@ -15810,7 +17234,6 @@ def ticket_verify(
         return _refuse("TICKET_NOT_FOUND", f"{ticket_id} not on the board", ticket=ticket_id)
 
     from . import acceptance_contract
-
 
 
     prior_contract = (board["tickets"][ticket_id].get("fields") or {}).get("verify", "")
@@ -16108,9 +17531,6 @@ def ticket_verify(
     return apply_plan(root, plan)
 
 
-
-
-
 def ticket_requires(
 
     project_root: Path | str,
@@ -16126,7 +17546,6 @@ def ticket_requires(
 ) -> Result:
 
     """Canonical writer of one ticket's `requires:` field (T-1663, SRC-189 R018).
-
 
 
     What a ticket's steps need of an executor beyond the phase, in the
@@ -16152,7 +17571,6 @@ def ticket_requires(
         parse_ticket_requires,
 
     )
-
 
 
     root = Path(project_root)
@@ -16380,9 +17798,6 @@ def ticket_requires(
     return apply_plan(root, plan)
 
 
-
-
-
 USER_REQUEST_VERIFY = (
 
     "the requested change is present and demonstrated against the user own description of it"
@@ -16390,13 +17805,9 @@ USER_REQUEST_VERIFY = (
 )
 
 
-
-
-
 def _improve_module():
 
     """The improve.py owning the Core-sweep grammar, imported path-safely.
-
 
 
     `saipen_engine` loads from any harness that put the engine package on
@@ -16414,7 +17825,6 @@ def _improve_module():
     import sys
 
 
-
     try:
 
         return importlib.import_module("improve")
@@ -16430,9 +17840,6 @@ def _improve_module():
         return importlib.import_module("improve")
 
 
-
-
-
 def _sweep_linkage(root: Path, ticket_id: str) -> dict:
 
     """The strict Core-sweep links naming `ticket_id` (T-1434 M4)."""
@@ -16446,9 +17853,6 @@ def _sweep_linkage(root: Path, ticket_id: str) -> dict:
         return {"ok": False, "linked": False, "error": str(exc), "links": []}
 
     return improve.sweep_ticket_linkage(root, ticket_id)
-
-
-
 
 
 def ticket_reasoning(
@@ -16468,7 +17872,6 @@ def ticket_reasoning(
 ) -> Result:
 
     """Canonical writer for the Core-sweep reasoning-gate linkage (T-1434 M4).
-
 
 
     `recurrence:` (META-IMPROVEMENT) and `weak_model:` (WEAK-MODEL PRECEDENT)
@@ -16720,9 +18123,6 @@ def ticket_reasoning(
     return apply_plan(root, plan)
 
 
-
-
-
 def _user_request_body(
 
     text: str,
@@ -16740,7 +18140,6 @@ def _user_request_body(
     """The DURABLE request document -- the complete body, never the BOARD title.
 
 
-
     Deterministic on purpose: no timestamp, no nonce. The intake receipt is
 
     content-addressed, so an identical re-submission resolves to the SAME
@@ -16748,7 +18147,6 @@ def _user_request_body(
     receipt instead of minting a second authority for one request. That is the
 
     whole idempotency story -- a retry after a crash is safe by construction.
-
 
 
     T-1363: content equality is a TRANSPORT identity, not an ACTION identity.
@@ -16794,13 +18192,9 @@ def _user_request_body(
     return "\n".join(lines)
 
 
-
-
-
 def _request_title(text: str, limit: int = 160) -> str:
 
     """One BOARD-safe line derived from the request, never a replacement for it.
-
 
 
     BOARD carries a title; `.saipen/intake` carries the authority. The two are
@@ -16820,9 +18214,6 @@ def _request_title(text: str, limit: int = 160) -> str:
         first = first[: limit - 3].rstrip() + "..."
 
     return first
-
-
-
 
 
 @_state_guard
@@ -16854,7 +18245,6 @@ def user_request(
     """Persist an explicit user request as durable authority, THEN project it.
 
 
-
     CORE-003 / SRC-026:R003, and the FastPrompter regression in one sentence:
 
     a fresh user request arrived while an unrelated ticket was being finished,
@@ -16862,7 +18252,6 @@ def user_request(
     the protocol had nowhere to put it that survived a restart, and it was
 
     lost. The ordering here is the fix and it is not negotiable:
-
 
 
         1. the COMPLETE request body becomes a durable intake receipt;
@@ -16874,13 +18263,11 @@ def user_request(
            Rule, so a free START slot routes to the new request immediately.
 
 
-
     A crash between 1 and 2 leaves a recoverable receipt, never a ticket whose
 
     request body is gone; the retry is idempotent because the receipt is
 
     content-addressed. A crash before 1 loses nothing durable.
-
 
 
     CORE-001 integration: this is an OUT-OF-BAND operation. Recording user
@@ -16912,7 +18299,6 @@ def user_request(
     from . import guard_events as _guard_events
 
 
-
     if _guard_events.shell_control_expression(text.strip()):
 
         return _refuse(
@@ -16938,7 +18324,6 @@ def user_request(
     # leave the paraphrase a door with a different name on it.
 
     from . import operator_task, pending_ingress
-
 
 
     obligation = pending_ingress.pending(root)
@@ -17012,9 +18397,7 @@ def user_request(
     body = _user_request_body(text, priority, verify_text, needs, supersedes)
 
 
-
     from . import intake
-
 
 
     captured_source = None
@@ -17036,7 +18419,6 @@ def user_request(
             return _refuse("VALIDATION_FAILED", "captured request does not match this exact Source")
 
         provenance = (captured_source.get("meta") or {}).get("request_provenance") or {}
-
 
 
     # Idempotency BEFORE any write: an identical request already captured and
@@ -17088,9 +18470,7 @@ def user_request(
             )
 
 
-
     from .entry import continuation_work
-
 
 
     _docs, current_state, current_board, _tail = _read(root)
@@ -17170,7 +18550,6 @@ def user_request(
         )
 
 
-
     captured = {"ok": True, "receipt": source_receipt} if captured_source else intake.capture(
 
         root, body, source_kind="user_instruction", request_provenance=provenance
@@ -17179,18 +18558,30 @@ def user_request(
 
     if not captured.get("ok"):
 
+        diagnostic = captured if isinstance(captured, dict) else {}
+
         return _refuse(
 
-            _source_refusal_code(captured, "SOURCE_UNRESOLVED"),
+            _source_refusal_code(diagnostic, "SOURCE_UNRESOLVED"),
 
             "user request could not be captured durably: "
 
-            + str(captured.get("detail") or captured),
+            + str(diagnostic.get("detail") or diagnostic),
+
+            # SAIHANDOFF AGENT_DRIFT DRIFT-001: the refusal already knows its
+            # canonical recovery command (route_source_refusal attached it).
+            # Burying it in prose left the TOP-LEVEL answer with no action, so
+            # the agent reverse-engineered the inbox instead of running the
+            # one command that resolves it.
+            receipt=diagnostic.get("receipt"),
+
+            diagnostic=diagnostic,
+
+            canonical_next_command=diagnostic.get("canonical_next_command"),
 
         )
 
     receipt = captured.get("receipt")
-
 
 
     # Capture may have observed a concurrent checkpoint. Re-read the binding;
@@ -17221,7 +18612,17 @@ def user_request(
 
         if not linked.get("ok"):
 
-            return _refuse(_source_refusal_code(linked, "SOURCE_UNRESOLVED"), str(linked))
+            return _refuse(
+                _source_refusal_code(linked, "SOURCE_UNRESOLVED"),
+                str(linked),
+                receipt=receipt,
+                diagnostic=linked,
+                canonical_next_command=(
+                    linked.get("canonical_next_command")
+                    if isinstance(linked, dict)
+                    else None
+                ),
+            )
 
         return Result(
 
@@ -17245,6 +18646,71 @@ def user_request(
 
         )
 
+
+    # Model-supplied prose may not enter or renew an operator-owned
+    # maintenance goal by imitating its entry text. The ONE protected-goal
+    # classifier reads the request and existing BLOCKED membership; a hit
+    # links to the existing blocker instead of minting duplicate Work
+    # (SRC-393 protected identity).
+    authority = operator_task.authority_for_receipt(root, receipt, existing_only=False)
+
+    if not authority.get("user_explicit"):
+
+        from .goal_authority import is_protected_goal_request, protected_goal_blocker
+
+        try:
+
+            protected = is_protected_goal_request(root, text)
+
+            existing_blocker = (
+                protected_goal_blocker(root, protected, current_board["tickets"])
+                if protected
+                else None
+            )
+
+        except ValueError as exc:
+
+            return _refuse(
+                "GOAL_INVENTORY_UNAVAILABLE",
+                str(exc),
+                receipt=receipt,
+                ticket=None,
+                next_action=current_state.get("next_action"),
+            )
+
+        if protected:
+
+            if existing_blocker is not None:
+
+                linked = intake.link_work_to(root, receipt, existing_blocker)
+
+                if not linked.get("ok"):
+
+                    return _refuse(
+                        _source_refusal_code(linked, "SOURCE_UNRESOLVED"),
+                        str(linked),
+                        receipt=receipt,
+                        ticket=None,
+                        duplicate=False,
+                    )
+
+            return Result(
+                False,
+                "PROTECTED_OPERATION_BLOCKED",
+                message=(
+                    f"model_supplied request attempts to enter/authorize protected maintenance goal "
+                    f"{protected['goal_id']!r}; "
+                    + (f"linked to existing blocker {existing_blocker} " if existing_blocker else "")
+                    + "without creating duplicate Work"
+                ),
+                data={
+                    "receipt": receipt,
+                    "ticket": existing_blocker,
+                    "duplicate": existing_blocker is not None,
+                    "protected_goal": protected["goal_id"],
+                    "blocker": existing_blocker,
+                },
+            )
 
 
     projected = _project_user_request(root, agent, receipt, title, priority, verify_text, needs)
@@ -17312,9 +18778,6 @@ def user_request(
     )
 
 
-
-
-
 def authority_capture(
 
     project_root: Path | str,
@@ -17330,7 +18793,6 @@ def authority_capture(
 ) -> Result:
 
     """Persist ONE operator-authority capsule and project NOTHING (T-1414).
-
 
 
     The retirement contract already demands `--authority SRC-###` whose stored
@@ -17358,7 +18820,6 @@ def authority_capture(
     from . import retirement as _ret
 
 
-
     root = Path(project_root)
 
     if not isinstance(text, str) or not text.strip():
@@ -17371,8 +18832,7 @@ def authority_capture(
 
         )
 
-    from . import debt_authority, gate_decision, goal_authority
-
+    from . import debt_authority, gate_decision, goal_authority, history_retention
 
 
     try:
@@ -17387,6 +18847,8 @@ def authority_capture(
 
     is_debt = _gate_capsule.get("kind") == debt_authority.KIND
 
+    is_policy = _gate_capsule.get("kind") == history_retention.POLICY_CAPSULE_KIND
+
     if is_debt:
 
         try:
@@ -17399,14 +18861,29 @@ def authority_capture(
 
             problem = str(exc)
 
+    elif is_policy:
+
+        problem = history_retention.policy_capsule_problem(text)
+
     else:
 
         problem = gate_decision.capsule_problem(text) if is_gate else _ret.capsule_problem(text)
 
-    if not is_gate and not is_debt and problem and not _ret.authority_grants(text).problems:
+    if (
+
+        not is_gate
+
+        and not is_debt
+
+        and not is_policy
+
+        and problem
+
+        and not _ret.authority_grants(text).problems
+
+    ):
 
         from . import handoff as _handoff
-
 
 
         handed = _handoff.handoff_grants(text)
@@ -17428,7 +18905,6 @@ def authority_capture(
         return _refuse("INVALID_AUTHORITY_CAPTURE", problem)
 
     from . import operator_task
-
 
 
     provenance = operator_task.witness(text, root=root)
@@ -17546,9 +19022,6 @@ def authority_capture(
     )
 
 
-
-
-
 def _project_user_request(
 
     root: Path,
@@ -17570,7 +19043,6 @@ def _project_user_request(
     """ONE journaled transaction: LOG + BOARD Work + recomputed routing."""
 
     from . import operator_task
-
 
 
     authority = operator_task.authority_for_receipt(root, receipt, existing_only=False)
@@ -17610,7 +19082,6 @@ def _project_user_request(
     ticket_id = "T-" + str(tid)
 
 
-
     def render(title_text: str, verify_text: str) -> str:
 
         return (
@@ -17646,7 +19117,6 @@ def _project_user_request(
         )
 
 
-
     # A projected Work that cannot be CLAIMED is the same dead end SRC-044
 
     # was: the receipt is durable, the row exists, and the next canonical step
@@ -17660,11 +19130,9 @@ def _project_user_request(
     cap = MAX_LIVE_RECORD_CHARS - len(" | owner: " + agent + " | claim_time: ") - 20
 
 
-
     def shrink(text: str, current: str, other: str, first: bool) -> tuple[str, str]:
 
         """Trim `text` until the rendered row fits, or until nothing is left.
-
 
 
         Escaping and redaction change lengths, so each step shrinks by the
@@ -17694,7 +19162,6 @@ def _project_user_request(
         pointer = "see " + receipt
 
         return pointer, (render(pointer, other) if first else render(other, pointer))
-
 
 
     line = render(title, verify)
@@ -17839,7 +19306,7 @@ def _project_user_request(
 
     # ordinary ticket projection uses, so the two cannot diverge.
 
-    new_state = _recompute_free_slot_route(new_state, new_board, state, agent)
+    new_state = _recompute_free_slot_route(new_state, new_board, state, agent, root=root)
 
     errors = validate_texts(
 
@@ -17906,9 +19373,6 @@ def _project_user_request(
     return apply_plan(root, plan)
 
 
-
-
-
 @_state_guard
 
 def cohort_reconcile(project_root, cohort_id, agent, *, sources, review_work, dry_run=False):
@@ -17916,7 +19380,6 @@ def cohort_reconcile(project_root, cohort_id, agent, *, sources, review_work, dr
     """Preserve old pending membership while adopting its reviewed final batch."""
 
     from .cohort_reconcile import plan as reconcile_plan
-
 
 
     root = Path(project_root)
@@ -17930,15 +19393,11 @@ def cohort_reconcile(project_root, cohort_id, agent, *, sources, review_work, dr
     return _render_plan(planned) if dry_run else apply_plan(root, planned)
 
 
-
-
-
 def cohort_status(project_root: Path | str, cohort_id: str) -> Result:
 
     """Read-only cohort projection: membership, scope, readiness, publication."""
 
     from . import closure as _closure
-
 
 
     root = Path(project_root)
@@ -18000,9 +19459,6 @@ def cohort_status(project_root: Path | str, cohort_id: str) -> Result:
     )
 
 
-
-
-
 @_state_guard
 
 def cohort_ship(
@@ -18022,7 +19478,6 @@ def cohort_ship(
     """Publish ONE cohort batch through the EXISTING release machinery.
 
 
-
     CORE-003 / SRC-026:R003. The members already closed with evidence; what
 
     remains is the publication obligation the batch owns collectively. This
@@ -18038,7 +19493,6 @@ def cohort_ship(
     recovery are the same code an ordinary release runs.
 
 
-
     Repeating a ship is a deterministic already-published refusal, not a
 
     second publication.
@@ -18048,7 +19502,6 @@ def cohort_ship(
     from . import closure as _closure
 
     from .release import ReleaseRefusal, execute_release, plan_release
-
 
 
     root = Path(project_root)
@@ -18268,12 +19721,32 @@ def cohort_ship(
     )
 
 
+def _newest_block_event_author(events, ticket_id: str) -> str | None:
+    """The agent named by the newest `ticket block` event for `ticket_id`.
 
+    T-2245: the unblock gate treated every operator-class head as a human gate,
+    so an agent that blocked a row on a measured host dependency could never
+    withdraw it when the dependency was later measured PRESENT -- the row was
+    permanent unless an operator resolved it. The ledger already records who
+    wrote the block; that event, not the row's owner field, is the authorship
+    proof. A block written by anyone else (or a human gate) is unchanged.
+    """
+    for event in reversed(list(events or [])):
+        if str(event.get("ticket") or "") != ticket_id:
+            continue
+        if str(event.get("taxonomy") or "") != "DEC":
+            continue
+        if not str(event.get("op_id") or "").startswith("ticket-"):
+            continue
+        if "ticket block via SAIOPS" not in str(event.get("text") or ""):
+            continue
+        agent = str(event.get("agent") or "").strip()
+        return agent or None
+    return None
 
 
 def unblock_requires_operator(blocker: str) -> bool:
-
-    """Whether a blocker OPENS with an operator-gated class token (T-2077).
+    """Whether a blocker OPENS with an operator-gated class token (T-2077/T-461).
 
     The unblock gate used to scan the WHOLE prose for these tokens, so a
     dependency hold whose explanatory tail mentioned a neighbouring operator
@@ -18283,16 +19756,97 @@ def unblock_requires_operator(blocker: str) -> bool:
     writes. The class is the HEAD, exactly as board.blocker_class documents:
     a substring mention inside free prose is not a class. A blocker that
     genuinely OPENS with one of these tokens stays armed.
+
+    T-461 adds BLOCKED_EXTERNAL: board.deferred_operator_class already names
+    it operator-owned, and leaving it out of this gate let a caller lift a
+    documented operator acceptance gate with ordinary text.
     """
 
     head = str(blocker or "").strip().upper().split(" -- ", 1)[0].strip()
-
     return any(
-
         token in head
+        for token in (
+            "WAIT_USER",
+            "OPERATOR_REQUIRED",
+            "VENDOR_ACCEPTANCE",
+            "LIVE_VENDOR",
+            "BLOCKED_EXTERNAL",
+        )
+    )
 
-        for token in ("WAIT_USER", "OPERATOR_REQUIRED", "VENDOR_ACCEPTANCE", "LIVE_VENDOR")
 
+def unblock_blocker_shape(blocker: str) -> str:
+    """Classify a blocker head for the unblock gate: operator|open|unknown.
+
+    `operator` is the closed set that only an authenticated resolve-gate
+    decision may lift. `open` is every class the engine already recognizes as
+    a protocol hold (dependency reservation, crew role, held/future/warning/
+    active, and the duplicate/timeout side-blocks) -- ordinary unblock keeps
+    working unchanged. `unknown` is free prose: it proves neither operator
+    ownership nor the absence of it, so the gate is fail-closed for a foreign
+    agent, while the ticket's own claimholder may still lift the blocker it
+    authored. The canonical repair is `ticket reblock`.
+    """
+
+    head = str(blocker or "").strip().upper().split(" -- ", 1)[0].strip()
+    if not head:
+        return "unknown"
+    if unblock_requires_operator(head):
+        return "operator"
+    if head.startswith("ACTIVE_DEPENDENCY"):
+        return "open"
+    from .board import blocker_class
+
+    if blocker_class(head) is not None:
+        return "open"
+    if head.startswith(
+        (
+            "DUPLICATE GOAL INGRESS",
+            "DUPLICATE OF",
+            "ACCIDENTAL DUPLICATE INGRESS",
+            "INVALID_INVOCATION",
+        )
+    ):
+        return "open"
+    return "unknown"
+
+
+#: Classes `ticket reblock` may write. ACTIVE_DEPENDENCY is deliberately
+#: absent: a dependency reservation binds a child through `ticket block-for`,
+#: and a relabelled hold without that edge would be a claim the board cannot
+#: check.
+_REBLOCK_CLASSES = frozenset(
+    {
+        "OPERATOR_REQUIRED",
+        "VENDOR_ACCEPTANCE",
+        "LIVE_VENDOR",
+        "WAIT_USER_CONFIRMATION",
+        "WAIT_USER_DECISION",
+        "BLOCKED_EXTERNAL",
+        "HELD",
+        "FUTURE_GATE",
+        "PERMANENT_WARNING_OWNER",
+        "ACTIVE",
+    }
+)
+_WAIT_ROLE_CLASS_RE = re.compile(r"WAIT_ROLE:[A-Za-z0-9_-]+")
+
+
+def reblock_class_problem(requested: str) -> str | None:
+    """Why `ticket reblock` cannot write this class token, or None."""
+
+    token = str(requested or "").strip()
+    if not token:
+        return "reblock requires one blocker class token"
+    upper = token.upper()
+    if upper in _REBLOCK_CLASSES:
+        return None
+    if _WAIT_ROLE_CLASS_RE.fullmatch(upper):
+        return None
+    return (
+        f"class {token!r} is not writable by reblock; use one of "
+        f"{', '.join(sorted(_REBLOCK_CLASSES))} or WAIT_ROLE:<role> "
+        "(dependency reservations are written by `ticket block-for`)"
     )
 
 
@@ -18318,10 +19872,11 @@ def ticket_move(
 
     retry_not_before: str | None = None,
 
+    reason: str | None = None,
+
 ) -> Result:
 
     """Move a ticket between BOARD sections.
-
 
 
     `done` is NOT a section move: it is the atomic ticket-closure operation
@@ -18333,7 +19888,6 @@ def ticket_move(
     phase) that the composition audit reproduced. `done` delegates to
 
     finish_ticket so one public operation, one lifecycle meaning.
-
 
 
     `retry_not_before` (T-1429) is the ONE canonical machine-readable
@@ -18374,6 +19928,8 @@ def ticket_move(
 
         retry_not_before=retry_not_before,
 
+        reason=reason,
+
     )
 
     if isinstance(plan, Result):
@@ -18387,13 +19943,7 @@ def ticket_move(
     return apply_plan(root, plan)
 
 
-
-
-
 # ------------------------------------------------------------------ goal
-
-
-
 
 
 def _state_only_plan(
@@ -18563,7 +20113,6 @@ def _state_only_plan(
         from .fast_check import defect_delta, validate_project
 
 
-
         before = validate_texts(
 
             docs["state"].text_norm,
@@ -18695,9 +20244,6 @@ def _state_only_plan(
     )
 
 
-
-
-
 @_state_guard
 
 def set_goal_intent(
@@ -18713,7 +20259,6 @@ def set_goal_intent(
     next_action. Claiming the top ticket is a separate operation.
 
 
-
     This is the STATE-only primitive used by existing callers (valve tests,
 
     intent resume). The CLI `goal` command uses goal_entry instead.
@@ -18723,7 +20268,6 @@ def set_goal_intent(
     root = Path(project_root)
 
     now, utc = _now(), _utc_iso()
-
 
 
     def mutate(text: str, event: int) -> str:
@@ -18747,7 +20291,6 @@ def set_goal_intent(
         )
 
 
-
     # W2-004: the STATE-only primitive also refuses a blank/whitespace/
 
     # normalized-empty objective with ZERO writes before any LOG/counter write.
@@ -18757,7 +20300,6 @@ def set_goal_intent(
     if goal_err is not None:
 
         return _refuse("INVALID_GOAL", goal_err, objective=objective)
-
 
 
     plan = _state_only_plan(
@@ -18793,9 +20335,6 @@ def set_goal_intent(
     return apply_plan(root, plan)
 
 
-
-
-
 @_state_guard
 
 def authorize_goal_continuation(
@@ -18807,7 +20346,6 @@ def authorize_goal_continuation(
     """Prospective SRC-112 grant; preserve the original goal and all active Work."""
 
     from . import goal_authority, intake, operator_task
-
 
 
     root = Path(project_root)
@@ -18897,7 +20435,25 @@ def authorize_goal_continuation(
 
                 )
 
-            return _refuse("VALIDATION_FAILED", "the goal already has a different persistent grant")
+            # A same-goal UPGRADE from a bounded goal_complete grant to the
+            # project's continuous maintenance is the operator's own capsule:
+            # the goal, ingress, source and valve family are identical, so this
+            # is not "a different persistent grant".
+            upgrade = (
+                current.get("authority_until") == "goal_complete"
+                and binding["authority_until"] == "continuous_maintenance"
+                and all(
+                    current.get(key) == binding[key]
+                    for key in (
+                        "continuation_authority",
+                        "authority_source",
+                        "safety_valve_mode",
+                        "goal_ingress",
+                    )
+                )
+            )
+            if not upgrade:
+                return _refuse("VALIDATION_FAILED", "the goal already has a different persistent grant")
 
     except (OSError, ValueError, KeyError, TypeError) as exc:
 
@@ -19024,7 +20580,6 @@ def authorize_goal_continuation(
     now, utc = _now(), _utc_iso()
 
 
-
     def mutate(raw, event):
 
         metadata["transition_event"] = event
@@ -19051,7 +20606,6 @@ def authorize_goal_continuation(
             },
 
         )
-
 
 
     plan = _state_only_plan(
@@ -19103,7 +20657,6 @@ def authorize_goal_continuation(
     from .host_authority_client import prepare_operator_goal
 
 
-
     if not prepare_operator_goal(
 
         provenance["operator_origin"], project=root, operation=op_id,
@@ -19128,11 +20681,9 @@ def authorize_goal_continuation(
     return apply_plan(root, plan)
 
 
-
 def _validate_goal_objective(objective: str | None) -> tuple[str, str | None]:
 
     """W2-004: ONE shared goal-pivot objective validator.
-
 
 
     Returns (normalized, error). ``error`` is a closed-code detail string when
@@ -19166,19 +20717,23 @@ def _validate_goal_objective(objective: str | None) -> tuple[str, str | None]:
     return safe, None
 
 
-
-
-
 def _goal_plan_steps(objective: str) -> list[str]:
 
     """Decompose a normalized objective into bounded, deterministic plan steps
 
-    (W2-003). Splits on clause boundaries; caps at GOAL_TICKET_CAP; falls back
+    (W2-003). Splits on clause boundaries and keeps EVERY clause: planning is
 
-    to the whole objective when no clause yields a non-empty step."""
+    not an execution budget. F03: the old `steps[:GOAL_TICKET_CAP]` silently
+
+    dropped requirements 21..N, so a 100-clause objective planned 20 tickets and
+
+    lost the rest. Bounded execution is a checkpoint over the durable backlog,
+
+    never permission to truncate the objective. Falls back to the whole
+
+    objective when no clause yields a non-empty step."""
 
     import re as _re
-
 
 
     clauses = _re.split(r"[\n;]+|\.\s+|\s+--\s+|\bthen\b", objective)
@@ -19191,10 +20746,7 @@ def _goal_plan_steps(objective: str) -> list[str]:
 
         steps = [objective]
 
-    return steps[:GOAL_TICKET_CAP]
-
-
-
+    return steps
 
 
 def _goal_plan_ticket_ids(
@@ -19205,16 +20757,13 @@ def _goal_plan_ticket_ids(
 
     """Allocate one collision-free monotonic ID block from a frozen snapshot."""
 
-    if count < 0 or count > GOAL_TICKET_CAP:
+    if count < 0:
 
-        raise ValueError(f"goal plan ticket count {count} outside 0..{GOAL_TICKET_CAP}")
+        raise ValueError(f"goal plan ticket count {count} must be non-negative")
 
     first = next_ticket_id(board_text, history_text, history_max_ticket_id=history_max_ticket_id)
 
     return [f"T-{first + offset}" for offset in range(count)]
-
-
-
 
 
 @_state_guard
@@ -19228,11 +20777,9 @@ def goal_entry(
     """T-1100 + second-wave W2-003/W2-004: Durable goal-entry operation.
 
 
-
     The ONE canonical pivot that durably captures a NEW objective and plans it
 
     into the board. Cross-file transaction owns:
-
 
 
     LOG:   pivot DEC event (redacted objective) plus the countable Entry PLAN
@@ -19252,11 +20799,9 @@ def goal_entry(
            first plan ticket.
 
 
-
     W2-004: a missing/whitespace/normalized-empty objective is refused with
 
     ZERO writes before any handover/LOG/counter/BOARD/journal touch.
-
 
 
     T-1446 duplicate-goal idempotence: a semantic objective whose deterministic
@@ -19286,7 +20831,6 @@ def goal_entry(
         return _refuse("INVALID_GOAL", goal_err, objective=objective)
 
 
-
     # The public /goal door is an ingress authority boundary too. A model
 
     # cannot bypass start's capability policy by spelling the same bytes as
@@ -19296,7 +20840,6 @@ def goal_entry(
     # lane; never demote an active ticket, pivot intent, or reset its budget.
 
     from . import operator_task
-
 
 
     provenance = operator_task.witness(objective, root=project_root)
@@ -19310,7 +20853,6 @@ def goal_entry(
     if not authority["goal_pivot"]:
 
         from .entry import start_work
-
 
 
         captured = start_work(
@@ -19344,7 +20886,6 @@ def goal_entry(
         )
 
 
-
     root = Path(project_root)
 
     now, utc = _now(), _utc_iso()
@@ -19354,7 +20895,6 @@ def goal_entry(
     # A second delivery cannot choose another UUID and spend the same intent.
 
     op_id = "goal-entry-" + provenance["operator_origin"]["nonce"]
-
 
 
     # ONE frozen read (second-wave P0 discipline).
@@ -19372,11 +20912,9 @@ def goal_entry(
         )
 
 
-
     # --- T-1446 duplicate-goal idempotence (deterministic, no LLM guessing) --
 
     from .cold_recovery import goal_ingress_identity
-
 
 
     ingress = goal_ingress_identity(safe_objective, _identity(root))
@@ -19418,7 +20956,6 @@ def goal_entry(
             )
 
 
-
     active_ticket = None
 
     doing = [t for t in board["tickets"].values() if t["section"] == "## DOING"]
@@ -19442,14 +20979,13 @@ def goal_entry(
             )
 
 
-
     # --- LOG: pivot event ---
 
+    # The pivot text IS the objective identity: `current_binding` and every
+    # capsule derivation read everything after this prefix as the objective.
+    # The checkpoint note therefore rides the wave event, never the pivot, so a
+    # demoted active ticket cannot corrupt the grant's objective binding.
     pivot_msg = f"goal pivot -- {safe_objective}"
-
-    if active_ticket:
-
-        pivot_msg += f" (active {active_ticket} checkpointed to TODO)"
 
     pivot_event, pivot_line = _event_line(
 
@@ -19457,14 +20993,19 @@ def goal_entry(
 
     )
 
+    wave_msg = "goal_waves 0->1"
+
+    if active_ticket:
+
+        wave_msg += f" (active {active_ticket} checkpointed to TODO)"
+
     wave_event, wave_line = _event_line(
 
-        docs, pivot_event, "DEC", active_ticket, agent, "goal_waves 0->1", now, op_id
+        docs, pivot_event, "DEC", active_ticket, agent, wave_msg, now, op_id
 
     )
 
     new_log = docs["log"].text_norm.rstrip("\n") + "\n" + pivot_line + "\n" + wave_line + "\n"
-
 
 
     # --- BOARD: demote active DOING, then plan the new objective above TODO ---
@@ -19516,7 +21057,6 @@ def goal_entry(
             lines.insert(todo_idx + 1, demoted.rstrip() + "\n")
 
             new_board_text = "".join(lines)
-
 
 
     # Generate the objective's PLAN tickets (canonical TODO lines, above old
@@ -19616,7 +21156,6 @@ def goal_entry(
         new_board_text = "".join(blines)
 
 
-
     # Promote the FIRST plan ticket to DOING (SCOUT claim) so the Entry PLAN
 
     # establishes an actionable first step bound to this agent.
@@ -19640,9 +21179,7 @@ def goal_entry(
         )
 
 
-
     from . import goal_authority
-
 
 
     grant = goal_authority.grant_fields(f"E-{pivot_event}")
@@ -19724,7 +21261,6 @@ def goal_entry(
     )
 
 
-
     errors = validate_texts(
 
         new_state, new_board_text, new_log, current_agent=agent, sealed_events=docs["_history"]
@@ -19740,7 +21276,6 @@ def goal_entry(
             "proposed goal-entry state fails fast validation: " + "; ".join(errors[:5]),
 
         )
-
 
 
     targets = [
@@ -19830,7 +21365,6 @@ def goal_entry(
     from .host_authority_client import prepare_operator_goal
 
 
-
     if not prepare_operator_goal(
 
         provenance["operator_origin"], project=root, operation=op_id,
@@ -19850,31 +21384,6 @@ def goal_entry(
     return result
 
 
-
-
-
-_CONVERGE_CREW_WAIT = (
-
-    "WAIT: blocked -- crew entry is refused by the conformance gate on the "
-
-    "current receipt; run the remediation that saipen status names and "
-
-    "refresh the receipt"
-
-)
-
-_CONVERGE_CONTINUE_WAIT = (
-
-    "WAIT: blocked -- continuation is refused by the unaccepted conformance "
-
-    "red on the current receipt; run the remediation that saipen status "
-
-    "names and refresh the receipt"
-
-)
-
-
-
 def _tripped_consumer_valve_wait(root: Path, state: dict, prior_action: str) -> str | None:
 
     """Return canonical WAIT text when a bounded non-persistent goal valve is tripped."""
@@ -19882,7 +21391,6 @@ def _tripped_consumer_valve_wait(root: Path, state: dict, prior_action: str) -> 
     from .goal_authority import budget_exhausted, persistent, protocol_home
 
     from .state import parse_wait, safety_valve_wait_text
-
 
 
     if state.get("execution_intent") != "goal":
@@ -19903,11 +21411,19 @@ def _tripped_consumer_valve_wait(root: Path, state: dict, prior_action: str) -> 
 
     )
 
-    if budget_exhausted(state):
+    if budget_exhausted(state, root):
 
         return prior_wait or safety_valve_wait_text(state)
 
-    return prior_wait
+    # T-2271: a safety-valve WAIT can only state an EXHAUSTED budget. If the
+
+    # effective policy no longer exhausts (switched off, raised, counters
+
+    # reset), the persisted line is stale text nobody owns -- re-planting it
+
+    # here made switching the cap off look like it did nothing.
+
+    return None
 
 
 def _project_route(
@@ -19927,7 +21443,6 @@ def _project_route(
 ) -> str:
 
     """The gated form of a persisted DONE/none route (T-2082, T-2083).
-
 
 
     The writer and every read surface must agree on ONE executable action. The
@@ -19953,7 +21468,6 @@ def _project_route(
     from .router import gate_route as _gate_route
 
 
-
     rewritten = _gate_route(root, routed, agent=agent)
 
     if rewritten is None:
@@ -19967,7 +21481,6 @@ def _project_route(
         return command or action
 
     return command or wait
-
 
 
 @_state_guard
@@ -19991,7 +21504,6 @@ def set_converge_intent(
     """Persist a complete converge-family transition without losing work.
 
 
-
     Active ticket continuation remains exact. With no immediate ticket action,
 
     crew becomes the outer orchestration action; other converge targets retain
@@ -20003,7 +21515,6 @@ def set_converge_intent(
     root = Path(project_root)
 
     now, utc = _now(), _utc_iso()
-
 
 
     # ONE frozen snapshot for the whole converge_intent operation (second-wave
@@ -20035,7 +21546,6 @@ def set_converge_intent(
     if entry_ticket in (None, "", "none"):
 
         entry_ticket = None
-
 
 
     def mutate(text: str, event: int) -> str:
@@ -20091,7 +21601,6 @@ def set_converge_intent(
             from .router import route_next as _route_next
 
 
-
             _routed = _route_next(transitioned, _docs["board"].text_norm, current_agent=agent)
 
             next_action = _project_route(
@@ -20127,7 +21636,6 @@ def set_converge_intent(
         )
 
 
-
     extra_targets = None
 
     epoch_op_id = None
@@ -20147,7 +21655,6 @@ def set_converge_intent(
         from .paths import project_lineage_identity
 
 
-
         # CORE-004: establish lineage BEFORE planning the epoch record so the
 
         # durable carrier carries the same lineage APPLY will create. A dry-run
@@ -20158,8 +21665,7 @@ def set_converge_intent(
 
             from .journal import ensure_project_lineage, LineageRefusal
 
-            from .lock import project_writer_lock
-
+            from .lock import NOT_WRITABLE, project_writer_lock, writer_busy_payload
 
 
             try:
@@ -20177,6 +21683,30 @@ def set_converge_intent(
                     f"cannot establish project lineage for crew epoch: {exc}",
 
                 )
+
+            except PermissionError as exc:
+
+                if "WRITER_BUSY" in str(exc):
+
+                    busy = writer_busy_payload(exc)
+
+                    return _refuse(
+
+                        "WRITER_BUSY",
+
+                        busy["detail"],
+
+                        remediation=busy["remediation"],
+
+                        **({"holder": busy["holder"]} if "holder" in busy else {}),
+
+                    )
+
+                if str(exc).startswith(NOT_WRITABLE):
+
+                    return _refuse("CAPABILITY_READ_ONLY", str(exc).split(": ", 1)[1])
+
+                raise
 
         epoch_op_id = "converge_intent-" + uuid4_hex()
 
@@ -20291,9 +21821,6 @@ def set_converge_intent(
     return apply_plan(root, plan)
 
 
-
-
-
 @_state_guard
 
 def enter_ship_convergence(
@@ -20307,7 +21834,6 @@ def enter_ship_convergence(
 ) -> Result:
 
     """Atomically enter the special ``ccc`` converge/ship route.
-
 
 
     Unlike the generic converge-intent operation, this transition owns the
@@ -20343,11 +21869,9 @@ def enter_ship_convergence(
         return guard
 
 
-
     try:
 
         from freshness import compute_source_identity
-
 
 
         identity = compute_source_identity(root)
@@ -20361,7 +21885,6 @@ def enter_ship_convergence(
             f"cannot capture pre-SHIP source identity: {exc}",
 
         )
-
 
 
     op_id = "ccc-entry-" + uuid4_hex()
@@ -20457,7 +21980,6 @@ def enter_ship_convergence(
         )
 
 
-
     targets = _log_targets(docs, new_log)
 
     if refreshed_board is not None:
@@ -20467,9 +21989,7 @@ def enter_ship_convergence(
     targets.append(_target(docs["state"], ".saipen/STATE.md", "state", new_state))
 
 
-
     from .journal import source_identity_dependency
-
 
 
     preconditions = _docs_preconditions(docs, "state", "board", "log")
@@ -20549,9 +22069,6 @@ def enter_ship_convergence(
     return apply_plan(root, plan)
 
 
-
-
-
 @_state_guard
 
 def finalize_converge_intent(
@@ -20601,7 +22118,6 @@ def finalize_converge_intent(
         )
 
 
-
     def mutate(text: str, event: int) -> str:
 
         transitioned = transition_execution_intent(text, "normal")
@@ -20647,7 +22163,6 @@ def finalize_converge_intent(
             },
 
         )
-
 
 
     finalize_metadata = receipt_metadata
@@ -20731,15 +22246,11 @@ def finalize_converge_intent(
     return apply_plan(root, plan)
 
 
-
-
-
 def _candidate_home_errors(root: Path, state: dict, candidate_home: str) -> list[str]:
 
     """Closed preconditions for rebinding STATE.saipen_home to a replacement
 
     SAIPEN install (T-1003 carrier-loss wave).
-
 
 
     Proves BEFORE any write: the candidate is a real directory, its VERSION
@@ -20783,13 +22294,9 @@ def _candidate_home_errors(root: Path, state: dict, candidate_home: str) -> list
     return errors
 
 
-
-
-
 def _home_layout_errors(candidate_home: str) -> tuple[list[str], str | None]:
 
     """Prove a candidate SAIPEN install, WITHOUT judging its generation.
-
 
 
     Returns `(errors, major)`. `major` is None when the layout is so broken
@@ -20859,15 +22366,9 @@ def _home_layout_errors(candidate_home: str) -> tuple[list[str], str | None]:
     return errors, major
 
 
-
-
-
 #: Where `normalize_log` preserves the bytes it rewrote.
 
 NORMALIZE_EVIDENCE_ROOT = ".saipen/recovery/log-normalize"
-
-
-
 
 
 def _normalized_log_lines(log_text: str) -> tuple[list[str], list[str], list[str]]:
@@ -20875,9 +22376,7 @@ def _normalized_log_lines(log_text: str) -> tuple[list[str], list[str], list[str
     """`(lines, repairs, refusals)` for one active LOG text (T-1356).
 
 
-
     Two bounded repairs, each named, and everything else refuses:
-
 
 
     * a line that parses once a leading ``- `` is restored -- the shape a
@@ -20891,7 +22390,6 @@ def _normalized_log_lines(log_text: str) -> tuple[list[str], list[str], list[str
       event.
 
 
-
     A line that CARRIES an id and still will not parse is not repaired. Its id
 
     is ledger identity and guessing at the rest would fabricate history, which
@@ -20901,7 +22399,6 @@ def _normalized_log_lines(log_text: str) -> tuple[list[str], list[str], list[str
     """
 
     from .log import parse_log_line
-
 
 
     lines: list[str] = []
@@ -20949,15 +22446,11 @@ def _normalized_log_lines(log_text: str) -> tuple[list[str], list[str], list[str
     return lines, repairs, refusals
 
 
-
-
-
 @_state_guard
 
 def normalize_log(project_root: Path | str, agent: str, dry_run: bool = False) -> Result:
 
     """Make an illegal LOG line legal again, under the writer lock (T-1356).
-
 
 
     Measured live on a bound project: five lines in `.saipen/LOG.md` did not
@@ -20977,7 +22470,6 @@ def normalize_log(project_root: Path | str, agent: str, dry_run: bool = False) -
     guard, so the ONE sanctioned mutation could never succeed while the LOG was
 
     malformed. Reads, globs and greps worked; nothing else did, forever.
-
 
 
     This is the exit. It repairs SYNTAX and nothing else: the two shapes above,
@@ -21041,7 +22533,6 @@ def normalize_log(project_root: Path | str, agent: str, dry_run: bool = False) -
     from .log import parse_log_line as _parse
 
 
-
     revealed = [_parse(line) for line in normalized.splitlines()]
 
     tail = max([log_tail or 0] + [parsed["event"] for parsed in revealed if parsed])
@@ -21059,11 +22550,9 @@ def normalize_log(project_root: Path | str, agent: str, dry_run: bool = False) -
     task = state.get("task")
 
 
-
     def mutate(text: str, event: int) -> str:
 
         return patch_state(text, {"last_event": event, "updated": utc, "agent": agent})
-
 
 
     plan = _state_only_plan(
@@ -21125,15 +22614,9 @@ def normalize_log(project_root: Path | str, agent: str, dry_run: bool = False) -
     return apply_plan(root, plan)
 
 
-
-
-
 #: Where `quarantine_log_tail` preserves the LOG it cut.
 
 QUARANTINE_EVIDENCE_ROOT = ".saipen/recovery/log-foreign-tail"
-
-
-
 
 
 @_state_guard
@@ -21141,7 +22624,6 @@ QUARANTINE_EVIDENCE_ROOT = ".saipen/recovery/log-foreign-tail"
 def quarantine_log_tail(project_root: Path | str, agent: str, dry_run: bool = False) -> Result:
 
     """Cut an un-checkpointed foreign suffix off the active LOG, losslessly.
-
 
 
     The exit for the damage `log.foreign_tail_cut` proves: lines after the
@@ -21229,7 +22711,6 @@ def quarantine_log_tail(project_root: Path | str, agent: str, dry_run: bool = Fa
         from .log import parse_log_line as _parse_cut_line
 
 
-
         cut_events = [
 
             parsed for parsed in map(_parse_cut_line, cut.suffix_lines) if parsed is not None
@@ -21255,11 +22736,9 @@ def quarantine_log_tail(project_root: Path | str, agent: str, dry_run: bool = Fa
         task = None
 
 
-
     def mutate(text: str, event: int) -> str:
 
         return patch_state(text, {"last_event": event, "updated": utc, "agent": agent})
-
 
 
     plan = _state_only_plan(
@@ -21327,13 +22806,9 @@ def quarantine_log_tail(project_root: Path | str, agent: str, dry_run: bool = Fa
     return apply_plan(root, plan)
 
 
-
-
-
 def _sealed_segment_bindings(root: Path, docs: dict) -> dict[str, str] | None:
 
     """The plan's `.saipen/logs` tree binding restated as one token per file.
-
 
 
     Every plan binds the sealed history as ONE tree digest, and recovery
@@ -21351,7 +22826,6 @@ def _sealed_segment_bindings(root: Path, docs: dict) -> dict[str, str] | None:
     lands beside them.
 
 
-
     Returns None when the files read here are not the tree the snapshot was
 
     validated against: the tokens must describe the history the plan was
@@ -21363,9 +22837,7 @@ def _sealed_segment_bindings(root: Path, docs: dict) -> dict[str, str] | None:
     from .journal import hash_tree_dependency
 
 
-
     seen: dict[Path, bytes] = {}
-
 
 
     def _read_once(candidate) -> bytes:
@@ -21379,7 +22851,6 @@ def _sealed_segment_bindings(root: Path, docs: dict) -> dict[str, str] | None:
         return seen[path]
 
 
-
     if hash_tree_dependency(root / ".saipen" / "logs", read_file=_read_once) != docs.get(
 
         "_logs_digest"
@@ -21391,15 +22862,11 @@ def _sealed_segment_bindings(root: Path, docs: dict) -> dict[str, str] | None:
     return {path.relative_to(root).as_posix(): hash_bytes(raw) for path, raw in seen.items()}
 
 
-
-
-
 @_state_guard
 
 def seal_log(project_root: Path | str, agent: str, dry_run: bool = False) -> Result:
 
     """Move the active LOG, verbatim, into the next sealed segment (T-1640).
-
 
 
     CORE states a cap for the active LOG and nothing applied it: `.saipen/LOG.md`
@@ -21413,9 +22880,7 @@ def seal_log(project_root: Path | str, agent: str, dry_run: bool = False) -> Res
     2 MB against a stated ~300 / ~64 KB, reported on every validator run.
 
 
-
     One journaled operation, three targets, in this order:
-
 
 
       1. the next `.saipen/logs/LOG-NNN.md` -- the active LOG's exact bytes;
@@ -21429,13 +22894,11 @@ def seal_log(project_root: Path | str, agent: str, dry_run: bool = False) -> Res
       3. STATE `last_event`.
 
 
-
     The sealed copy lands FIRST: at no instant does the history exist only as
 
     staged journal bytes. A crash after it leaves the events in both files,
 
     and recovery rolls the two remaining targets forward.
-
 
 
     It runs in CLEAN with `## DOING` empty, the moment `phases/clean.md` gives
@@ -21465,7 +22928,6 @@ def seal_log(project_root: Path | str, agent: str, dry_run: bool = False) -> Res
         snapshot_contract_errors,
 
     )
-
 
 
     root = Path(project_root)
@@ -21631,11 +23093,9 @@ def seal_log(project_root: Path | str, agent: str, dry_run: bool = False) -> Res
     op_id = "seal-log-" + uuid4_hex()
 
 
-
     def mutate(text: str, event: int) -> str:
 
         return patch_state(text, {"last_event": event, "updated": utc, "agent": agent})
-
 
 
     plan = _state_only_plan(
@@ -21731,15 +23191,9 @@ def seal_log(project_root: Path | str, agent: str, dry_run: bool = False) -> Res
     return apply_plan(root, plan)
 
 
-
-
-
 #: How many operation ids one compaction answer lists by name; the counts are whole.
 
 _COMPACTION_ID_SHOWN = 20
-
-
-
 
 
 def _journal_debt(root: Path) -> dict:
@@ -21751,7 +23205,6 @@ def _journal_debt(root: Path) -> dict:
     bytes both hold. Bounded by those two places, never the settled ledger."""
 
     from .journal import CLEANUP_QUEUE_DIR, OPS_DIR, SETTLED_DIR
-
 
 
     ops = [p for p in (root / OPS_DIR).iterdir() if p.is_dir()] if (root / OPS_DIR).is_dir() else []
@@ -21775,13 +23228,9 @@ def _journal_debt(root: Path) -> dict:
     return {"ops": len(ops), "queued": len(queued), "staged_bytes": staged}
 
 
-
-
-
 def compact_journal(project_root: Path | str, agent: str, dry_run: bool = False) -> Result:
 
     """CLEAN step 4: bounded journal compaction, run and reported (T-1667).
-
 
 
     `journal.compact_committed` under the project writer lock: terminal
@@ -21807,7 +23256,6 @@ def compact_journal(project_root: Path | str, agent: str, dry_run: bool = False)
     from .journal import LEGACY_SWEEP_MARKER, compact_committed, enqueue_legacy_staged
 
     from .lock import project_writer_lock
-
 
 
     root = Path(project_root)
@@ -21855,7 +23303,6 @@ def compact_journal(project_root: Path | str, agent: str, dry_run: bool = False)
     except PermissionError as exc:
 
         from .lock import writer_busy_payload
-
 
 
         busy = writer_busy_payload(exc)
@@ -21927,15 +23374,11 @@ def compact_journal(project_root: Path | str, agent: str, dry_run: bool = False)
     )
 
 
-
-
-
 @_state_guard
 
 def scrub_board(project_root: Path | str, agent: str, dry_run: bool = False) -> Result:
 
     """Prune the closed BOARD records nothing pins, keeping their bytes (T-1640).
-
 
 
     The second half of the same defect `seal_log` closes: `phases/clean.md`
@@ -21947,7 +23390,6 @@ def scrub_board(project_root: Path | str, agent: str, dry_run: bool = False) -> 
     engine verb pruned a record. `board_scrub` owns WHICH records may go; this
 
     owns the move.
-
 
 
     One journaled plan: the pruned rows land verbatim under
@@ -21969,7 +23411,6 @@ def scrub_board(project_root: Path | str, agent: str, dry_run: bool = False) -> 
     """
 
     from .journal import hash_file_dependency, hash_tree_dependency
-
 
 
     root = Path(project_root)
@@ -22285,9 +23726,6 @@ def scrub_board(project_root: Path | str, agent: str, dry_run: bool = False) -> 
     return apply_plan(root, plan)
 
 
-
-
-
 @_state_guard
 
 def migrate_saipen_generation(
@@ -22297,7 +23735,6 @@ def migrate_saipen_generation(
 ) -> Result:
 
     """Record that this project's state belongs to its home's generation.
-
 
 
     T-1352. `saipen_version` is the protocol MAJOR the state was written
@@ -22315,7 +23752,6 @@ def migrate_saipen_generation(
     canonical file by hand -- which the guard correctly forbids. A guard whose
 
     refusal has no exit is a dead end, so this is the exit.
-
 
 
     It RECORDS, it does not upgrade: no state is rewritten into another
@@ -22407,7 +23843,6 @@ def migrate_saipen_generation(
     task = state.get("task")
 
 
-
     # T-147: recording a generation means recording the WHOLE generation.
 
     # `saipen_version` is only one axis of that identity -- the home's STYLE.md
@@ -22427,7 +23862,6 @@ def migrate_saipen_generation(
     from .state import running_home
 
 
-
     identity: dict[str, object] = {"saipen_version": int(major)}
 
     if Path(home).resolve() == running_home():
@@ -22439,7 +23873,6 @@ def migrate_saipen_generation(
             identity["style_contract"] = style
 
     identity.update(_schema_upgrade_owned(state))
-
 
 
     def mutate(text: str, event: int) -> str:
@@ -22461,7 +23894,6 @@ def migrate_saipen_generation(
             },
 
         )
-
 
 
     plan = _state_only_plan(
@@ -22529,9 +23961,6 @@ def migrate_saipen_generation(
     return apply_plan(root, plan)
 
 
-
-
-
 def _commit_rebound_home(
 
     root: Path,
@@ -22555,7 +23984,6 @@ def _commit_rebound_home(
 ) -> Result:
 
     """Journal ONE STATE-only home-pointer update (the rebind body).
-
 
 
     Shared by the explicit `rebind_saipen_home` and the automatic
@@ -22600,7 +24028,6 @@ def _commit_rebound_home(
     task = state.get("task")
 
 
-
     def mutate(text: str, event: int) -> str:
 
         return patch_state(
@@ -22620,7 +24047,6 @@ def _commit_rebound_home(
             },
 
         )
-
 
 
     payload: dict = {"ok": True, "code": code, "saipen_home": resolved_home}
@@ -22672,9 +24098,6 @@ def _commit_rebound_home(
     return apply_plan(root, plan)
 
 
-
-
-
 def rebind_home_auto(
 
     project_root: Path | str,
@@ -22702,13 +24125,11 @@ def rebind_home_auto(
     )
 
 
-
     root = Path(project_root)
 
     read_once = _read(root, allow_dead_home=True)
 
     _docs, state, _board, _tail = read_once
-
 
 
     current_home = str(state.get("saipen_home") or "").strip()
@@ -22736,13 +24157,10 @@ def rebind_home_auto(
         current_posix = current_home
 
 
-
     from .install_identity import diagnose_install_mismatch
 
 
-
     diag = diagnose_install_mismatch(state.get("saipen_home"), running_home_path=engine_root)
-
 
 
     if current_home and current_problem is None and not diag["is_blocking"]:
@@ -22771,7 +24189,33 @@ def rebind_home_auto(
 
         )
 
+    # T-2292 / SAIHANDOFF IX Wave A: `--auto` recovers DEAD, unreadable and
+    # stale-generation homes. A USABLE home whose bytes merely diverge from
+    # the executing engine is none of those: converging it silently is the
+    # measured E-25434 / E-25437 / E-25523 oscillation, where two legitimate
+    # installs of one release (the dev source with pending deltas and its
+    # installed projection) flip the binding on every alternate invocation.
+    # Only a strictly NEWER running generation upgrades a usable binding
+    # automatically; anything else needs the operator's explicit
+    # `saipen rebind-home <candidate-home-path>`.
 
+    from .install_identity import generation_upgrade
+
+    from .state import HOME_USABLE, persisted_home_access
+
+    if current_home and diag.get("status") == "DIVERGENT":
+        home_access, _home_reason = persisted_home_access(current_home)
+        if home_access == HOME_USABLE and not generation_upgrade(diag):
+            return _refuse(
+                "HOME_STABLE",
+                f"STATE.saipen_home {current_home!r} is usable and the running "
+                "engine is the same or an older generation: a healthy binding "
+                "is not converged by --auto (the E-25434/E-25437/E-25523 "
+                "oscillation); run saipen through the install STATE names, or "
+                "name the replacement explicitly with "
+                "saipen rebind-home <candidate-home-path>",
+                next_action="saipen rebind-home <candidate-home-path>",
+            )
 
     tried: list[dict] = []
 
@@ -22876,7 +24320,6 @@ def rebind_home_auto(
         )
 
 
-
     return _refuse(
 
         "HOME_REQUIRED",
@@ -22892,9 +24335,6 @@ def rebind_home_auto(
     )
 
 
-
-
-
 def rebind_saipen_home(
 
     project_root: Path | str, agent: str, candidate_home: str, dry_run: bool = False
@@ -22902,7 +24342,6 @@ def rebind_saipen_home(
 ) -> Result:
 
     """Rebind STATE.saipen_home to a VERIFIED replacement SAIPEN install.
-
 
 
     This is the ONE explicit recovery path for a dead bootloader pointer
@@ -22944,7 +24383,6 @@ def rebind_saipen_home(
     _docs, state, _board, _tail = read_once
 
     from .state import CODE_HOME_INACCESSIBLE, HOME_INACCESSIBLE, persisted_home_access
-
 
 
     access, access_reason = persisted_home_access(state.get("saipen_home"))
@@ -22996,9 +24434,6 @@ def rebind_saipen_home(
     )
 
 
-
-
-
 @_state_guard
 
 def handover_agent(
@@ -23022,7 +24457,6 @@ def handover_agent(
     """The ONE explicit agent-handover operation (T-1006).
 
 
-
     CORE.md section 1.4 and BOOT.md: the seat is inherited from STATE.agent,
 
     and it changes only for a genuinely different actor -- and when it does,
@@ -23036,7 +24470,6 @@ def handover_agent(
     (LOG first, STATE last), so an explicit `--agent <id>` override can never
 
     overwrite STATE.agent silently before the handover is recorded.
-
 
 
     Second-wave W2-002: a handover is only ever SAFE when STATE.agent stays
@@ -23058,13 +24491,11 @@ def handover_agent(
     diverge from the only live active claim.
 
 
-
     A no-op refusal (VALIDATION_FAILED) is returned when the requested agent
 
     already IS the persisted seat -- nothing to record, no write. `dry_run`
 
     renders the same plan with ZERO writes.
-
 
 
     `now` pins the ONE frozen operation instant (deterministic evaluation, CORE
@@ -23108,7 +24539,6 @@ def handover_agent(
     old_label = old or "(none)"
 
     op_id = "handover-" + uuid4_hex()
-
 
 
     # --- W2-002: active-claim awareness -----------------------------------
@@ -23220,7 +24650,6 @@ def handover_agent(
             )
 
 
-
     # --- LOG: handover DEC (names old -> new, records any claim transfer) ---
 
     pivot_msg = f"agent handover {old_label} -> {new_agent}"
@@ -23242,7 +24671,6 @@ def handover_agent(
     new_log = docs["log"].text_norm.rstrip("\n") + "\n" + pivot_line + "\n"
 
 
-
     # --- STATE: seat change ONLY (no phase/task/next_action touch) ---------
 
     new_state = patch_state(
@@ -23260,7 +24688,6 @@ def handover_agent(
         },
 
     )
-
 
 
     # Validate against the NEW board text so the claim transfer is checked,
@@ -23284,7 +24711,6 @@ def handover_agent(
             "proposed handover fails fast validation: " + "; ".join(errors[:5]),
 
         )
-
 
 
     targets = [
@@ -23354,13 +24780,7 @@ def handover_agent(
     return apply_plan(root, plan)
 
 
-
-
-
 _SEAT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
-
-
-
 
 
 @_state_guard
@@ -23388,7 +24808,6 @@ def handoff_claim(
     """`saipen handoff T-### --to AGENT`: move a LIVE claim on purpose (T-1487).
 
 
-
     A plain `claim` never takes a live foreign claim, and that stays. This is
 
     the deliberate case the lease wait cannot tell apart from a vanished
@@ -23410,7 +24829,6 @@ def handoff_claim(
     """
 
     from . import handoff as _handoff
-
 
 
     root = Path(project_root)
@@ -23544,9 +24962,6 @@ def handoff_claim(
     )
 
 
-
-
-
 @_state_guard
 
 def reauthorize_valve(
@@ -23575,7 +24990,7 @@ def reauthorize_valve(
 
     tickets = state.get("goal_tickets") or 0
 
-    if not budget_exhausted(state):
+    if not budget_exhausted(state, root):
 
         return _refuse(
 
@@ -23590,14 +25005,12 @@ def reauthorize_valve(
         )
 
 
-
     from . import goal_authority
 
     from .state import binding_brake, parse_wait
 
 
-
-    brake = binding_brake(state)
+    brake = binding_brake(state, root=root)
 
     other_brake = bool(brake and not (
 
@@ -23646,7 +25059,6 @@ def reauthorize_valve(
         )
 
 
-
     checkpoint_review = None
 
     if authority["mode"] == "checkpoint":
@@ -23656,10 +25068,9 @@ def reauthorize_valve(
         from .state import goal_valve_wait_is_proven
 
 
-
         counts = _derived_goal_counters(_docs["_history"].events)
 
-        if not goal_valve_wait_is_proven(state, counts):
+        if not goal_valve_wait_is_proven(state, counts, root=root):
 
             return _refuse(
 
@@ -23692,7 +25103,6 @@ def reauthorize_valve(
             "counter_history": "verified", "authority": "verified",
 
         }
-
 
 
     def mutate(text: str, event: int) -> str:
@@ -23750,7 +25160,6 @@ def reauthorize_valve(
         from .router import route_next as _route_next
 
 
-
         # The audit projection is the caller's job (route_next stays pure and
 
         # never touches the filesystem); SOURCE-AUDIT-INBOX-01 ranks a fresh
@@ -23776,7 +25185,6 @@ def reauthorize_valve(
             cleared = patch_state(cleared, {"next_action": _routed["action"]})
 
         return cleared
-
 
 
     plan = _state_only_plan(
@@ -23822,9 +25230,6 @@ def reauthorize_valve(
         return _render_plan(plan)
 
     return apply_plan(root, plan)
-
-
-
 
 
 @_state_guard
@@ -23879,7 +25284,7 @@ def stop_checkpoint(
 
     # goal safety valve is tripped, the resumable action IS the valve's WAIT
 
-    # (MAINTENANCE § 2.4): a routine continuation must never disguise an
+    # (MAINTENANCE Р вЂ™Р’В§ 2.4): a routine continuation must never disguise an
 
     # exhausted goal loop. Counters and intent stay untouched.
 
@@ -23889,7 +25294,7 @@ def stop_checkpoint(
 
         na = _current_na
 
-    elif budget_exhausted(state):
+    elif budget_exhausted(state, root):
 
         na = (
 
@@ -23902,7 +25307,6 @@ def stop_checkpoint(
     else:
 
         na = f"PHASE {phase} {task}" if task and task != "none" else "saipen continue"
-
 
 
     op_id = "stop-" + uuid4_hex()
@@ -24018,7 +25422,6 @@ def stop_checkpoint(
     from .response_surface import canonical_facts, digest_from_facts, STOP_HANDBACK
 
     from .chat_style import running_style_contract
-
 
 
     response_facts = canonical_facts(root)
@@ -24176,17 +25579,10 @@ def stop_checkpoint(
     return apply_plan(root, plan)
 
 
-
-
-
 # ------------------------------------------------------- release scope (T-994)
 
 
-
 RELEASE_SCOPE_DIR = ".saipen/kitchen/release_scope"
-
-
-
 
 
 def release_scope_hash(raw: bytes) -> str:
@@ -24196,11 +25592,7 @@ def release_scope_hash(raw: bytes) -> str:
     import hashlib
 
 
-
     return hashlib.sha256(raw).hexdigest()
-
-
-
 
 
 def release_scope_matches(raw: bytes, expected) -> bool:
@@ -24218,17 +25610,13 @@ def release_scope_matches(raw: bytes, expected) -> bool:
     return release_scope_hash(raw)[: len(expected)] == expected
 
 
-
-
-
 def _plan_record_scope(
 
     root: Path, ticket_id: str, agent: str, paths: list[str], now: str, utc: str
 
 ) -> OperationPlan | Result:
 
-    """PLAN the exact reviewed release scope for a ticket (T-994 / § 2).
-
+    """PLAN the exact reviewed release scope for a ticket (T-994 / Р вЂ™Р’В§ 2).
 
 
     The scope is the model's EXACT reviewed file list -- never inferred from
@@ -24344,7 +25732,6 @@ def _plan_record_scope(
         from freshness import compute_source_identity
 
 
-
         ident = compute_source_identity(root)
 
     except Exception as exc:
@@ -24367,7 +25754,7 @@ def _plan_record_scope(
 
         elif not fp.exists():
 
-            # Deletion intent (T-994 / § 2): a reviewed removal is a scope
+            # Deletion intent (T-994 / Р вЂ™Р’В§ 2): a reviewed removal is a scope
 
             # path too -- recorded as JSON null so APPLY stages `git add -u`
 
@@ -24378,16 +25765,31 @@ def _plan_record_scope(
             import subprocess
 
 
+            try:
 
-            tracked = subprocess.run(
+                tracked = subprocess.run(
 
-                ["git", "-C", str(root), "ls-files", "--error-unmatch", "--", rel],
+                    ["git", "-C", str(root), "ls-files", "--error-unmatch", "--", rel],
 
-                capture_output=True,
+                    capture_output=True,
 
-                check=False,
+                    timeout=15.0,
 
-            )
+                    check=False,
+
+                )
+
+            except (OSError, subprocess.SubprocessError) as exc:
+
+                return _refuse(
+
+                    "SOURCE_SCOPE_MISSING",
+
+                    f"cannot verify tracked status of deleted scope path {rel}: {exc}",
+
+                    ticket=ticket_id,
+
+                )
 
             if tracked.returncode != 0:
 
@@ -24418,7 +25820,6 @@ def _plan_record_scope(
     from .paths import project_lineage_identity
 
 
-
     record = {
 
         "schema_version": 2,
@@ -24442,7 +25843,6 @@ def _plan_record_scope(
     }
 
     content = json.dumps(record, indent=2, sort_keys=True) + "\n"
-
 
 
     event, line = _event_line(
@@ -24472,7 +25872,6 @@ def _plan_record_scope(
     new_state = patch_state(docs["state"].text_norm, owned)
 
 
-
     errors = validate_texts(
 
         new_state,
@@ -24496,7 +25895,6 @@ def _plan_record_scope(
             "proposed scope state fails fast validation: " + "; ".join(errors[:5]),
 
         )
-
 
 
     scope_rel = f"{RELEASE_SCOPE_DIR}/{ticket_id}.json"
@@ -24526,7 +25924,6 @@ def _plan_record_scope(
     ]
 
     from .journal import source_identity_dependency
-
 
 
     preconditions = _docs_preconditions(docs, "state", "board", "log")
@@ -24568,9 +25965,6 @@ def _plan_record_scope(
     )
 
 
-
-
-
 @_state_guard
 
 def record_scope(
@@ -24579,7 +25973,7 @@ def record_scope(
 
 ) -> Result:
 
-    """Journal the exact reviewed release scope for a ticket (T-994 / § 2)."""
+    """Journal the exact reviewed release scope for a ticket (T-994 / Р вЂ™Р’В§ 2)."""
 
     root = Path(project_root)
 
@@ -24595,8 +25989,7 @@ def record_scope(
 
         from .journal import ensure_project_lineage, LineageRefusal
 
-        from .lock import project_writer_lock
-
+        from .lock import NOT_WRITABLE, project_writer_lock, writer_busy_payload
 
 
         try:
@@ -24615,6 +26008,30 @@ def record_scope(
 
             )
 
+        except PermissionError as exc:
+
+            if "WRITER_BUSY" in str(exc):
+
+                busy = writer_busy_payload(exc)
+
+                return _refuse(
+
+                    "WRITER_BUSY",
+
+                    busy["detail"],
+
+                    remediation=busy["remediation"],
+
+                    **({"holder": busy["holder"]} if "holder" in busy else {}),
+
+                )
+
+            if str(exc).startswith(NOT_WRITABLE):
+
+                return _refuse("CAPABILITY_READ_ONLY", str(exc).split(": ", 1)[1])
+
+            raise
+
     now, utc = _now(), _utc_iso()
 
     plan = _plan_record_scope(root, ticket_id, agent, paths, now, utc)
@@ -24628,9 +26045,6 @@ def record_scope(
         return _render_plan(plan)
 
     return apply_plan(root, plan)
-
-
-
 
 
 def _improve_gate_plan(
@@ -24830,9 +26244,6 @@ def _improve_gate_plan(
     )
 
 
-
-
-
 @_state_guard
 
 def hold_improve(
@@ -24852,7 +26263,6 @@ def hold_improve(
 ) -> Result:
 
     """Persist the typed no-improve-before-gate constraint (T-1415).
-
 
 
     The operator's temporary policy -- do not start another Improve cycle
@@ -24922,9 +26332,6 @@ def hold_improve(
     return apply_plan(root, plan)
 
 
-
-
-
 @_state_guard
 
 def release_improve(project_root: Path | str, agent: str, dry_run: bool = False) -> Result:
@@ -24946,20 +26353,14 @@ def release_improve(project_root: Path | str, agent: str, dry_run: bool = False)
     return apply_plan(root, plan)
 
 
-
-
-
-# ------------------------------------------- first-publish wait (T-994 / § 11)
-
-
-
+# ------------------------------------------- first-publish wait (T-994 / Р вЂ™Р’В§ 11)
 
 
 def _sanitize_remote(url: str) -> str:
 
     """Endpoint identity without credentials, normalized so `file://V:\\x`
 
-    and `file://V:/x` are the same endpoint (T-994 / § 11)."""
+    and `file://V:/x` are the same endpoint (T-994 / Р вЂ™Р’В§ 11)."""
 
     url = url.strip()
 
@@ -24978,9 +26379,6 @@ def _sanitize_remote(url: str) -> str:
     return url.replace(chr(92), "/")
 
 
-
-
-
 def _plan_first_publish_wait(
 
     root: Path, agent: str, remote_name: str, now: str, utc: str
@@ -24988,7 +26386,6 @@ def _plan_first_publish_wait(
 ) -> OperationPlan | Result:
 
     """PLAN the canonical first-publish WAIT checkpoint.
-
 
 
     ZERO commit/tag/push: the WAIT is a journaled canonical checkpoint that
@@ -25106,9 +26503,6 @@ def _plan_first_publish_wait(
     )
 
 
-
-
-
 @_state_guard
 
 def record_first_publish_wait(
@@ -25117,7 +26511,7 @@ def record_first_publish_wait(
 
 ) -> Result:
 
-    """Park STATE on the canonical first-publish WAIT (T-994 / § 11)."""
+    """Park STATE on the canonical first-publish WAIT (T-994 / Р вЂ™Р’В§ 11)."""
 
     root = Path(project_root)
 
@@ -25136,13 +26530,9 @@ def record_first_publish_wait(
     return apply_plan(root, plan)
 
 
-
-
-
 def _first_publish_wait_journaled(docs: dict) -> bool:
 
     """Has the release engine actually journaled a first-publish WAIT event?
-
 
 
     The prose prefix in STATE.next_action is NOT evidence that the gate fired.
@@ -25166,7 +26556,6 @@ def _first_publish_wait_journaled(docs: dict) -> bool:
     gate actually fired.
 
 
-
     This does NOT grant publication authority over an established remote:
 
     `execute_release` recomputes `first_publish_wait` from the live
@@ -25180,7 +26569,6 @@ def _first_publish_wait_journaled(docs: dict) -> bool:
     """
 
     from .log import parse_log_line
-
 
 
     for line in docs["_history"].event_lines:
@@ -25202,9 +26590,6 @@ def _first_publish_wait_journaled(docs: dict) -> bool:
     return False
 
 
-
-
-
 def _plan_first_publish_confirm(
 
     root: Path, agent: str, remote_name: str, visibility: str, now: str, utc: str
@@ -25214,7 +26599,6 @@ def _plan_first_publish_confirm(
     """PLAN the canonical first-publish confirmation record.
 
 
-
     Confirmation is canonical evidence, never chat memory: the confirming
 
     agent journal-records the repo name + public/private decision into STATE
@@ -25222,7 +26606,6 @@ def _plan_first_publish_confirm(
     bound to the exact remote identity, so a later `saipen ship` can verify
 
     the publication is authorized for THIS endpoint.
-
 
 
     The precondition is journaled evidence that a first-publish gate actually
@@ -25378,9 +26761,6 @@ def _plan_first_publish_confirm(
     )
 
 
-
-
-
 @_state_guard
 
 def confirm_first_publish(
@@ -25389,7 +26769,7 @@ def confirm_first_publish(
 
 ) -> Result:
 
-    """Record canonical first-publish confirmation (T-994 / § 11)."""
+    """Record canonical first-publish confirmation (T-994 / Р вЂ™Р’В§ 11)."""
 
     root = Path(project_root)
 
@@ -25408,9 +26788,6 @@ def confirm_first_publish(
     return apply_plan(root, plan)
 
 
-
-
-
 # ------------------------------------------------------------------ helpers
 
 def _identity(root: Path) -> str:
@@ -25418,11 +26795,7 @@ def _identity(root: Path) -> str:
     from .paths import project_identity
 
 
-
     return project_identity(root)
-
-
-
 
 
 def _plan_crew_closure(
@@ -25560,7 +26933,6 @@ def _plan_crew_closure(
     from .router import route_next
 
 
-
     new_board = docs["board"].text_norm
 
     routed = route_next(new_state, new_board, current_agent=agent)
@@ -25656,9 +27028,6 @@ def _plan_crew_closure(
     )
 
 
-
-
-
 def _is_converge_intent_epoch(value: object) -> bool:
 
     """True only for the exact op-id shape minted by set_converge_intent."""
@@ -25670,9 +27039,6 @@ def _is_converge_intent_epoch(value: object) -> bool:
     )
 
 
-
-
-
 def _plan_defer_for_crew(
 
     root: Path, ticket_id: str, agent: str, crew_epoch: str, now: str, utc: str
@@ -25682,7 +27048,6 @@ def _plan_defer_for_crew(
     """PLAN the crew-deferred closure of an ordinary ticket (T-1003 sweep,
 
     hostile finding 3/4).
-
 
 
     Under an active `converge_target: crew`, an ordinary ticket that reaches
@@ -25700,7 +27065,6 @@ def _plan_defer_for_crew(
     later DERIVED from these receipts and fed to the ordinary release executor.
 
 
-
     Gate (mirrors _plan_finish_ticket): phase SHIP + task == ticket + exactly
 
     one ## DOING ticket + a recorded release scope bound to this project and
@@ -25712,7 +27076,6 @@ def _plan_defer_for_crew(
     """
 
     import json as _json
-
 
 
     op_id = "crew-defer-" + uuid4_hex()
@@ -25832,7 +27195,6 @@ def _plan_defer_for_crew(
         )
 
 
-
     # The exact reviewed release scope must already exist and bind THIS
 
     # project and the reviewed source identity (item 5: derived, never a new
@@ -25884,7 +27246,6 @@ def _plan_defer_for_crew(
         from .paths import project_lineage_identity
 
 
-
         live_lineage = project_lineage_identity(root)
 
         if not live_lineage or live_lineage != record_lineage:
@@ -25926,7 +27287,6 @@ def _plan_defer_for_crew(
         from freshness import compute_source_identity
 
 
-
         ident = compute_source_identity(root)
 
     except Exception as exc:
@@ -25948,7 +27308,6 @@ def _plan_defer_for_crew(
             f"re-record the scope before deferring {ticket_id}",
 
         )
-
 
 
     # CORE-002 parity (TEST-29-F1): DEFER is a closure, so it carries the
@@ -26008,7 +27367,6 @@ def _plan_defer_for_crew(
         )
 
 
-
     # T-1379 parity (TEST-29-F1 source half): the request's own clause is
 
     # discharged by the Work's own verification evidence at the one moment
@@ -26066,7 +27424,6 @@ def _plan_defer_for_crew(
         )
 
 
-
     # Closure targets (same cross-file transaction as a real ship closure).
 
     # T-1015: the PLAN CAS token is derived from the ALREADY-SAMPLED
@@ -26082,7 +27439,6 @@ def _plan_defer_for_crew(
     # post-PLAN change still fails STALE_STATE with zero writes.
 
     from .journal import source_identity_dependency
-
 
 
     run_event, run_line = _producer_event(
@@ -26154,13 +27510,11 @@ def _plan_defer_for_crew(
     from .router import route_next
 
 
-
     routed = route_next(new_state, new_board, current_agent=agent)
 
     if routed.get("ok") and routed.get("action") != "saipen continue":
 
         new_state = patch_state(new_state, {"next_action": routed["action"]})
-
 
 
     errors = validate_texts(
@@ -26178,7 +27532,6 @@ def _plan_defer_for_crew(
             "proposed defer state fails fast validation: " + "; ".join(errors[:5]),
 
         )
-
 
 
     targets = [
@@ -26268,9 +27621,6 @@ def _plan_defer_for_crew(
     )
 
 
-
-
-
 @_state_guard
 
 def defer_for_crew(
@@ -26280,7 +27630,6 @@ def defer_for_crew(
 ) -> Result:
 
     """Close an ordinary SHIP ticket as crew-deferred (public DEFER_FOR_CREW).
-
 
 
     Structured defer receipt committed through the journal (operation
@@ -26306,9 +27655,6 @@ def defer_for_crew(
         return _render_plan(plan)
 
     return apply_plan(root, plan)
-
-
-
 
 
 def _plan_clear_wait_role(
@@ -26360,7 +27706,6 @@ def _plan_clear_wait_role(
         )
 
     from .board import blocker_class
-
 
 
     blocker = ticket.get("fields", {}).get("blocker", "")
@@ -26470,9 +27815,6 @@ def _plan_clear_wait_role(
     )
 
 
-
-
-
 @_state_guard
 
 def clear_wait_role(
@@ -26498,9 +27840,6 @@ def clear_wait_role(
         return _render_plan(plan)
 
     return apply_plan(root, plan)
-
-
-
 
 
 def _plan_crew_run(
@@ -26676,9 +28015,6 @@ def _plan_crew_run(
     )
 
 
-
-
-
 @_state_guard
 
 def record_crew_run(
@@ -26746,9 +28082,6 @@ def record_crew_run(
     return apply_plan(root, plan)
 
 
-
-
-
 def _plan_producer_integration(
 
     root: Path,
@@ -26780,7 +28113,6 @@ def _plan_producer_integration(
 ) -> OperationPlan | Result:
 
     """PLAN a structured producer INTEGRATION EDGE (T-1003 findings 11/12).
-
 
 
     The package was prepared against S0 (input_source) and its payload was
@@ -26932,9 +28264,6 @@ def _plan_producer_integration(
     )
 
 
-
-
-
 @_state_guard
 
 def record_producer_integration(
@@ -27010,9 +28339,6 @@ def record_producer_integration(
     return apply_plan(root, plan)
 
 
-
-
-
 def _plan_convergence_stage(
 
     root: Path,
@@ -27046,7 +28372,6 @@ def _plan_convergence_stage(
     convergence verdict consumed by SC-7 and the crew gate.
 
 
-
     The op computes and binds the source identity itself (no caller-supplied
 
     identity can be fabricated); stage G (CLEAN) additionally derives its
@@ -27058,7 +28383,6 @@ def _plan_convergence_stage(
     """
 
     from .convergence import CONVERGENCE_STAGES, STAGE_NAMES, STAGE_VERDICTS
-
 
 
     if stage not in CONVERGENCE_STAGES:
@@ -27092,7 +28416,6 @@ def _plan_convergence_stage(
         from freshness import compute_source_identity
 
 
-
         ident = compute_source_identity(root)
 
     except Exception as exc:
@@ -27103,7 +28426,7 @@ def _plan_convergence_stage(
 
         )
 
-    # §3/§5 Conformance Closure: the canonical test gates (E/H) and the CLEAN
+    # Р вЂ™Р’В§3/Р вЂ™Р’В§5 Conformance Closure: the canonical test gates (E/H) and the CLEAN
 
     # exit (G) MUST be backed by a REAL, CURRENT conformance receipt. Prose
 
@@ -27112,7 +28435,6 @@ def _plan_convergence_stage(
     # so the gate helper derives satisfaction from the canonical receipt only.
 
     from .conformance import clean_exit_allowed, convergence_stage_satisfied
-
 
 
     if stage in ("E", "H"):
@@ -27300,7 +28622,6 @@ def _plan_convergence_stage(
     from .journal import source_identity_dependency
 
 
-
     preconditions = _docs_preconditions(docs, "state", "board", "log")
 
     preconditions["."] = source_identity_dependency(ident)
@@ -27340,9 +28661,6 @@ def _plan_convergence_stage(
     )
 
 
-
-
-
 @_state_guard
 
 def record_convergence(
@@ -27364,7 +28682,6 @@ def record_convergence(
 ) -> Result:
 
     """Commit one structured canonical convergence-stage receipt.
-
 
 
     PUBLIC convergence operation (Wave 2 item 1): the canonical E-I sequence
@@ -27396,9 +28713,6 @@ def record_convergence(
         return _render_plan(plan)
 
     return apply_plan(root, plan)
-
-
-
 
 
 def _render_plan(plan: OperationPlan) -> Result:
@@ -27675,15 +28989,20 @@ def reconcile_source_index(project_root: Path | str, agent: str, receipt_ids=Non
     report = source_reindex.plan(root)
     if not report.get("ok"):
         return _refuse("VALIDATION_FAILED", report.get("detail") or "the plan is unreadable")
+    _writable_states = (
+        source_reindex.RECOVERABLE_STATES
+        + source_reindex.ALLOCATOR_REPAIR_STATES
+        + (source_reindex.SEED_HEAD_ARCHIVED,)
+    )
     recoverable = {
         entry["receipt_id"]: entry
         for entry in report.get("entries") or ()
-        if entry.get("state") in source_reindex.RECOVERABLE_STATES
+        if entry.get("state") in _writable_states
     }
     no_evidence = {
         entry["receipt_id"]: entry
         for entry in report.get("entries") or ()
-        if entry.get("state") not in source_reindex.RECOVERABLE_STATES
+        if entry.get("state") not in _writable_states
     }
     if receipt_ids:
         requested_ids = sorted({str(item) for item in receipt_ids})
@@ -27704,7 +29023,7 @@ def reconcile_source_index(project_root: Path | str, agent: str, receipt_ids=Non
             )
     else:
         requested_ids = sorted(recoverable)
-    if not requested_ids:
+    if not requested_ids and not (report.get("allocator") or {}).get("lagging"):
         return Result(
             ok=True,
             code="NOTHING_TO_RECONCILE",
@@ -27737,8 +29056,24 @@ def reconcile_source_index(project_root: Path | str, agent: str, receipt_ids=Non
     if not isinstance(tombstones, dict):
         return _refuse("VALIDATION_FAILED", "the intake index has no tombstone surface")
     active = index.get("active") or {}
+    if not isinstance(active, dict):
+        return _refuse("VALIDATION_FAILED", "the intake index has no active surface")
+    # T-1610: an ACTIVE entry whose proven terminal record is a retirement
+    # (ACTIVE_RETIRED) or a seed-regressed head over a proven closed bundle
+    # (SEED_HEAD_ARCHIVED) is consumed by the same journaled move; every
+    # other ACTIVE id stays the refusal it always was.
+    consumed_active: list[str] = []
     resumed: list[str] = []
     for receipt_id in requested_ids:
+        entry_state = recoverable[receipt_id].get("state")
+        if entry_state in (
+            source_reindex.ACTIVE_RETIRED,
+            source_reindex.SEED_HEAD_ARCHIVED,
+        ):
+            if receipt_id in active:
+                consumed_active.append(receipt_id)
+            tombstones[receipt_id] = recoverable[receipt_id]["tombstone"]
+            continue
         if receipt_id in active:
             return _refuse(
                 "VALIDATION_FAILED",
@@ -27763,6 +29098,24 @@ def reconcile_source_index(project_root: Path | str, agent: str, receipt_ids=Non
             resumed.append(receipt_id)
             continue
         tombstones[receipt_id] = recoverable[receipt_id]["tombstone"]
+    for receipt_id in consumed_active:
+        active.pop(receipt_id, None)
+    # T-1610: registering ids past a lagging allocator without raising it
+    # would leave the index refusing every subsequent read -- the exact
+    # trap the SRC-161 close fell into. Raise next_id above every id this
+    # transaction registers, in the same journaled index write.
+    allocator_before = source_reindex.allocator_lag(index)
+    highest_written = allocator_before["highest_registered"]
+    for receipt_id in requested_ids:
+        try:
+            highest_written = max(highest_written, int(str(receipt_id).split("-", 1)[1]))
+        except (IndexError, ValueError):
+            continue
+    allocator_after = allocator_before["next_id"]
+    if not isinstance(allocator_after, int) or isinstance(allocator_after, bool):
+        allocator_after = 1
+    allocator_after = max(allocator_after, highest_written + 1)
+    index["next_id"] = allocator_after
     new_bytes = (
         _json.dumps(index, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     ).encode("utf-8")
@@ -27776,10 +29129,12 @@ def reconcile_source_index(project_root: Path | str, agent: str, receipt_ids=Non
         _actor_provenance(
             state,
             agent,
-            f"source index reconciled -- {len(requested_ids)} archived bundle(s) re-registered "
-            f"as closed tombstones from bytes on disk ({', '.join(requested_ids[:6])}"
+            f"source index reconciled -- {len(requested_ids)} bundle(s) re-registered "
+            f"from bytes on disk ({', '.join(requested_ids[:6])}"
             + (" ..." if len(requested_ids) > 6 else "")
-            + ") after the index lost them",
+            + f") after the index lost them; allocator next_id "
+            f"{allocator_before['next_id']} -> {allocator_after}; "
+            f"consumed active projections: {', '.join(consumed_active) or 'none'}",
         ),
         now,
         op_id,
@@ -27814,13 +29169,21 @@ def reconcile_source_index(project_root: Path | str, agent: str, receipt_ids=Non
     # half-registered.
     tombstone_targets: list[TargetPlan] = []
     for receipt_id in requested_ids:
-        preconditions[f".saipen/archive/source/{receipt_id}.meta.json"] = hash_bytes(
-            (root / ".saipen/archive/source" / f"{receipt_id}.meta.json").read_bytes()
+        entry = recoverable[receipt_id]
+        # Retire-first bundles prove themselves under archive/retired/, never
+        # archive/source/; bind whichever carrier actually proved the record.
+        meta_rel = (
+            f".saipen/archive/retired/{receipt_id}.meta.json"
+            if entry.get("state") in source_reindex.ALLOCATOR_REPAIR_STATES
+            else f".saipen/archive/source/{receipt_id}.meta.json"
         )
+        meta_path = root / meta_rel
+        if meta_path.is_file():
+            preconditions[meta_rel] = hash_bytes(meta_path.read_bytes())
         tomb_rel = f".saipen/intake/tombstones/{receipt_id}.json"
         tomb_bytes = (
             _json.dumps(
-                recoverable[receipt_id]["tombstone"], indent=2, sort_keys=True, ensure_ascii=False
+                entry["tombstone"], indent=2, sort_keys=True, ensure_ascii=False
             )
             + "\n"
         ).encode("utf-8")
@@ -27866,6 +29229,9 @@ def reconcile_source_index(project_root: Path | str, agent: str, receipt_ids=Non
             "reconciled": list(requested_ids),
             "reconciled_count": len(requested_ids),
             "resumed": resumed,
+            "consumed_active": consumed_active,
+            "allocator_before": allocator_before,
+            "next_id_after": allocator_after,
             "carriers_written": [target.path for target in tombstone_targets],
             "no_evidence": {
                 item: entry["missing_proof"] for item, entry in no_evidence.items()

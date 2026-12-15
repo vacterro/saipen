@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "dependencies": {
+    "rust-anything": {
+      "version": "5.1.1",
+      "source": "https://crates.io/crates/rust-anything",
+      "checksum": "ea811b6d005ce4cf4053f77b20bc465ed19d6b682ea4d56897883378656d0499",
+      "install": "cargo install rust-anything --version 5.1.1 --locked --root <staging>; atomic replace",
+      "recovery": "reinstall the pinned crate version; the last known good binary is retained under %LOCALAPPDATA%/saipen/rollback/rust-anything/ and the machine-local update state records the previous version",
+      "class": "ECOSYSTEM_DURABLE_DECLARATION",
+      "machine_local_parts": [
+        "%LOCALAPPDATA%/saipen/deps/rust-anything/update-state.json",
+        "%LOCALAPPDATA%/saipen/deps/rust-anything/rollback/",
+        "~/.cargo/bin/rust-anything.exe"
+      ],
+      "note": "The pinned version, provenance and recovery route are portable and live with the SAIPEN home; installed binaries, caches and rollback copies are reconstructable machine-local state."
+    }
+  }
+}

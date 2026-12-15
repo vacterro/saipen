@@ -6,11 +6,13 @@ and contracts modeled on production gates (A-L). Native acceptance is not inferr
 
 from __future__ import annotations
 
+import atexit
 import concurrent.futures
 import datetime as _dt
 import hashlib
 import json
 import re
+import shutil
 import tempfile
 import time
 import unittest
@@ -39,8 +41,23 @@ from saipen_engine import (
 # T-1947: the producer-specific backend lives outside the neutral engine.
 from producer_backends import saipal_adapter  # noqa: E402
 
+try:
+    from test_hermetic_env import force_rmtree  # noqa: E402
+except ImportError:
+    from tools.test_hermetic_env import force_rmtree  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
-REAL_STATE = (REPO_ROOT / ".saipen" / "STATE.md").read_text(encoding="utf-8-sig")
+_STATE_FILE = REPO_ROOT / ".saipen" / "STATE.md"
+REAL_STATE = (
+    _STATE_FILE.read_text(encoding="utf-8-sig")
+    if _STATE_FILE.is_file()
+    else (
+        "---\nphase: DONE\ntask: none\nnext_action: \"saipen continue\"\n"
+        "blocker: none\ntransition_from: SHIP\nsaipen_version: 8\n"
+        "schema_version: 3\nlast_event: 1\nagent: saipen-cli\nmode: full\n"
+        "updated: \"2026-11-24T00:00:00Z\"\nexecution_intent: normal\n---\n"
+    )
+)
 
 
 def _seat_state(text: str, **fields) -> str:
@@ -63,8 +80,20 @@ def _seat_state(text: str, **fields) -> str:
     return text
 
 
+_CREATED_TMPDIRS: list[Path] = []
+
+
+def _cleanup_campaign_matrix_tmpdirs() -> None:
+    while _CREATED_TMPDIRS:
+        force_rmtree(_CREATED_TMPDIRS.pop())
+
+
+atexit.register(_cleanup_campaign_matrix_tmpdirs)
+
+
 def _make_project(task="T-100", *, with_grant: bool = True) -> Path:
     root = Path(tempfile.mkdtemp(prefix="saipen-camp-mat-"))
+    _CREATED_TMPDIRS.append(root)
     (root / ".saipen").mkdir(parents=True, exist_ok=True)
     state_txt = _seat_state(
         REAL_STATE,
@@ -117,6 +146,8 @@ class TestCampaignMatrix(unittest.TestCase):
     def tearDown(self):
         self._trust_patcher.stop()
         self._patcher.stop()
+        while _CREATED_TMPDIRS:
+            force_rmtree(_CREATED_TMPDIRS.pop())
 
     def test_c05_model_final_response_dispatches_next_turn(self):
         root = _make_project()
@@ -423,7 +454,18 @@ class TestCampaignMatrix(unittest.TestCase):
             campaign_id="CAMP-QUIESCENT-TEST",
             authority_proof_reference=".saipen/authority/grant.json",
         )
-        step_res = ctrl.step(worker_func=lambda r, g: {"progress_verified": True})
+        # This matrix proves the campaign branch, not the discovery census: the
+        # synthetic non-git fixture cannot carry HUNT evidence, so the certified
+        # quiescent assessment is supplied (T-2040 owns the census oracle).
+        from saipen_engine import continuation_assessment as CA
+        from unittest import mock
+
+        quiescent = CA._make_assessment(
+            CA.QUIESCENT, action="saipen status", reason="maintain",
+            detail="fixture terminal state",
+        )
+        with mock.patch.object(CA, "assess_continuation", return_value=quiescent):
+            step_res = ctrl.step(worker_func=lambda r, g: {"progress_verified": True})
         self.assertTrue(step_res["ok"])
         st = campaign.load_campaign_state(root)
         self.assertIn(st["campaign_state"], (campaign.QUIESCENT_WAIT, campaign.OPERATOR_BLOCKED))

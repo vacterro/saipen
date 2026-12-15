@@ -262,8 +262,10 @@ def check_freshness() -> dict:
 
     host = _current_adapter(registry)
     current = None
+    running_root = _skill_root()
     with identity_session():
         expected = surface_fingerprint(source)
+        running_generation = surface_fingerprint(running_root)
         if host:
             adapter = next(
                 (a for a in registry.get("adapters", []) if str(a.get("id")) == host), None
@@ -273,14 +275,36 @@ def check_freshness() -> dict:
                 current = {"adapter": host, **_freshness(_expand(skill), source, expected)}
 
         fleet: list[dict] = []
+        hooks: list[dict] = []
         for adapter in registry.get("adapters", []):
             skill = _adapter_skill(adapter)
-            if not skill:
-                continue
-            installed = _expand(skill)
-            if not installed.is_dir():
-                continue
-            fleet.append({"adapter": adapter.get("id"), **_freshness(installed, source, expected)})
+            if skill:
+                installed = _expand(skill)
+                if installed.is_dir():
+                    fleet.append({"adapter": adapter.get("id"), **_freshness(installed, source, expected)})
+            hook_rel = adapter.get("hook_install_surface") or (adapter.get("install") or {}).get("hook")
+            if isinstance(hook_rel, str) and hook_rel.strip() and adapter.get("hook_artifact"):
+                try:
+                    hook_path = _expand(hook_rel)
+                except ValueError:
+                    hook_path = None
+                if hook_path is not None and hook_path.is_file():
+                    from .host_integration import _hook_facts
+
+                    hf = _hook_facts(adapter, source, Path.home())
+                    hooks.append(
+                        {
+                            "adapter": adapter.get("id"),
+                            "path": str(hook_path),
+                            "status": hf.get("status"),
+                            "delegated_root": hf.get("delegated_root"),
+                            "delegated_current": hf.get("delegated_current"),
+                            "problems": list(hf.get("problems") or []),
+                        }
+                    )
+        from .host_integration import machine_runtime_view
+
+        machine_view = machine_runtime_view(source)
 
     if current is None:
         code = "HOST_UNIDENTIFIED"
@@ -288,10 +312,25 @@ def check_freshness() -> dict:
         code = "HOST_RUNTIME_STALE"
     else:
         code = "RUNTIME_CURRENT"
+    any_stale = (
+        bool(current and current.get("stale"))
+        or any(item.get("stale") for item in fleet)
+        or any(item.get("status") not in ("current", "not-applicable") for item in hooks)
+        or (machine_view.get("code") not in (None, "MACHINE_RUNTIME_READY", "MACHINE_RUNTIME_ABSENT", "MACHINE_RUNTIME_UNSUPPORTED"))
+    )
+    from . import publication_lease as _pl
+
     return {
         "ok": True,
         "code": code,
         "source": str(source),
+        "expected_generation": expected,
+        "running_root": str(running_root),
+        "running_generation": running_generation,
+        "machine_runtime": machine_view,
+        "lease_namespace": _pl.lease_namespace_info(),
+        "hooks": hooks,
+        "recovery_command": "saipen host repair" if any_stale else None,
         "current_host": current,
         "fleet": fleet,
     }
@@ -565,7 +604,11 @@ def _comparable(text: str) -> str:
 def launcher_problems(skill_dir: Path) -> list[str]:
     """The installed launchers must exist AND name the INSTALLED engine."""
     problems: list[str] = []
-    expected = _comparable(str((skill_dir / "tools" / "saipen.py").resolve()))
+    target_path = skill_dir / "tools" / "saipen.py"
+    expected_forms = {
+        _comparable(str(target_path.resolve())),
+        _comparable(str(Path(os.path.abspath(str(target_path))))),
+    }
     for rel in _LAUNCHER_FILES:
         path = skill_dir / rel
         if not path.is_file():
@@ -576,7 +619,8 @@ def launcher_problems(skill_dir: Path) -> list[str]:
         except OSError:
             problems.append(f"unreadable:{rel}")
             continue
-        if expected not in _comparable(text):
+        comparable_text = _comparable(text)
+        if not any(form in comparable_text for form in expected_forms):
             # A launcher that still names the clone is exactly how a "current"
             # install keeps serving the source tree's engine by accident.
             problems.append(f"wrong-target:{rel}")

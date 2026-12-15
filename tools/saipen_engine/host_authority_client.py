@@ -155,14 +155,18 @@ def _norm(path: object) -> str:
 
 def trusted_service_entries() -> set[str]:
     """Every path the SAIPEN service entry may legitimately run from: this
-    runtime, the installed runtimes the adapter registry declares, and the
-    canonical source this runtime was installed from. Read from the registry
-    and the installer's marker, never from the endpoint."""
+    runtime, the installed runtimes the adapter registry declares (including
+    sibling Claude profiles directly under the user home), the registered
+    machine runtime generation, and the canonical source this runtime was
+    installed from. Read from the registry, machine registration, and the
+    installer's marker, never from the endpoint or ambient env overrides."""
     home = Path(__file__).resolve().parents[2]
     homes = {home}
     try:
+        from . import claude_profiles, machine_runtime
         from .runtime_bootstrap import _adapter_skill, _expand, _registry, read_provenance
 
+        user_home = Path.home()
         for adapter in _registry(home).get("adapters", []):
             skill = _adapter_skill(adapter)
             if not skill:
@@ -171,10 +175,42 @@ def trusted_service_entries() -> set[str]:
                 homes.add(_expand(skill))
             except (OSError, ValueError):
                 continue
+            if adapter.get("id") == "claude":
+                profile_dirs: list[Path] = []
+                for launcher in adapter.get("launchers", []):
+                    if isinstance(launcher, dict) and isinstance(launcher.get("env"), dict):
+                        selected = launcher["env"].get(claude_profiles.ENVIRONMENT)
+                        if isinstance(selected, str) and selected:
+                            with contextlib.suppress(OSError, ValueError):
+                                profile_dirs.append(
+                                    claude_profiles.surface(
+                                        selected, user_home, user_home / ".claude"
+                                    )
+                                )
+                with contextlib.suppress(OSError):
+                    for candidate in sorted(user_home.glob(".claude-*")):
+                        if (
+                            candidate.is_dir()
+                            and not candidate.is_symlink()
+                            and not machine_runtime._is_reparse_point(candidate)
+                        ):
+                            profile_dirs.append(candidate)
+                for profile_dir in profile_dirs:
+                    with contextlib.suppress(OSError, ValueError):
+                        mapped = claude_profiles.surface(skill, user_home, profile_dir)
+                        if not machine_runtime._is_reparse_point(mapped):
+                            homes.add(mapped)
         record = read_provenance(home)
         source = record.get("canonical_source_root") if isinstance(record, dict) else None
         if isinstance(source, str) and source.strip():
             homes.add(Path(source))
+        mr_root = machine_runtime.default_root()
+        if mr_root is not None and not machine_runtime._is_reparse_point(mr_root):
+            reg = machine_runtime.read_registration(mr_root)
+            if reg is not None:
+                mr_home = machine_runtime.runtime_home(mr_root, reg)
+                if mr_home.is_dir() and not machine_runtime._reparse_components(mr_home, mr_root):
+                    homes.add(mr_home)
     except Exception:
         pass
     return {_norm(Path(item) / "tools" / SERVICE_ENTRY) for item in homes}
@@ -1000,6 +1036,117 @@ def verify_operator_debt(proof, *, project, record, pending=False) -> bool:
     )
 
 
+def verify_operator_origin_detailed(
+    proof: object,
+    *,
+    project: Path | str | None,
+    request_digest: str,
+    session: str | None = None,
+    receipt: str | None = None,
+    existing_only: bool = False,
+) -> dict:
+    """Verify exact operator intent and return structured predicate diagnostics (T-2328)."""
+    if (
+        not isinstance(proof, dict)
+        or proof.get("kind") != "operator-origin"
+        or not project
+        or not isinstance(request_digest, str)
+        or len(request_digest) != 64
+        or any(char not in "0123456789abcdef" for char in request_digest)
+    ):
+        return {
+            "ok": False,
+            "failed_predicate": "malformed_proof",
+            "detail": "operator origin proof or request digest is malformed",
+            "carrier_kid": None,
+            "live_kid": None,
+            "expired": False,
+            "reply": None,
+        }
+    try:
+        project_path = str(Path(project).resolve())
+    except (OSError, ValueError):
+        return {
+            "ok": False,
+            "failed_predicate": "scope_unreadable",
+            "detail": "project path could not be resolved",
+            "carrier_kid": None,
+            "live_kid": None,
+            "expired": False,
+            "reply": None,
+        }
+    prov = proof.get("provenance") if isinstance(proof.get("provenance"), dict) else {}
+    carrier_kid = prov.get("kid") if isinstance(prov.get("kid"), str) else None
+    expires = proof.get("expires")
+    expired_local = bool(
+        isinstance(expires, (int, float))
+        and not isinstance(expires, bool)
+        and __import__("time").time() > expires
+    )
+    reply = _call(
+        {
+            "op": "verify-origin",
+            "project": project_path,
+            "request_digest": request_digest,
+            "session": session,
+            "receipt": receipt,
+            "proof": proof,
+            "existing_only": existing_only,
+        },
+        runtime=None,
+        timeout=VERIFY_TIMEOUT,
+    )
+    if reply is None:
+        return {
+            "ok": False,
+            "failed_predicate": "broker_unreachable",
+            "detail": "authority broker did not answer verify-origin",
+            "carrier_kid": carrier_kid,
+            "live_kid": None,
+            "expired": expired_local,
+            "reply": None,
+        }
+    ok = bool(
+        reply.get("ok") is True
+        and reply.get("kind") == "operator-origin-verdict"
+        and reply.get("request_digest") == request_digest
+        and _norm(reply.get("project")) == _norm(project_path)
+        and reply.get("action") == proof.get("action")
+    )
+    if ok:
+        return {
+            "ok": True,
+            "failed_predicate": None,
+            "detail": None,
+            "carrier_kid": carrier_kid,
+            "live_kid": carrier_kid,
+            "expired": False,
+            "reply": reply,
+        }
+    failed_predicate = reply.get("failed_predicate")
+    if not isinstance(failed_predicate, str) or not failed_predicate:
+        # Backwards compatibility when talking to an older broker process.
+        live_status = broker.read_status(None) or {}
+        live_kid = live_status.get("instance") if isinstance(live_status.get("instance"), str) else None
+        if carrier_kid and live_kid and carrier_kid != live_kid:
+            failed_predicate = "key_generation_mismatch"
+        elif expired_local:
+            failed_predicate = "expired"
+        else:
+            failed_predicate = "broker_refused"
+    else:
+        live_kid = reply.get("live_kid")
+    return {
+        "ok": False,
+        "failed_predicate": failed_predicate,
+        "detail": str(reply.get("detail") or "broker refused operator origin"),
+        "carrier_kid": reply.get("carrier_kid") or carrier_kid,
+        "live_kid": live_kid,
+        "expired": bool(reply.get("expired")) if "expired" in reply else expired_local,
+        "reply": reply,
+    }
+
+
 def verify_operator_origin(
     proof: object,
     *,
@@ -1016,39 +1163,15 @@ def verify_operator_origin(
     The broker owns event identity, scope, revocation and delivery consumption;
     an unsupported broker operation is unverified, never a legacy fallback.
     """
-    if (
-        not isinstance(proof, dict)
-        or proof.get("kind") != "operator-origin"
-        or not project
-        or not isinstance(request_digest, str)
-        or len(request_digest) != 64
-        or any(char not in "0123456789abcdef" for char in request_digest)
-    ):
-        return False
-    try:
-        project_path = str(Path(project).resolve())
-    except (OSError, ValueError):
-        return False
-    reply = _call(
-        {
-            "op": "verify-origin",
-            "project": project_path,
-            "request_digest": request_digest,
-            "session": session,
-            "receipt": receipt,
-            "proof": proof,
-            "existing_only": existing_only,
-        },
-        runtime=None,
-        timeout=VERIFY_TIMEOUT,
-    )
     return bool(
-        reply
-        and reply.get("ok") is True
-        and reply.get("kind") == "operator-origin-verdict"
-        and reply.get("request_digest") == request_digest
-        and _norm(reply.get("project")) == _norm(project_path)
-        and reply.get("action") == proof.get("action")
+        verify_operator_origin_detailed(
+            proof,
+            project=project,
+            request_digest=request_digest,
+            session=session,
+            receipt=receipt,
+            existing_only=existing_only,
+        ).get("ok")
     )
 
 
@@ -1344,6 +1467,7 @@ __all__ = [
     "verify_operator_debt",
     "verify_operator_goal",
     "verify_operator_origin",
+    "verify_operator_origin_detailed",
     "verify_operator_source",
     "verify_record",
 ]

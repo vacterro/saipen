@@ -136,8 +136,19 @@ _RULES: tuple[Rule, ...] = (
     ),
     Rule(
         "source_receipt_active_invalid",
-        r"active receipt (SRC-\d+) (contract/coverage invalid|coverage unreadable"
-        r"|contract revision chain)",
+        r"active receipt (SRC-\d+)(?:: INVALID| (?:contract/coverage invalid"
+        r"|coverage unreadable|contract revision chain))",
+        "source",
+        subject_pattern=r"SRC-\d+",
+    ),
+    # T-2222: the receipt-integrity family renders this as its own sentence.
+    # It gets its own rule id because finding_key is (rule, subject): folding it
+    # into `source_receipt_active_invalid` would collapse two independent
+    # problems about one source into a single identity and make one of them
+    # disappear from every comparison.
+    Rule(
+        "source_receipt_missing_contract",
+        r"active receipt (SRC-\d+) has no Work Contract",
         "source",
         subject_pattern=r"SRC-\d+",
     ),
@@ -435,3 +446,158 @@ def findings_digest(problems: list[dict], warnings: list[dict]) -> str:
 def compare_finding(a: dict, b: dict) -> str:
     """Same-key equivalence: CARRIED when the semantic condition is unchanged."""
     return "CARRIED" if a.get("detail_hash") == b.get("detail_hash") else "CHANGED"
+
+
+#: Categories representing historical retention, accepted legacy debt, or
+#: advisory/translation mirror status rather than immediate operational errors.
+#: Used strictly for human-facing grouping; never alters severity, counts,
+#: exit codes, or structured findings records (NH-3).
+HISTORICAL_ADVISORY_WARNING_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "accepted-legacy-debt",
+        "accepted-work-loss",
+        "closure_provenance_drift",
+        "hand-authored-closure-evidence",
+        "history-retention",
+        "legacy-closure-evidence",
+        "log-taxonomy",
+        "log-ticket-ref",
+        "log-timestamp-inversion",
+        "sub-role-revision-legacy",
+        "subsaipen-legacy-schema",
+        "translation-stale",
+        "translation-surface-absent",
+        "translation-unstamped",
+        "wiki-mirror-behind",
+        "wiki-mirror-stale",
+        "wiki-mirror-unstamped",
+    }
+)
+
+
+def partition_warnings(
+    warnings: dict[str, list[str]],
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Partition collected warnings into (actionable, historical_advisory) without mutation."""
+    actionable: dict[str, list[str]] = {}
+    historical: dict[str, list[str]] = {}
+    for category, msgs in warnings.items():
+        if not msgs:
+            continue
+        if category in HISTORICAL_ADVISORY_WARNING_CATEGORIES:
+            historical[category] = list(msgs)
+        else:
+            actionable[category] = list(msgs)
+    return actionable, historical
+
+
+def format_validation_summary(
+    failures: list[str],
+    warnings: dict[str, list[str]],
+    *,
+    strict: bool = False,
+    all_warnings: bool = False,
+    detail_limit: int = 2,
+) -> list[tuple[str, str]]:
+    """Format human-facing validation summary into four explicit sections (NH-3).
+
+    Returns ``(ansi_color_code, line)`` pairs built directly from the already
+    computed ``failures`` and ``warnings`` collections (no recomputation):
+
+    1. Blocking problems (surfaced first so errors are never buried by warnings).
+    2. Actionable current warnings.
+    3. Grouped historical or advisory findings (separate from operational validity).
+    4. Explicit next actions.
+
+    When ``all_warnings`` is True (``SAIPEN_VALIDATE_ALL_WARNINGS=1``), every
+    individual ``WARN [<category>]: <msg>`` line is emitted verbatim.
+    """
+    lines: list[tuple[str, str]] = []
+    actionable, historical = partition_warnings(warnings)
+    actionable_total = sum(len(msgs) for msgs in actionable.values())
+    historical_total = sum(len(msgs) for msgs in historical.values())
+
+    if failures:
+        lines.append(("31", f"--- Blocking problems ({len(failures)}) ---"))
+        for msg in failures:
+            lines.append(("31", f"BLOCKING: {msg}"))
+
+    if actionable:
+        lines.append(
+            (
+                "33",
+                f"--- Actionable warnings ({actionable_total} across "
+                f"{len(actionable)} category(ies)) ---",
+            )
+        )
+        for category, msgs in actionable.items():
+            shown = msgs if all_warnings else msgs[:detail_limit]
+            for msg in shown:
+                lines.append(("33", f"WARN [{category}]: {msg}"))
+            if not all_warnings and len(msgs) > detail_limit:
+                lines.append(
+                    (
+                        "33",
+                        f"WARN [{category}]: ... and "
+                        f"{len(msgs) - detail_limit} more like the above",
+                    )
+                )
+
+    if historical:
+        lines.append(
+            (
+                "33",
+                f"--- Historical / advisory findings ({historical_total} across "
+                f"{len(historical)} category(ies); separate from operational validity) ---",
+            )
+        )
+        for category, msgs in historical.items():
+            if all_warnings or len(msgs) == 1:
+                for msg in msgs:
+                    lines.append(("33", f"WARN [{category}]: {msg}"))
+            else:
+                lines.append(
+                    (
+                        "33",
+                        f"WARN [{category}]: {len(msgs)} finding(s) grouped -- e.g. {msgs[0]}",
+                    )
+                )
+
+    if failures or actionable_total or historical_total:
+        lines.append(("36", "--- Next actions ---"))
+        if failures:
+            lines.append(
+                (
+                    "31",
+                    f"NEXT: resolve the {len(failures)} blocking problem(s) above, "
+                    "then re-run `saipen validate`.",
+                )
+            )
+        if actionable_total:
+            lines.append(
+                (
+                    "33",
+                    f"NEXT: review the {actionable_total} actionable warning(s) above "
+                    "(set SAIPEN_VALIDATE_ALL_WARNINGS=1 or pass --findings-json for full detail).",
+                )
+            )
+        if historical_total and not failures:
+            lines.append(
+                (
+                    "33",
+                    f"NEXT: {historical_total} historical/advisory finding(s) are grouped above "
+                    "and kept separate from operational validity "
+                    "(set SAIPEN_VALIDATE_ALL_WARNINGS=1 or pass "
+                    "--findings-json for full records).",
+                )
+            )
+        if strict and (actionable_total + historical_total) and not failures:
+            lines.append(
+                (
+                    "31",
+                    "NEXT: --strict promotes warnings to blocking failures; "
+                    "resolve warnings before re-running --strict.",
+                )
+            )
+
+    return lines

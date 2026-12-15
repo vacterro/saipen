@@ -13,7 +13,9 @@ Implements:
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -44,16 +46,86 @@ LIFECYCLE_SEQUENCE = (
 )
 
 
+def _rust_binary() -> Path | None:
+    """The parity-proven Rust port of the classification, when built."""
+    override = os.environ.get("SAIPEN_ADMISSION_DOCTOR_BIN")
+    if override:
+        candidate = Path(override)
+        return candidate if candidate.is_file() else None
+    repo = Path(__file__).resolve().parents[2]
+    candidate = repo / "rust" / "saipen-admission-doctor" / "target" / "release" / (
+        "saipen-admission-doctor.exe" if os.name == "nt" else "saipen-admission-doctor"
+    )
+    return candidate if candidate.is_file() else None
+
+
+def _classify_rust(
+    binary: Path,
+    ticket: dict[str, Any],
+    board_tickets: dict[str, Any],
+    state: dict[str, Any],
+) -> dict[str, Any] | None:
+    payload = {
+        "ticket": ticket,
+        "board": list(board_tickets.values()),
+        "state": state,
+    }
+    try:
+        completed = subprocess.run(
+            [str(binary), "classify"],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=30,
+        )
+        if completed.returncode != 0:
+            return None
+        document = json.loads(completed.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return document if isinstance(document, dict) else None
+
+
 def classify_blocked_ticket(
     ticket: dict[str, Any],
     board_tickets: dict[str, Any],
     state: dict[str, Any],
     log_events: list[dict[str, Any]] | None = None,
+    *,
+    engine: str | None = None,
 ) -> dict[str, Any]:
     """Classify why a ticket is blocked and determine if it can proceed or requires a decision.
 
-    Generalized across all SAIPEN projects without ticket hardcoding.
+    Production default (SRC-487 §§9-10): runs in-process Python (measured
+    ~0.0055 ms/call vs ~8.18 ms/call per isolated Rust subprocess on Windows,
+    ~1,486x slower when spawned per single decision). The parity-proven Rust
+    port remains selectable via ``engine='rust'`` or ``SAIPEN_ADMISSION_DOCTOR=rust``
+    for parity verification and future consolidation into a cohesive native
+    binary where process startup is amortized.
     """
+    engine = engine or os.environ.get("SAIPEN_ADMISSION_DOCTOR", "")
+    if engine not in {"python", "rust"}:
+        engine = "python"
+    if engine == "rust":
+        discovered = _rust_binary()
+        if discovered is not None:
+            result = _classify_rust(discovered, ticket, board_tickets, state)
+            if result is not None:
+                result.setdefault("engine", "rust")
+                return result
+    return _classify_python(ticket, board_tickets, state, log_events)
+
+
+def _classify_python(
+    ticket: dict[str, Any],
+    board_tickets: dict[str, Any],
+    state: dict[str, Any],
+    log_events: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """The reference/rollback implementation of the classification."""
     tid = ticket.get("id", "unknown")
     blocker = str(ticket.get("blocker") or "").strip()
     needs = list(ticket.get("needs") or [])
@@ -125,8 +197,9 @@ def classify_blocked_ticket(
                 blocked_operation=f"PHASE {state.get('phase', 'SCOUT')} {tid}",
                 existing_authority=state,
                 missing_authorization=(
-                    "Independently verified native operator-event proof from the host "
-                    "(e.g. FreeBuff) for the original "
+                    "Independently verified native operator-event proof from the actual "
+                    "execution host (such as Antigravity, ZAICODE, Claude, OpenCode, or "
+                    "FreeBuff when supported) for the original "
                     "task and bounded action; matching task files, hashes or host_ingress "
                     "envelopes alone cannot satisfy the operator_required safety valve"
                 ),

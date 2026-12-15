@@ -89,7 +89,12 @@ class AcceptanceBarTests(fixtures.RepairBoundaryTests):
         routed = R.resolve(Path("."), item, tickets)
         self.assertEqual(routed["code"], "ROUTED_TO_OWNER")
         self.assertEqual(routed["owner"], "T-57")
-        self.assertEqual(R.route_command(routed), "saipen claim T-57")
+        # T-2221: this owner is BLOCKED, so `saipen claim` would be refused.
+        # The resolver keeps the ownership and advertises no dead command --
+        # and in particular never a `saipen start`.
+        self.assertEqual(routed["owner_blocker"],
+                         "source_receipt_closed_archive_invalid SRC-003")
+        self.assertIsNone(R.route_command(routed))
 
     def test_c_the_route_carries_no_invented_operator_command(self):
         # Clause (f) too: an engine-owned finding renders no operator command.

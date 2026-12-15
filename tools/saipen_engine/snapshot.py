@@ -39,21 +39,12 @@ def canonical_identity(project_root: Path) -> str:
 
 
 def git_head(project_root: Path) -> str:
-    from .paths import is_git_project_root
+    from .paths import _git_from, is_git_project_root
 
     if not is_git_project_root(project_root):
         return ""
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(project_root), "rev-parse", "--short", "HEAD"],
-            capture_output=True,
-            text=True, encoding="utf-8",
-            timeout=5,
-            check=False,
-        )
-        return result.stdout.strip() if result.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
-        return ""
+    rc, head = _git_from(project_root, "rev-parse", "--short", "HEAD")
+    return head if rc == 0 else ""
 
 
 @dataclass(frozen=True)

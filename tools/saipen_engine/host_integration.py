@@ -207,6 +207,110 @@ def read_health(host: str, home: Path | None = None, profile: Path | None = None
     return payload if isinstance(payload, dict) else None
 
 
+#: SRC-468 R1: the durable record of a profile restore's completion, kept in
+#: the inspected profile's own SAIPEN state directory. An operator who restored
+#: a profile drops this once; every later "the app looks brand new" reading is
+#: then decided from each consumer's own directory creation time instead of
+#: from the restore's exit code -- the audit measured five damage classes that
+#: the restore itself reported as success.
+RESTORE_MARKER_REL = (".saipen", "profile_restore.json")
+
+
+def _parse_restore_stamp(value: object) -> float | None:
+    """One ISO-8601 timestamp from the marker, as a POSIX time, or None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        from datetime import datetime
+
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            return None
+        return parsed.timestamp()
+    except ValueError:
+        return None
+
+
+def read_restore_marker(home: Path | None = None) -> dict | None:
+    """The profile restore marker under ``home``, or None when absent.
+
+    ``{"schema": 1, "completed_at": "<ISO-8601 UTC>",
+       "profiles": {"<absolute host-home path>": "<ISO-8601>"}}``. The
+    per-profile entry overrules ``completed_at`` for that one consumer, because
+    one restore can finish files for different hosts at different times.
+    """
+    base = Path(home) if home is not None else Path.home()
+    try:
+        payload = json.loads(
+            (base.joinpath(*RESTORE_MARKER_REL)).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _creation_time(path: Path) -> float | None:
+    """The directory's creation time, or None where the platform hides it.
+
+    On Windows ``st_ctime`` is the creation time. Platforms exposing
+    ``st_birthtime`` use that; where neither is available the fidelity check
+    says so instead of guessing from a metadata-change time.
+    """
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    birth = getattr(info, "st_birthtime", None)
+    if isinstance(birth, (int, float)):
+        return float(birth)
+    if os.name == "nt":
+        return float(info.st_ctime)
+    return None
+
+
+def profile_restore_fidelity(host_home: object, home: Path | None = None) -> dict:
+    """SRC-468 R1: did this consumer rebuild its tree after the restore?
+
+    Compares the host-home directory's creation time against the restore
+    completion marker. A tree created *after* the restore finished was
+    re-initialised beside the backup (the audit's silent data-loss class 2), so
+    the answer names the backup as the source of truth. Read-only; it decides
+    nothing about admission.
+    """
+    if not isinstance(host_home, str) or not host_home.strip():
+        return {"status": "NO_HOST_HOME"}
+    target = Path(host_home)
+    if not target.is_dir():
+        return {"status": "HOST_HOME_ABSENT"}
+    marker = read_restore_marker(home)
+    if marker is None:
+        return {"status": "MARKER_ABSENT"}
+    created = _creation_time(target)
+    if created is None:
+        return {"status": "CREATION_TIME_UNAVAILABLE"}
+    profiles = marker.get("profiles")
+    override = None
+    if isinstance(profiles, dict):
+        override = profiles.get(str(target)) or profiles.get(str(target).lower())
+    restored = _parse_restore_stamp(override) if override else _parse_restore_stamp(
+        marker.get("completed_at")
+    )
+    if restored is None:
+        return {"status": "MARKER_STAMP_INVALID"}
+    if created > restored:
+        return {
+            "status": "RECREATED_AFTER_RESTORE",
+            "created_at": created,
+            "restored_at": restored,
+            "guidance": (
+                "this consumer tree was rebuilt after the profile restore "
+                "finished; the restore backup is the source of truth, not the "
+                "re-initialised tree"
+            ),
+        }
+    return {"status": "FIDELITY_OK", "created_at": created, "restored_at": restored}
+
+
 def _mtime(path: Path | None) -> float | None:
     try:
         return path.stat().st_mtime if path is not None else None
@@ -419,6 +523,9 @@ def observe(adapter: dict, *, home: Path | None = None, canonical: Path | None =
             instruction = "unknown"
     profile = Path(adapter["profile"]) if adapter.get("profile") else None
     health = read_health(str(adapter.get("id")), home, profile)
+    fidelity = profile_restore_fidelity(
+        str(host_home) if host_home else None, home
+    )
     return {
         "id": adapter.get("id"),
         "name": adapter.get("name"),
@@ -434,7 +541,31 @@ def observe(adapter: dict, *, home: Path | None = None, canonical: Path | None =
         "instruction": instruction,
         "health": health,
         "authority": authority if contract["separated_authority"] else None,
+        "profile_restore_fidelity": fidelity,
     }
+
+
+def _repair_owns(item: dict, selected: Path, home: Path | None,
+                 profile: Path | None) -> bool:
+    """Which Claude profiles one repair converges. An explicit --profile names
+    exactly one; a bare repair converges the selected profile and every LIVE
+    `.claude`/`.claude-*` profile of the repaired home: a real directory (no
+    link or junction to elsewhere) a host has run a hook from. Backups, copies
+    and foreign profiles are only observed."""
+    if _same_file(item.get("profile"), selected):
+        return True
+    if profile is not None or not item.get("last_health"):
+        return False
+    path = Path(str(item.get("profile")))
+    base = Path(home) if home is not None else Path.home()
+    name = path.name.lower()
+    if not (name == ".claude" or name.startswith(".claude-")):
+        return False
+    try:
+        return path.is_dir() and not path.is_symlink() and _same_file(
+            path.resolve().parent, base.resolve())
+    except OSError:
+        return False
 
 
 def _same_file(left: object, right: object) -> bool:
@@ -564,6 +695,21 @@ def derive_state(facts: dict) -> tuple[str, list[str], str | None]:
         return STATE_HEALTHY_VERIFIED, ["the last prompt was ADMITTED by the host authority"], None
     if outcome in ("BLOCKED", "REFUSED"):
         entry = taxonomy.get(code) if taxonomy.known(code) else None
+        if str(health.get("event") or "") == "SessionStart":
+            # T-2251: a session-start refusal is a boundary event, not a blocked
+            # prompt -- the guard's own message says SessionStart cannot block.
+            # Reading it as "the last prompt was blocked" turned a current
+            # install BROKEN and made `saipen host repair` non-convergent: the
+            # repair answered the same class of event during its own run, so
+            # every run re-created the record its own doctor then read.
+            return (
+                STATE_INSTALLED_UNVERIFIED,
+                [
+                    "installed and current; the session start was refused "
+                    f"({named or 'unclassified'}) and no prompt has been observed yet"
+                ],
+                None,
+            )
         return (
             STATE_BROKEN,
             [f"the last prompt was blocked ({named or 'unclassified'})"],
@@ -683,7 +829,11 @@ def machine_runtime_view(canonical: Path | None) -> dict:
     }
 
 
-def refresh_machine_runtime(canonical: Path | None) -> dict | None:
+def refresh_machine_runtime(
+    canonical: Path | None,
+    *,
+    source_root: Path | str | None = None,
+) -> dict | None:
     """The repair step for the machine runtime, or None when there is none.
 
     A machine runtime that exists FOLLOWS the source it was projected from, so
@@ -691,15 +841,23 @@ def refresh_machine_runtime(canonical: Path | None) -> dict | None:
     the old generation. One that was never installed is not created here --
     installing it is a decision -- and one projected from another source is
     left alone: a second checkout, or a test tree, does not own it.
+
+    When `source_root` is supplied (scheduled publication projecting an
+    immutable snapshot `canonical` on behalf of the tracked repository
+    `source_root`), ownership is checked against `source_root` (or `canonical`)
+    and `registration["source_root"]` stays anchored to `source_root`.
     """
     from . import machine_runtime
 
-    if canonical is None or not machine_runtime.follows(canonical):
+    if canonical is None:
+        return None
+    tracked = Path(source_root) if source_root is not None else canonical
+    if not machine_runtime.follows(tracked) and not machine_runtime.follows(canonical):
         return None
     before = machine_runtime.status(canonical=canonical)
     if before.get("code") == machine_runtime.CODE_READY:
         return None
-    report = machine_runtime.install(canonical)
+    report = machine_runtime.install(canonical, source_root=tracked)
     return {
         "step": "machine:install",
         "ok": bool(report.get("ok")),
@@ -829,6 +987,7 @@ def doctor(*, home: Path | None = None, only: str | None = None,
                     "admission": effective_admission(facts, state),
                     "response_enforcement": effective_response(facts, state),
                     "last_health": facts["health"],
+                    "profile_restore_fidelity": facts["profile_restore_fidelity"],
                     "recoverable": state in REPAIRABLE
                     or state in (STATE_AUTHORITY_UNAVAILABLE, STATE_DEGRADED_UNVERIFIED),
                     "contract": facts["contract"],
@@ -857,10 +1016,13 @@ def doctor(*, home: Path | None = None, only: str | None = None,
                 f"{authority['mode_path']} is unreadable or names no recognized mode",
             )
         )
+    from .operator_task import host_runtime_diagnosis
+
     return {
         "ok": not broken and source["proven"],
         "code": "HOST_DOCTOR",
         "source": source,
+        "current_host": host_runtime_diagnosis(),
         "policy": {
             "mode": authority["mode"],
             "label": authority["mode_label"],
@@ -942,7 +1104,7 @@ def repair(*, home: Path | None = None, only: str | None = None,
         )
     restart_authority = False
     for item in before["hosts"]:
-        if item["id"] == "claude" and not _same_file(item["profile"], selected):
+        if item["id"] == "claude" and not _repair_owns(item, selected, home, profile):
             continue
         explicit_install = profile is not None and item["state"] == STATE_UNINSTALLED
         if (item["state"] not in REPAIRABLE and not explicit_install) or not item["host_present"]:
@@ -953,7 +1115,7 @@ def repair(*, home: Path | None = None, only: str | None = None,
                           "detail": "no proven source to install from"})
             continue
         if item["id"] == "claude":
-            proc = _invoke_installer(canonical, item["id"], profile=selected)
+            proc = _invoke_installer(canonical, item["id"], profile=Path(item["profile"]))
         else:
             proc = _invoke_installer(canonical, item["id"])
         rc = proc.returncode if proc is not None else None
@@ -986,7 +1148,9 @@ def repair(*, home: Path | None = None, only: str | None = None,
         if launcher_step is not None:
             steps.append(launcher_step)
     after = doctor(home=home, only=only, profile=profile)
-    for item in after["hosts"]:
+    # A current copy starts the shared authority; a stale one only when no
+    # current copy exists (an older authority degrades, a missing one blocks).
+    for item in sorted(after["hosts"], key=lambda entry: entry.get("runtime") not in (None, "current")):
         if not item["contract"]["separated_authority"] or item["state"] in (
             STATE_UNINSTALLED, STATE_BROKEN, STATE_INSTALLING
         ):
@@ -1006,7 +1170,8 @@ def repair(*, home: Path | None = None, only: str | None = None,
             }
         )
         after = doctor(home=home, only=only, profile=profile)
-        break
+        if started.get("ok"):
+            break
     remaining = [
         {"id": item["id"], "state": item["state"], "action": item["action"],
          "reasons": item["reasons"]}
@@ -1014,7 +1179,7 @@ def repair(*, home: Path | None = None, only: str | None = None,
         if (item["state"] in REPAIRABLE
             or (profile is not None and item["state"] == STATE_UNINSTALLED))
         and item["host_present"]
-        and (item["id"] != "claude" or _same_file(item["profile"], selected))
+        and (item["id"] != "claude" or _repair_owns(item, selected, home, profile))
     ]
     failed = [step for step in steps if not step.get("ok")]
     return {

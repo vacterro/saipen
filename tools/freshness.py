@@ -141,16 +141,123 @@ _NO_GIT_EXCLUDED_DIRS = frozenset(
 )
 _NO_GIT_EXCLUDED_ROOT_FILES = frozenset({"nul"})
 
+#: T-2305: the no-Git fallback has no manifest telling it what to skip, so it
+#: walks and content-hashes the WHOLE tree twice (plus the digest re-read). A
+#: measured 38 GB non-Git project (C4D repack, 2026-12-05) spent ~13 min per
+#: identity call, stalling every command that binds the source identity. The
+#: fallback therefore carries a hard ceiling: above it the identity fails closed
+#: in bounded time with the measured size and the supported routes -- a silent
+#: 13-minute hang is not a diagnostic. A Git repository is the supported fast
+#: identity; a project under the ceiling is byte-for-byte unchanged.
+NO_GIT_MAX_ENTRIES = 200_000
+NO_GIT_MAX_BYTES = 1_073_741_824  # 1 GiB of content per pass
 
-def _run_git(root: Path, *args: str, timeout: float | None = None) -> bytes:
+
+DEFAULT_GIT_TIMEOUT_S = 30.0
+
+
+_SAFE_READONLY_GIT_VERBS = frozenset(
+    {"rev-parse", "status", "ls-files", "diff", "ls-tree", "cat-file", "log", "show-ref"}
+)
+
+#: Exact scoped safe.directory remembered per bound SAIPEN root after observing
+#: dubious ownership in this process. Avoids doubling every read-only git spawn
+#: and ensures `git diff` (which exits 1 "Could not access 'HEAD'" instead of
+#: printing "dubious ownership") receives the same exact bound safe.directory.
+_DUBIOUS_OWNERSHIP_SAFE_DIRS: dict[str, str] = {}
+
+
+def _root_cache_key(root: Path) -> str:
     try:
-        result = subprocess.run(
-            ["git", "-C", os.fspath(root), *args],
+        return os.path.normcase(os.fspath(root.resolve()))
+    except OSError:
+        return os.path.normcase(os.fspath(root))
+
+
+def _scoped_safe_directory(root: Path) -> str | None:
+    """Exact POSIX path when `root` is a bound SAIPEN project (or inside one); never '*'."""
+    try:
+        resolved = root.resolve()
+    except OSError:
+        return None
+    if (resolved / ".saipen").is_dir():
+        return os.fspath(resolved).replace("\\", "/")
+    for ancestor in resolved.parents:
+        if (ancestor / ".saipen").is_dir():
+            return os.fspath(resolved).replace("\\", "/")
+    return None
+
+
+def _run_git_raw(
+    root: Path, *args: str, timeout: float | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    """Run one read-only git command, retrying with an exact scoped safe.directory
+    ONLY on dubious-ownership errors for a bound SAIPEN project (never '*')."""
+    effective_timeout = DEFAULT_GIT_TIMEOUT_S if timeout is None else timeout
+    is_safe_verb = bool(args and args[0] in _SAFE_READONLY_GIT_VERBS)
+    git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"} if is_safe_verb else None
+    cache_key = _root_cache_key(root) if is_safe_verb else ""
+    known_safe_dir = _DUBIOUS_OWNERSHIP_SAFE_DIRS.get(cache_key) if cache_key else None
+    if known_safe_dir is None and is_safe_verb:
+        try:
+            from saipen_engine.paths import _known_safe_directory
+
+            known_safe_dir = _known_safe_directory(root)
+            if known_safe_dir is not None:
+                _DUBIOUS_OWNERSHIP_SAFE_DIRS[cache_key] = known_safe_dir
+        except Exception:
+            known_safe_dir = None
+    if known_safe_dir is not None:
+        return subprocess.run(
+            ["git", "-c", f"safe.directory={known_safe_dir}", "-C", os.fspath(root), *args],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
-            timeout=timeout,
+            timeout=effective_timeout,
+            env=git_env,
         )
+    result = subprocess.run(
+        ["git", "-C", os.fspath(root), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+        timeout=effective_timeout,
+        env=git_env,
+    )
+    stderr_lower = (result.stderr or b"").lower()
+    if (
+        result.returncode != 0
+        and is_safe_verb
+        and (
+            b"dubious ownership" in stderr_lower
+            or (args[0] == "diff" and b"could not access 'head'" in stderr_lower)
+        )
+    ):
+        safe_dir = _scoped_safe_directory(root)
+        if safe_dir:
+            retry = subprocess.run(
+                ["git", "-c", f"safe.directory={safe_dir}", "-C", os.fspath(root), *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+                timeout=effective_timeout,
+                env=git_env,
+            )
+            if retry.returncode == 0 or b"dubious ownership" in stderr_lower:
+                _DUBIOUS_OWNERSHIP_SAFE_DIRS[cache_key] = safe_dir
+                try:
+                    from saipen_engine.paths import _remember_safe_directory
+
+                    _remember_safe_directory(root, safe_dir)
+                except Exception:
+                    pass
+            result = retry
+    return result
+
+
+def _run_git(root: Path, *args: str, timeout: float | None = None) -> bytes:
+    try:
+        result = _run_git_raw(root, *args, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         raise FreshnessError(f"Git discovery failed: {exc}") from exc
     if result.returncode != 0:
@@ -269,12 +376,7 @@ def _run_git_optional(root: Path, *args: str) -> bytes | None:
     fingerprinted rather than aborting the capture.
     """
     try:
-        result = subprocess.run(
-            ["git", "-C", os.fspath(root), *args],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
+        result = _run_git_raw(root, *args)
     except (OSError, subprocess.SubprocessError) as exc:
         raise FreshnessError(f"Git discovery failed: {exc}") from exc
     if result.returncode != 0:
@@ -430,12 +532,10 @@ def _nested_boundary_from_git(
     if _nested_key(stripped) in declared:
         # Covered by _nested_binding: its HEAD and delta are bound there.
         return None
-    probe = subprocess.run(
-        ["git", "-C", os.fspath(candidate), "rev-parse", "--show-toplevel"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+    try:
+        probe = _run_git_raw(candidate, "rev-parse", "--show-toplevel")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise FreshnessError(f"Git discovery failed: {exc}") from exc
     is_work_tree = False
     if probe.returncode == 0:
         try:
@@ -887,6 +987,9 @@ def _iter_no_git(
     *,
     full: bool,
     record_observer: Callable[[_Record], None] | None = None,
+    max_entries: int | None = None,
+    max_bytes: int | None = None,
+    scope=None,
 ):
     """Iterative deterministic no-Git walk (PERF-006: no Python recursion).
 
@@ -895,8 +998,38 @@ def _iter_no_git(
     byte-sorted traversal is preserved exactly by pushing child directories in
     reverse-sorted order so the popped order matches the original recursive
     ``visit``.
+
+    T-2305: the walk carries a hard ceiling. It fails closed BEFORE reading the
+    content that would cross it, with the measured entries/bytes and the
+    supported routes -- the fallback must never spend minutes hashing a tree it
+    cannot afford. Under the ceiling the record set is byte-for-byte unchanged.
+
+    T-2309: the project's existing `tools/subject_scope.json` declaration is
+    honoured before the ceiling. Disposable build output, caches and temporary
+    artifacts the project already declared outside its subject are not source
+    inputs, so excluding them is not a weaker identity -- it is the declared
+    one, and it is what keeps a large non-Git project usable without inventing
+    a second scope grammar.
     """
+    entries_ceiling = NO_GIT_MAX_ENTRIES if max_entries is None else max_entries
+    byte_ceiling = NO_GIT_MAX_BYTES if max_bytes is None else max_bytes
     out = []
+    entries_seen = 0
+    bytes_seen = 0
+
+    def _ceiling() -> None:
+        if entries_seen <= entries_ceiling and bytes_seen <= byte_ceiling:
+            return
+        raise FreshnessError(
+            f"no-git-tree-v1 refuses to fingerprint {Path(root)}: the walk met "
+            f"{entries_seen} entries / {bytes_seen} content bytes, above the "
+            f"{entries_ceiling} entries / {byte_ceiling} bytes ceiling, and would hash "
+            "the whole tree twice. Initialize a Git repository (the supported "
+            "fast identity), declare `tools/subject_scope.json` so disposable "
+            "outputs and caches are not source inputs, or fingerprint a smaller "
+            "source root."
+        )
+
     stack: list[tuple[Path, tuple[str, ...]]] = [(Path(root), ())]
     while stack:
         directory, rel_parts = stack.pop()
@@ -920,6 +1053,10 @@ def _iter_no_git(
                 continue
             if not rel_parts and entry.name in _NO_GIT_EXCLUDED_ROOT_FILES:
                 continue
+            if scope is not None and scope.excludes(path):
+                continue
+            entries_seen += 1
+            _ceiling()
             if stat.S_ISLNK(info.st_mode) or _is_reparse_point(path):
                 target = _read_symlink(path)
                 record = _Record(b"L", raw_path, 0o120000, target)
@@ -929,6 +1066,10 @@ def _iter_no_git(
             elif stat.S_ISDIR(info.st_mode):
                 stack.append((path, next_parts))
             elif stat.S_ISREG(info.st_mode):
+                # The size is checked BEFORE the content read: a tree that
+                # cannot fit the ceiling must not pay for the bytes it refuses.
+                bytes_seen += max(int(info.st_size), 0)
+                _ceiling()
                 mode = 0o100755 if info.st_mode & 0o111 else 0o100644
                 content, _ = _read_regular_info(path)
                 record = _Record(b"F", raw_path, mode, content)
@@ -949,10 +1090,31 @@ def _iter_no_git(
 
 
 def _walk_no_git_evidence(
-    root: Path, record_observer: Callable[[_Record], None] | None = None
+    root: Path,
+    record_observer: Callable[[_Record], None] | None = None,
+    *,
+    scope=None,
 ) -> list[_Evidence]:
     """Bounded evidence walk used by ``compute_source_identity`` (PERF-002/006)."""
-    return _iter_no_git(root, full=False, record_observer=record_observer)
+    return _iter_no_git(root, full=False, record_observer=record_observer, scope=scope)
+
+
+def _declared_subject_scope(root: Path):
+    """The project's own `tools/subject_scope.json`, or None when it declares none.
+
+    A declaration that exists but cannot be trusted is a refusal, not a silent
+    fall back to hashing everything: the caller asked for a bounded identity
+    and an unreadable scope would make the expensive walk look authorised.
+    """
+    declared = root / "tools" / "subject_scope.json"
+    try:
+        if not declared.is_file():
+            return None
+    except OSError:
+        return None
+    from saipen_engine.test_runner import load_subject_scope
+
+    return load_subject_scope(root)
 
 
 #: The one boundary the source identity draws, expressed for Git as well as for
@@ -996,29 +1158,43 @@ def _git_delta_listing(root: Path, *, timeout: float | None = None) -> tuple[byt
     on this tree). The residual exposure is a declared nested repository under
     such a Git, where the binding would be the more sensitive pre-T-1900 one.
     """
-    raw = _run_git(
-        root,
-        "diff",
-        "--raw",
-        "-z",
-        "--no-renames",
-        "--no-ext-diff",
-        "--ignore-submodules=none",
-        "HEAD",
-        "--",
-        *_SAIPEN_PATHSPEC,
-        timeout=timeout,
-    )
-    untracked = _run_git(
-        root,
-        "ls-files",
-        "-z",
-        "--others",
-        "--exclude-standard",
-        "--",
-        *_SAIPEN_PATHSPEC,
-        timeout=timeout,
-    )
+    def _run_diff() -> bytes:
+        return _run_git(
+            root,
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
+            "HEAD",
+            "--",
+            *_SAIPEN_PATHSPEC,
+            timeout=timeout,
+        )
+
+    def _run_ls_others() -> bytes:
+        return _run_git(
+            root,
+            "ls-files",
+            "-z",
+            "--others",
+            "--exclude-standard",
+            # Prune the repository-root `.saipen` directory before Git descends
+            # into 50,000+ archived evidence files (11x faster while remaining
+            # byte-identical to `:(exclude).saipen` — `.saipenicious.py` and
+            # `sub/.saipen/...` are still reported when run from repo root).
+            "--exclude=/.saipen",
+            "--",
+            *_SAIPEN_PATHSPEC,
+            timeout=timeout,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_raw = pool.submit(_run_diff)
+        f_untracked = pool.submit(_run_ls_others)
+        raw = f_raw.result()
+        untracked = f_untracked.result()
     return raw, untracked
 
 
@@ -1291,12 +1467,10 @@ def _nested_binding(root: Path) -> bytes:
         # nested path must be the TOP LEVEL of its own work tree -- the same
         # rule compute_source_identity applies to a checkpoint root nested
         # inside somebody else's repository.
-        probe = subprocess.run(
-            ["git", "-C", os.fspath(nested), "rev-parse", "--show-toplevel"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
+        try:
+            probe = _run_git_raw(nested, "rev-parse", "--show-toplevel")
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise FreshnessError(f"Git discovery failed: {exc}") from exc
         if probe.returncode != 0:
             raise FreshnessError(
                 f"declared nested repository is not a Git work tree: {rel!r}"
@@ -1349,17 +1523,17 @@ def _walk_no_git(root: Path) -> list[_Record]:
 
 
 def compute_source_identity(project_root: Path | str) -> SourceIdentity:
+    """Capture a fresh deterministic source identity (no process-global cache)."""
     root = Path(project_root).resolve()
+    return _compute_source_identity_uncached(root)
+
+
+def _compute_source_identity_uncached(root: Path) -> SourceIdentity:
     if not root.is_dir():
         raise FreshnessError(f"project root is not a directory: {root}")
     git_marker = root / ".git"
     try:
-        probe = subprocess.run(
-            ["git", "-C", os.fspath(root), "rev-parse", "--is-inside-work-tree"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
+        probe = _run_git_raw(root, "rev-parse", "--is-inside-work-tree")
     except (OSError, subprocess.SubprocessError) as exc:
         if git_marker.exists():
             raise FreshnessError(f"Git repository discovery failed: {exc}") from exc
@@ -1384,9 +1558,20 @@ def compute_source_identity(project_root: Path | str) -> SourceIdentity:
             "Git metadata exists but work-tree discovery failed" + (f": {detail}" if detail else "")
         )
     model = "no-git-tree-v1"
-    first = _walk_no_git_evidence(root)
+    # T-2309: a project that already declared its subject scope must not become
+    # permanently unusable because the untouched bulk (build output, caches,
+    # temporary artifacts) exceeds the ceiling. The declaration is the existing
+    # legitimate mechanism; this is the same one the suite copy already uses.
+    try:
+        scope = _declared_subject_scope(root)
+    except (OSError, ValueError) as exc:
+        raise FreshnessError(
+            f"no-Git source identity cannot honour the declared subject scope "
+            f"(tools/subject_scope.json): {exc}"
+        ) from exc
+    first = _walk_no_git_evidence(root, scope=scope)
     digest, observe = _digest_capture(model)
-    second = _walk_no_git_evidence(root, record_observer=observe)
+    second = _walk_no_git_evidence(root, record_observer=observe, scope=scope)
     if first != second:
         raise FreshnessError("no-Git source tree changed while fingerprint inputs were being read")
     fingerprint = f"{model}:{digest.hexdigest()}"
@@ -1483,7 +1668,11 @@ def revalidate_source_identity(
             digest = f"{token.model}:{digest.hexdigest()}"
         elif token.model == "no-git-tree-v1":
             digest, observe = _digest_capture(token.model)
-            evidence = _walk_no_git_evidence(root, record_observer=observe)
+            try:
+                scope = _declared_subject_scope(root)
+            except (OSError, ValueError) as exc:
+                return False, f"no-Git source identity cannot honour the declared subject scope: {exc}"
+            evidence = _walk_no_git_evidence(root, record_observer=observe, scope=scope)
             if tuple(evidence) != token.evidence:
                 return False, "no-Git source tree changed after snapshot capture"
             digest = f"{token.model}:{digest.hexdigest()}"

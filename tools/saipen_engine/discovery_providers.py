@@ -1007,6 +1007,29 @@ class FailedTestProvider:
                 metrics={"ran": ran, "classification": "INCOMPLETE_COVERAGE"},
             )
 
+        infrastructure = authoritative.get("infrastructure")
+        if authoritative.get("verdict") == "INFRA_INVALIDATED" and isinstance(
+            infrastructure, dict
+        ) and infrastructure.get("invalidated"):
+            # T-2243: an invalidated run measured a moving machine, not the
+            # tree. Its red set is NOT product work; sending an agent to
+            # "repair" those tests re-creates the exact false-triage defect
+            # the typed outcome exists to prevent.
+            return ProviderEvaluation(
+                provider_name=self.name,
+                provider_kind=self.kind,
+                evidence_identity=f"sha256:{digest}",
+                evidence_freshness=FRESHNESS_CURRENT,
+                satisfaction_status=STATUS_NO_ADMISSIBLE_WORK,
+                completeness_status=COMPLETION_UNKNOWN,
+                summary=(
+                    "Newest record is infrastructure invalidation: the installed "
+                    "generation moved during the run; re-run on a settled "
+                    "generation instead of triaging its untrusted red set"
+                ),
+                metrics={"ran": ran, "classification": "INFRA_INVALIDATED"},
+            )
+
         new_red = authoritative.get("new_red") or []
         red = authoritative.get("red") or []
         failures = authoritative.get("failures") or []
@@ -1135,17 +1158,30 @@ class SourceChangeProvider:
     kind: str = KIND_SOURCE_CHANGE
 
     def evaluate(self, root: Path, goal: PersistentGoal) -> ProviderEvaluation:
-        from .continue_fallback import read_marker, source_unchanged
+        from .continue_fallback import improve_observation, read_marker, source_unchanged
         marker = read_marker(root)
         unchanged, detail = source_unchanged(root, marker)
         if unchanged:
+            # T-2040: an unchanged source with no COMPLETE bound analysis is
+            # a discovery gap, not quiescence -- a marker records that a cycle
+            # RAN, never that today's analysis is complete. Only a current
+            # CLEAN_VERIFIED improve observation upgrades this to
+            # NO_ADMISSIBLE_WORK with COMPLETION_FULL.
+            from freshness import compute_source_identity
+            try:
+                identity = compute_source_identity(root)
+                observed = improve_observation(root, source_identity=identity)
+            except Exception:  # noqa: BLE001 - an observation never blocks routing
+                observed = {"eligibility_result": "NOT_CHECKED"}
+            complete = observed.get("eligibility_result") == "CLEAN_VERIFIED"
             return ProviderEvaluation(
                 provider_name=self.name,
                 provider_kind=self.kind,
                 evidence_identity=str(marker.get("source_head", "unchanged")),
                 evidence_freshness=FRESHNESS_CURRENT,
-                satisfaction_status=STATUS_NO_ADMISSIBLE_WORK,
-                summary=detail,
+                satisfaction_status=STATUS_NO_ADMISSIBLE_WORK if complete else STATUS_DISCOVERY_REQUIRED,
+                completeness_status=COMPLETION_FULL if complete else COMPLETION_UNKNOWN,
+                summary=detail if complete else "Source unchanged; current bound COMPLETE analysis is missing",
             )
         return ProviderEvaluation(
             provider_name=self.name,

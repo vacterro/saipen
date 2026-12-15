@@ -437,7 +437,17 @@ class NeedsDetachPlanTests(unittest.TestCase):
             .encode("utf-8")
         )
         state = self.root / ".saipen" / "STATE.md"
-        state.write_bytes(state.read_bytes().replace(b"last_event: 18631", b"last_event: 1"))
+        state_text = state.read_text(encoding="utf-8-sig")
+        state_text = re.sub(r"(?m)^phase:\s*\S+", "phase: SCOUT", state_text)
+        state_text = re.sub(r"(?m)^transition_from:\s*\S+", "transition_from: PLAN", state_text)
+        state_text = re.sub(r"(?m)^task:\s*\S+", "task: none", state_text)
+        state_text = re.sub(r"(?m)^last_event:\s*\d+", "last_event: 1", state_text)
+        state_text = re.sub(
+            r'(?m)^saipen_home:.*$',
+            f'saipen_home: "{TOOLS.parent.as_posix()}"',
+            state_text,
+        )
+        state.write_bytes(state_text.encode("utf-8"))
 
     def _plan(self, ticket_id: str, need_id: str):
         from saipen_engine import operations

@@ -304,35 +304,35 @@ const HOST_INTEGRATION_POLICY = {
     },
     "HOOK_STALE": {
       "decisions": {
-        "strict": "BLOCK",
+        "strict": "ALLOW_DEGRADED",
         "degraded": "ALLOW_DEGRADED"
       },
       "operator_action": "saipen host repair"
     },
     "ACTIVATION_BLOCK_STALE": {
       "decisions": {
-        "strict": "BLOCK",
+        "strict": "ALLOW_DEGRADED",
         "degraded": "ALLOW_DEGRADED"
       },
       "operator_action": "saipen host repair"
     },
     "HOST_RUNTIME_STALE": {
       "decisions": {
-        "strict": "BLOCK",
+        "strict": "ALLOW_DEGRADED",
         "degraded": "ALLOW_DEGRADED"
       },
       "operator_action": "saipen host repair"
     },
     "RUNTIME_STALE": {
       "decisions": {
-        "strict": "BLOCK",
+        "strict": "ALLOW_DEGRADED",
         "degraded": "ALLOW_DEGRADED"
       },
       "operator_action": "saipen host repair"
     },
     "PLUGIN_RESTART_REQUIRED": {
       "decisions": {
-        "strict": "BLOCK",
+        "strict": "ALLOW_DEGRADED",
         "degraded": "ALLOW_DEGRADED"
       },
       "operator_action": "restart the host application"

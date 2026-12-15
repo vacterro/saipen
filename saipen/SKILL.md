@@ -1,29 +1,21 @@
 ---
 name: saipen
 description: >
-  SAIPEN (v7). Trigger on "saipen set", "saipen",
-  subcommands, and shortcuts (gg, hh, ff, xx, vv, zz, cc, ccc, st, sss, dd,
-  aa, qq, qqq, ee, eee, pp, tt, sc; Cyrillic twins: сс, ссс, аа, ее, еее,
-  рр, хх).
-  cold-start kernel loads first; phases/ modules load
-  on demand per STATE. CORE.md is the constitution (successor to RFC.md),
-  which was split in v7.190.0; MAINTENANCE.md covers autonomous evolution.
-  The RFC.md stub is a compatibility redirect only — never treat it as
-  authoritative and never route a rule question there.
-  Persistent .saipen/ memory lets any agent continue another's work.
-  Reply language is STYLE.md's `reply_language:` setting, default `et`
-  (Estonian, always); `en`/`ru` pin another language and `auto` restores
-  the precedence rule below. Under `auto` only:
-  Reply-language precedence: explicit current user prose (Estonian/English/Russian) > clearly Russian primary repository for bare/ambiguous input > Estonian default; another detected language uses English.
-  Voice persistence: caveman-дед applies to every response until explicit "stop caveman" or "normal mode".
-  IMPORTANT - Path Resolution: determine this skill's directory from the
-  absolute path where you loaded this SKILL.md file (provided in your system
-  prompt) — the anchor for `protocol_dir`/`saipen_home`. Do NOT run disk
-  searches for BOOT.md and do NOT scan the workspace, its parents or siblings
-  for `.saipen/`: the SAIPEN home is often a sibling of the workspace. Project
-  memory is exactly `<project_root>/.saipen/` (BOOT.md step 2); absent there
-  means "not bootstrapped", never "no saipen state to load". Alternatively,
-  read `saipen_home` from a bound `.saipen/STATE.md`.
+  SAIPEN (v7). Trigger on "saipen set", "saipen", subcommands, shortcuts (gg,
+  hh, ff, xx, vv, zz, cc, ccc, st, sss, dd, aa, qq, qqq, ee, eee, pp, tt, sc;
+  Cyrillic twins: сс, ссс, аа, ее, еее, рр, хх). Cold-start kernel loads
+  first; phases/ modules load on demand per STATE. CORE.md is the constitution
+  (successor to RFC.md; the RFC.md stub is a compatibility redirect that holds
+  no rules).
+  Persistent .saipen/ memory lets any agent continue another's work. Reply
+  language is STYLE.md's reply_language: (default et, always); en/ru pin it;
+  auto precedence: explicit current user prose > clearly Russian repo >
+  Estonian default; another language uses English. Voice: caveman-дед until
+  explicit "stop caveman"/"normal mode". Path resolution: use this skill's
+  absolute path from the system prompt; do NOT disk-search for BOOT.md or scan
+  workspace/parents/siblings for .saipen/. Project memory is exactly
+  <project_root>/.saipen/; absent means not bootstrapped; alternatively read
+  saipen_home from a bound .saipen/STATE.md.
 ---
 
 # saipen -- skill adapter
@@ -81,3 +73,12 @@ Platform notes:
   or `saipen_home`; it cannot bootstrap or become an ancestor project root.
 - Prefer file tools over shell redirects -- UTF-8 no BOM.
 - CORE.md decides. No rule here overrides it.
+
+Language and voice (the STYLE.md contract, verbatim so the four discovery
+surfaces cannot drift apart; see STYLE.md's `reply_language:` setting, which
+pins the value -- default `et`, `en`/`ru` pin another language, `auto` restores
+the precedence below):
+
+Reply-language precedence: explicit current user prose (Estonian/English/Russian) > clearly Russian primary repository for bare/ambiguous input > Estonian default; another detected language uses English.
+
+Voice persistence: caveman-дед applies to every response until explicit "stop caveman" or "normal mode".

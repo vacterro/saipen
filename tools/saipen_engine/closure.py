@@ -78,6 +78,7 @@ class SourceVerdict:
     detail: str
     chain: tuple[str, ...] = ()
     release: dict | None = None
+    published: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -87,6 +88,7 @@ class SourceVerdict:
             "detail": self.detail,
             "chain": list(self.chain),
             "release": self.release,
+            "published": self.published,
         }
 
 
@@ -363,6 +365,50 @@ def cohort_readiness(root: Path | str, cohort: dict) -> dict:
 # ---------------------------------------------------------------- resolver
 
 
+def _release_records(root: Path) -> list[dict]:
+    """Every release record the three authorities expose, terminal or not.
+
+    Resolution is COMPATIBILITY (a source names an existing release identity);
+    publication is a stricter question `_is_published` answers. Keeping both
+    inventories in one read is what lets a legacy clone-visible artifact
+    resolve while still refusing to call it a publication.
+    """
+    from .release import _committed_release_receipts
+    from .journal import semantic_receipt_snapshot
+
+    try:
+        snapshot = semantic_receipt_snapshot(root)
+    except Exception:  # evidence is a gate; an unreadable journal proves nothing
+        return []
+    if snapshot.errors:
+        # A corrupt canonical receipt poisons the release inventory: the
+        # clone-visible kitchen artifact mirrors a journal record, so it cannot
+        # independently prove publication while that journal is unreadable.
+        return []
+    records: list[dict] = []
+    try:
+        records.extend(_committed_release_receipts(root, receipt_snapshot=snapshot))
+    except Exception:  # evidence is a gate; an unreadable journal proves nothing
+        records = []
+    published = root / ".saipen" / "kitchen" / "release_receipt.json"
+    if published.is_file():
+        try:
+            raw = json.loads(published.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw = None
+        if isinstance(raw, dict) and raw not in records:
+            records.append(raw)
+    # sorted() so two projects with the same evidence resolve identically.
+    for extra in sorted((root / ".saipen" / "kitchen" / "release_receipts").glob("*.json")):
+        try:
+            raw = json.loads(extra.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw = None
+        if isinstance(raw, dict) and raw not in records:
+            records.append(raw)
+    return records
+
+
 def _published_releases(root: Path) -> list[dict]:
     """Every record that proves an ACTUAL durable publication.
 
@@ -384,49 +430,39 @@ def _published_releases(root: Path) -> list[dict]:
     WHAT counts -- `_is_published` is unchanged, so an authority that resolves to
     nothing still fails exactly as before.
     """
-    from .release import _committed_release_receipts
+    return [record for record in _release_records(root) if _is_published(record)]
 
-    records: list[dict] = []
-    try:
-        records.extend(_committed_release_receipts(root))
-    except Exception:  # evidence is a gate; an unreadable journal proves nothing
-        records = []
-    published = root / ".saipen" / "kitchen" / "release_receipt.json"
-    if published.is_file():
-        try:
-            raw = json.loads(published.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raw = None
-        if isinstance(raw, dict) and raw not in records:
-            records.append(raw)
-    # sorted() so two projects with the same evidence resolve identically.
-    for extra in sorted((root / ".saipen" / "kitchen" / "release_receipts").glob("*.json")):
-        try:
-            raw = json.loads(extra.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raw = None
-        if isinstance(raw, dict) and raw not in records:
-            records.append(raw)
-    return [r for r in records if _is_published(r)]
+
+def _is_terminal_release(record: dict) -> bool:
+    """A record produced by a TERMINAL release operation (not in flight)."""
+    operation = record.get("operation")
+    if operation == "release":
+        return (
+            record.get("status") == "COMMITTED"
+            and record.get("release_stage") == "COMMITTED"
+        )
+    if operation == "release_receipt":
+        # The clone-visible artifact is terminal when it names the identity a
+        # clone could check out. T-1238: the project's own writer emits
+        # `release_commit` and emits no op_id.
+        return bool(
+            record.get("commit")
+            or record.get("release_commit")
+            or record.get("op_id")
+        )
+    return False
 
 
 def _is_published(record: dict) -> bool:
-    """A record is publication evidence only when it is terminal."""
-    if record.get("operation") == "release" and record.get("status") == "COMMITTED":
-        return record.get("release_stage") == "COMMITTED"
-    # A closure artifact proves publication when it names the identity a clone
-    # could check out: a commit, or an explicitly no-publish COMMITTED release.
-    #
-    # T-1238: `release_commit` is the field the project's OWN receipt writer
-    # emits (tools/release_provenance.py writes `release_commit` and verifies
-    # against it; it never writes a bare `commit`). Checking only `commit` made
-    # every genuine receipt invisible as publication evidence, so a release
-    # that really shipped -- EXE built, packaged probe green -- still read as
-    # "no COMMITTED release receipt names <version>" and blocked the closure
-    # of the work it shipped. Both spellings name the same identity.
-    if record.get("commit") or record.get("release_commit"):
-        return True
-    return record.get("mode") == "no-publish" and bool(record.get("op_id"))
+    """A record is publication evidence only when it is a terminal release.
+
+    The canonical envelopes are the journal/settled operation record
+    (``operation: release``) and the clone-visible closure artifact
+    (``operation: release_receipt``). A bare kitchen object naming a commit or
+    a no-publish ``op_id`` is not an operation receipt: nothing proves who
+    wrote it, and a no-publish closure published nothing.
+    """
+    return _is_terminal_release(record) and record.get("mode") != "no-publish"
 
 
 def publication_state(root: Path | str, ticket_id: str) -> str:
@@ -457,10 +493,62 @@ def publication_state(root: Path | str, ticket_id: str) -> str:
         # Publication evidence that cannot be read proves nothing; the honest
         # answer is the unshipped one, and the downstream resolver agrees.
         return "pending"
-    for record in records:
-        if str(record.get("ticket_id") or "") == ticket:
-            return "published"
-    return "pending"
+    matches = [record for record in records if str(record.get("ticket_id") or "") == ticket]
+    identities = {
+        str(record.get("op_id") or record.get("release_op_id") or "")
+        for record in matches
+    }
+    identities.discard("")
+    # Competing terminal release identities for one ticket are AMBIGUOUS, not
+    # two proofs: a duplicate cannot be counted as a second publication.
+    return "published" if len(identities) == 1 else "pending"
+
+def retired_lifecycle_only(events, ticket_id: str, retired_before: int | None) -> bool:
+    """True when a ticket's surviving records carry NO lifecycle transition.
+
+    SAIHANDOFF 30.11.26: after an owner-accepted retention boundary, a legacy
+    ticket whose entire closing cycle lived in the retired range keeps only
+    repair/adoption DECs in the surviving ledger. Demanding current-cycle
+    verification evidence for it reads an accepted historical loss as a
+    current forgery. The rule is deliberately narrow:
+
+    * no accepted boundary -> never retired (the strict gate stays armed);
+    * ANY surviving phase transition for the ticket -> not retired (a real
+      cycle survived, so a missing PASS is a current defect);
+    * otherwise the ticket cannot have closed at/after the boundary (the
+      engine requires the transition chain), so its evidence predates the
+      surviving ledger.
+
+    This exempts a HISTORY, never a claim: inheritance authority still goes
+    through `resolve_implementation_source`, and a ticket with surviving
+    lifecycle evidence keeps the full verification gate.
+    """
+    if retired_before is None:
+        return False
+    boundary = int(retired_before)
+    transitions = (
+        "transition to SCOUT",
+        "transition to BUILD",
+        "transition to VERIFY",
+        "transition to REVIEW",
+        "transition to SHIP",
+        "transition to DONE",
+        "transition to CLEAN",
+    )
+    for event in events:
+        if event.get("ticket") != ticket_id:
+            continue
+        try:
+            if int(event.get("event") or 0) < boundary:
+                continue
+        except (TypeError, ValueError):
+            continue
+        text = str(event.get("text") or "")
+        if event.get("taxonomy") == "RUN" and any(
+            text.startswith(marker) for marker in transitions
+        ):
+            return False
+    return True
 
 
 
@@ -537,7 +625,18 @@ def resolve_implementation_source(
     m = _RELEASE_RE.match(source)
     if m:
         wanted = m.group("id")
-        for record in _published_releases(root):
+        for record in _release_records(root):
+            # A release identity is usable when it is TERMINAL or, for a
+            # legacy clone-visible artifact, when it at least names the commit
+            # it published or an explicit no-publish closure. A record naming
+            # neither is an in-flight release.
+            if not (
+                _is_terminal_release(record)
+                or record.get("commit")
+                or record.get("release_commit")
+                or (record.get("mode") == "no-publish" and record.get("op_id"))
+            ):
+                continue
             if _release_matches(record, wanted):
                 return SourceVerdict(
                     True,
@@ -547,6 +646,7 @@ def resolve_implementation_source(
                     f"tag {record.get('tag')!r}",
                     chain=chain,
                     release=record,
+                    published=_is_published(record),
                 )
         return SourceVerdict(
             False,
@@ -738,10 +838,13 @@ def _resolve_work(root: Path, ticket_id: str, chain: tuple[str, ...]) -> SourceV
             f"(release {cohort.get('release_op_id')}, version {cohort.get('version')})",
             chain=chain,
             release=dict(cohort),
+            published=True,
         )
     # own_patch, or a legacy DONE that predates closure provenance: the SAME
     # bar either way -- independent committed release evidence naming the Work.
-    for record in _published_releases(root):
+    for record in _release_records(root):
+        if not _is_terminal_release(record):
+            continue
         if str(record.get("ticket_id") or "") == ticket_id:
             return SourceVerdict(
                 True,
@@ -751,6 +854,7 @@ def _resolve_work(root: Path, ticket_id: str, chain: tuple[str, ...]) -> SourceV
                 f"(version {record.get('version')!r}, tag {record.get('tag')!r})",
                 chain=chain,
                 release=record,
+                published=_is_published(record),
             )
     return SourceVerdict(
         False,

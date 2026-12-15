@@ -394,6 +394,7 @@ def _unreadable(reason: str) -> dict:
         "admission": {"result": ADMISSION_UNASSESSED, "missing": [], "next": NEXT_NONE},
         "route_reason": "state-unreadable",
         "route_action": "NONE",
+        "continuation_command": "NONE",
         "state_readable": False,
         "state_detail": reason,
         "recall_decision": None,
@@ -464,7 +465,6 @@ def project_iteration_verdict(
         verdict["next_action"] = str(state.get("next_action") or "NONE")
         return verdict
 
-    from .operations import GOAL_TICKET_CAP, GOAL_WAVE_CAP
     from . import goal_authority
 
     grant_errors = goal_authority.prove(base, state)
@@ -481,14 +481,11 @@ def project_iteration_verdict(
 
     valve_tripped = bool(
         intent == "goal" and not checkpoint
-        and (
-            int(state.get("goal_waves") or 0) >= GOAL_WAVE_CAP
-            or int(state.get("goal_tickets") or 0) >= GOAL_TICKET_CAP
-        )
+        and goal_authority.budget_exhausted(state, base)
     )
 
     empty_todo = not any(t.get("section") == "## TODO" for t in tickets.values())
-    brake = binding_brake(state, empty_todo=empty_todo)
+    brake = binding_brake(state, empty_todo=empty_todo, root=base)
     from .state import parse_wait
 
     operator_due = brake is not None and not (
@@ -573,11 +570,30 @@ def project_iteration_verdict(
         valve_tripped=valve_tripped,
         all_candidates_exhausted=bool(all_candidates_exhausted and not compatible),
     )
+    # T-2309: when a host may continue the turn, it gets the exact machine
+    # action beside the decision. The producer is the ONE envelope builder; a
+    # verdict that cannot build one simply carries None, and the host hook
+    # refuses to kick rather than reconstructing an action from prose.
+    action_envelope = None
+    if executable_action_remains and isinstance(routed, dict) and routed:
+        try:
+            from .action_envelope import build_action
+
+            action_envelope = build_action(
+                base,
+                routed,
+                ticket=None if canonical_task == "none" else canonical_task,
+            )
+        except Exception:  # a projection never fails the verdict
+            action_envelope = None
     return {
         "schema_version": ITERATION_VERDICT_SCHEMA,
         "decision": decision,
         "goal_complete": goal_complete,
         "executable_action_remains": executable_action_remains,
+        "continuation_classification": str(assessment.get("classification") or ""),
+        "continuation_command": route_action if executable_action_remains else "NONE",
+        "action_envelope": action_envelope,
         "operator_due": operator_due,
         "valve_tripped": valve_tripped,
         "requires_human": decision == iteration.OPERATOR_WAIT,

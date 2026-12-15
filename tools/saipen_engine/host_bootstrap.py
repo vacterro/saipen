@@ -86,7 +86,19 @@ def execution_identity() -> dict:
     """Diagnostic OS identity, never an actor, admission or authorization."""
     if os.name == "nt":
         sid = machine_runtime._current_sid()
-        return {"sid": sid, "source": "windows_process_token" if sid else "unavailable"}
+        detail = {"sid": sid, "source": "windows_process_token" if sid else "unavailable"}
+        try:
+            from . import project_access
+
+            who = project_access.identity()
+            detail.update(
+                account=who.get("account"),
+                integrity=who.get("integrity"),
+                elevated=who.get("elevated"),
+            )
+        except Exception:  # a diagnosis never fails the refusal it decorates
+            pass
+        return detail
     effective = getattr(os, "geteuid", lambda: None)()
     return {
         "euid": effective,
@@ -138,6 +150,22 @@ def filesystem_unavailable(
             "Retry only after that prerequisite changes; then run canonical validation."
         ),
     }
+    if denied:
+        # T-2227: a denied storage operation must name the identity, the owner,
+        # the exact capability and the non-destructive remedy. The DACL answer
+        # is derived, never assumed; a diagnosis that cannot be computed leaves
+        # the generic remediation in place.
+        try:
+            from . import project_access
+
+            access = project_access.describe_failure(root, error)
+            payload["access"] = access
+            if access.get("remediation"):
+                payload["remediation"] = access["remediation"]
+            payload["operator_required"] = bool(access.get("operator_required"))
+            payload["access_code"] = access.get("code")
+        except Exception:
+            pass
     payload["fingerprint"] = hashlib.sha256(
         json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()
@@ -595,7 +623,7 @@ def resolve_bootstrap(
         result["bridge_required"] = not reachable
         if result["binding"] is not None and result["binding"].get("persisted_home_dead"):
             result["binding"]["convergence_command"] = "saipen rebind-home --auto"
-        machine = machine_runtime.executing(home)
+        machine = machine_runtime.executing()
         if machine is not None:
             # The machine runtime stands in for a home this account may not
             # read; the project's recorded pointer is left as it is (T-1647).

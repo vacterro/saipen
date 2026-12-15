@@ -203,8 +203,13 @@ class NativePolicyTests(unittest.TestCase):
                 self.allowed(gap + "-degraded")
                 self.assertEqual(self.gap(gap + "-degraded")["policy_source"], "operator")
 
-    def test_strict_refuses_all_three_gaps_with_the_single_taxonomy_action(self):
-        for gap in ("missing", "python", "stale"):
+    def test_strict_staleness_degrades_and_never_blocks(self):
+        # SELF-HEAL-02: a stale generation is repaired by the runtime itself.
+        self.allowed("stale-strict")
+        self.assertEqual(self.gap("stale-strict")["decision"], "ALLOW_DEGRADED")
+
+    def test_strict_refuses_the_two_real_gaps_with_the_single_taxonomy_action(self):
+        for gap in ("missing", "python"):
             identifier = gap + "-strict"
             with self.subTest(gap=gap):
                 record = self.blocked(identifier)

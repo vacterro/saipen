@@ -23,16 +23,50 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from test_fixture_support import CURRENT_STYLE_CONTRACT  # noqa: E402
+from test_fixture_support import (  # noqa: E402
+    CURRENT_STYLE_CONTRACT,
+    checked_discovery_evidence,
+)
 
 from saipen_engine import automation, response_surface as RS  # noqa: E402
 from saipen_engine.board import parse_board  # noqa: E402
 from saipen_engine.router import route_next  # noqa: E402
 from saipen_engine.state import parse_state_or_error  # noqa: E402
+from test_hermetic_env import arm_goal_budget  # noqa: E402
 
 SCENARIO = ROOT / "tests" / "scenarios" / "userperson-valid" / ".saipen"
 
 BOARD_EMPTY = "# Board\n## DOING\n## TODO\n## DONE\n## BLOCKED\n"
+
+_DISCOVERY_GENERATION = "100"
+
+
+def _checked_route_kwargs() -> dict:
+    """The evidence every production idle route supplies (T-2040).
+
+    A pure `route_next` without owner evidence no longer certifies completion;
+    the transport's real callers pass the discovery carriers, so the oracle
+    passes the same explicit checked envelope instead of a bare BOARD.
+    """
+    return {
+        "pending_ops": [],
+        "conflict_ops": [],
+        "audit_inbox": {
+            "pending": [], "invalid": [], "residue": [], "closed_pending_delete": [],
+            "unresolved_audit_count": 0,
+        },
+        "future_gate": {
+            "index_state": "MISSING", "documents": 0, "refresh_required": False,
+            "eligible": [], "refinable": [], "counts": {},
+        },
+        "persistent_goals": [],
+        "source_evidence": checked_discovery_evidence(_DISCOVERY_GENERATION),
+        "source_generation": _DISCOVERY_GENERATION,
+        # These closure fixtures exercise the eight gate conditions on an
+        # otherwise finished project; the maintenance grant is part of the
+        # simulated evidence envelope, not a closure condition.
+        "continuous_maintenance_authorized": True,
+    }
 
 ALL_DISPOSITIONS = automation.DISPOSITIONS
 CONTINUE = automation.CONTINUE
@@ -86,6 +120,12 @@ def _parsed(source: str) -> tuple[dict, dict]:
     assert err is None, err
     return state, parse_board(BOARD_EMPTY)
 
+
+
+def setUpModule() -> None:
+    # T-2271: this module's fixtures assert the ARMED goal-valve contract, while
+    # the shipped registry default is off; pin the session switch for the module.
+    arm_goal_budget()
 
 class AutomationFixture(unittest.TestCase):
     def setUp(self) -> None:
@@ -193,9 +233,7 @@ class ClosedVocabulary(AutomationFixture):
         routed = route_next(
             _state(),
             BOARD_EMPTY,
-            pending_ops=[],
-            conflict_ops=[],
-            audit_inbox=None,
+            **_checked_route_kwargs(),
         )
         block = self.block(routed=routed, audit_status=self.audit(), convergence=None)
         self.assertEqual(block["disposition"], CONTINUE)
@@ -454,7 +492,7 @@ class InvalidDataStops(AutomationFixture):
 
 class ClosureGate(AutomationFixture):
     def _idle_route(self) -> dict:
-        return route_next(_state(), BOARD_EMPTY, audit_inbox=None)
+        return route_next(_state(), BOARD_EMPTY, **_checked_route_kwargs())
 
     def test_full_closure_gate_yields_complete(self) -> None:
         block = self.block(
@@ -753,7 +791,7 @@ class AcceptanceFixture(AutomationFixture):
         return out
 
     def test_full_run_to_closure_sequence(self) -> None:
-        idle = route_next(_state(), BOARD_EMPTY, audit_inbox=None)
+        idle = route_next(_state(), BOARD_EMPTY, **_checked_route_kwargs())
         self.assertEqual(idle["reason"], "maintain")
 
         # 1. While audit generations and their work remain -> CONTINUE.

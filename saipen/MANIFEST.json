@@ -74,6 +74,10 @@
       "required": true
     },
     {
+      "src": "saipen/DEPENDENCIES.json",
+      "required": true
+    },
+    {
       "src": "saipen/EXECUTION.md",
       "required": true
     },

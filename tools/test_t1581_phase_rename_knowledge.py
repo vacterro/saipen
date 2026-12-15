@@ -212,15 +212,28 @@ class RetirementEvidenceRenameTests(PhaseRenameKnowledgeTests):
 
 
 class NativeHistoryFixtureTests(unittest.TestCase):
-    def setUp(self):
-        import stat
+    _template_base: Path | None = None
+    _template_source: Path | None = None
+
+    @classmethod
+    def setUpClass(cls):
+        from test_hermetic_env import force_rmtree
         from test_t1586_scenario_inputs import source_runtime_fixture
 
-        temporary = tempfile.TemporaryDirectory(prefix="saipen-native-history-fixture-")
-        self.addCleanup(temporary.cleanup)
-        self.base = Path(temporary.name)
+        cls._template_base = Path(tempfile.mkdtemp(prefix="saipen-native-history-template-"))
+        cls.addClassCleanup(force_rmtree, cls._template_base)
+        cls._template_source = cls._template_base / "source"
+        source_runtime_fixture(A.HOME, cls._template_source)
+
+    def setUp(self):
+        import shutil
+        import stat
+        from test_hermetic_env import force_rmtree
+
+        self.base = Path(tempfile.mkdtemp(prefix="saipen-native-history-fixture-"))
+        self.addCleanup(force_rmtree, self.base)
         self.source = self.base / "source"
-        source_runtime_fixture(A.HOME, self.source)
+        shutil.copytree(self._template_source, self.source)
         self.proof = self.source / ".saipen/evidence/opaque/proof.json"
         self.proof.parent.mkdir(parents=True)
         self.original = b'{"phase": "SCOUT", "note": "synthetic immutable control"}\r\n'

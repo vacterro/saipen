@@ -913,24 +913,31 @@ class TestExternalRevalidation(unittest.TestCase):
         self.assertEqual(len(receipts2), 1)
 
     def test_m_m_meaningful_engine_generation_change(self):
-        # Matrix M: A genuine engine generation change is accurately detected
-        # by resolution_problems as a dependency moved condition.
+        # Matrix M (T-2239): a moved generation is REPORTED as provenance drift
+        # and no longer invalidates the external closure. The receipt's subject
+        # is the external implementation; the engine is the instrument.
         _ext_repo, commit = _make_external_repo(self.tmp)
         loc_repo = self._allocated_local(commit)
         ext_mod.revalidate_external_dependencies(loc_repo, "tester", dry_run=False)
         receipt_files = list((loc_repo / ".saipen").rglob("EX-*.json"))
-        _receipt_path = receipt_files[0]
+        self.assertTrue(receipt_files, "the fixture must seal one external receipt")
         board = parse_board((loc_repo / ".saipen" / "BOARD.md").read_text(encoding="utf-8"))
         resolved_ticket = board["tickets"]["T-101"]
+        from saipen_engine.board import external_evidence
 
-        # When engine digest changes, resolution_problems truthfully reports dependency moved
+        receipt = ext_mod.load_receipt(loc_repo, external_evidence(resolved_ticket))
+
         from unittest.mock import patch
 
         moved = dict(ext_mod.engine_identity())
         moved["engine_digest"] = "sha256:" + "e" * 64
         with patch.object(ext_mod, "engine_identity", return_value=moved):
-            problems = ext_mod.resolution_problems(loc_repo, "T-101", resolved_ticket)
-            self.assertTrue(any("dependency moved" in p for p in problems))
+            self.assertEqual(
+                ext_mod.resolution_problems(loc_repo, "T-101", resolved_ticket), []
+            )
+            drift = ext_mod.engine_generation_drift(loc_repo, receipt)
+            self.assertIsNotNone(drift)
+            self.assertEqual(drift["current"], moved["engine_digest"])
 
     def test_m_p_invalid_authority_causes_no_persistent_mutation(self):
         # Matrix P: An unresolvable or malformed authority causes zero persistent writes.
@@ -1076,6 +1083,44 @@ class TestSupersededReceiptsAreNotReResolved(unittest.TestCase):
 
         self.assertEqual(calls, ["T-100"], f"resolved {len(calls)} times for one Work")
         self.assertLessEqual(len(list(ext_mod.existing_receipts(loc_repo))), 12)
+
+    def test_a_spent_receipt_id_is_never_reallocated_after_its_file_is_lost(self) -> None:
+        """REC-004: per-machine receipt files can vanish; the id stays spent.
+
+        The T-1653 shape (EX-000073 lost on a portable checkout, re-resolved
+        as EX-000001): allocation must skip every id the witnessed history
+        or the BOARD already cites, even when no file backs it any more --
+        and a surviving file must never be shadowed either.
+        """
+        loc_repo = self._done_with_history(
+            [self._receipt("EX-000002", "T-289@stale00", "DEPENDENCY_UPGRADE_VERIFIED")],
+            cite="EX-000041",
+        )
+        events = [
+            {"op_id": "resolve-external-aaa",
+             "text": "DEC: RESOLVE-EXTERNAL T-1653 -- receipt EX-000073; x"},
+            {"op_id": "resolve-external-bbb",
+             "text": "DEC: RESOLVE-EXTERNAL T-9 -- receipt EX-000011; x"},
+            {"op_id": "checkpoint-ccc",
+             "text": "RUN: mentioned receipt EX-000099 in prose (not a resolution)"},
+        ]
+        tickets = {
+            "T-100": {"fields": {"external_evidence": "EX-000041"}},
+            "T-9": {"fields": {"external_evidence": "EX-000011"}},
+        }
+        self.assertEqual(
+            ext_mod.next_receipt_id(loc_repo, events=events, tickets=tickets.values()),
+            "EX-000074",
+            "a lost-file id cited by history/BOARD must stay spent",
+        )
+        directory = ext_mod.external_dir(loc_repo)
+        (directory / "EX-000074.json").write_text(
+            '{"receipt_id": "EX-000074"}' + chr(10), encoding="utf-8"
+        )
+        self.assertEqual(
+            ext_mod.next_receipt_id(loc_repo, events=events, tickets=tickets.values()),
+            "EX-000075",
+        )
 
     def test_the_cited_receipt_drives_the_resolution_not_the_newest_file(self) -> None:
         """AC-02: a superseded receipt's identity must never be re-resolved.

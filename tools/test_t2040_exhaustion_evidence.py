@@ -130,8 +130,20 @@ class ExhaustionEvidenceTests(unittest.TestCase):
         self.assertEqual(self.source(cert, W.HUNT_FINDINGS)["eligibility_result"], W.WORK_AVAILABLE)
 
     def test_active_goal_idle_result_also_carries_certificate(self):
-        result = board.classify_idle_work({}, persistent_goals=[{"current_status": "ACTIVE"}])
-        self.assertFalse(result["all_requirements_complete"])
+        # The certificate moved out of `classify_idle_work` (a pure BOARD
+        # classifier that never reads goals) into the route that receives
+        # discovery evidence; the invariant stayed where it was.
+        goal = persistent_goal.PersistentGoal("active", self.root.name, "Goal", "Repair defects")
+        persistent_goal.save_goal(self.root, goal)
+        evidence = W.discovery_evidence(self.root, state={}, tickets={})
+        with mock.patch.object(router, "queued_source_projection", return_value=None), mock.patch.object(
+            router, "pending_append_projection", return_value=None
+        ):
+            result = router.route_next(
+                _valid_state_text(), "## DOING\n## TODO\n## DONE\n## BLOCKED\n",
+                project_root=self.root, **evidence,
+            )
+        self.assertNotEqual(result.get("terminal_classification"), "ALL_WORK_COMPLETE", result)
         self.assertEqual(result["work_exhaustion"]["status"], W.WORK_ELIGIBLE)
 
     def test_router_never_reports_complete_over_unreadable_goal(self):
@@ -173,33 +185,40 @@ class ExhaustionEvidenceTests(unittest.TestCase):
         self.assertFalse(result["actionable"])
 
     def test_waiting_dependency_goal_is_not_runnable_discovery(self):
-        result = board.classify_idle_work({}, persistent_goals=[
+        cert = W.certify_work_exhaustion(None, **self.checked(persistent_goals=[
             {"goal_id": "waiting", "current_status": "WAITING_DEPENDENCY"}
-        ])
-        self.assertNotEqual(result["disposition"], "GOAL_GAPS_ACTIONABLE")
-        self.assertFalse(result["all_requirements_complete"])
+        ]))
+        row = self.source(cert, W.PERSISTENT_GOALS)
+        self.assertEqual(row["eligibility_result"], W.BLOCKED_EXTERNAL)
+        self.assertNotEqual(row["eligibility_result"], W.WORK_AVAILABLE)
+        self.assertFalse(cert["exhausted"])
 
     def test_malformed_audit_count_remains_structured_unknown(self):
+        # A corrupt count used to raise TypeError out of the idle classifier.
+        # Both owners now read it as UNKNOWN, never as a zero that completes.
         result = board.classify_idle_work({}, audit_inbox={"pending": None})
         self.assertFalse(result["all_requirements_complete"])
-        self.assertFalse(result["work_exhaustion"]["exhausted"])
+        self.assertTrue(result.get("audit_projection_unreadable"))
+        cert = W.certify_work_exhaustion(None, **self.checked(audit_inbox={"pending": None}))
+        self.assertFalse(cert["exhausted"])
+        self.assertEqual(
+            self.source(cert, W.UNCONSUMED_AUDIT_INBOX)["eligibility_result"], W.NOT_CHECKED
+        )
 
     def test_report_needs_explicit_complete_observation(self):
         report = persistent_goal.goal_inventory({"goals": []})
         self.assertFalse(report["complete"])
 
     def test_paused_goal_does_not_prove_objective_satisfaction(self):
-        inputs = self.checked(persistent_goals=[
+        # A paused goal is DEFERRED evidence, never a satisfied objective and
+        # never claimable work; nothing on the certificate calls it clean.
+        cert = W.certify_work_exhaustion(None, **self.checked(persistent_goals=[
             {"goal_id": "paused", "current_status": "ACTIVE", "paused": True}
-        ])
-        cert = W.certify_work_exhaustion(None, **inputs)
-        self.assertTrue(cert["exhausted"])
-        result = board.classify_idle_work(
-            {}, persistent_goals=inputs["persistent_goals"], source_evidence=inputs["source_evidence"],
-            audit_inbox=inputs["audit_inbox"], future_gate=inputs["future_gate"],
-            state={"last_event": "generation-1"}, continuous_maintenance_authorized=True,
-        )
-        self.assertFalse(result["all_requirements_complete"])
+        ]))
+        row = self.source(cert, W.PERSISTENT_GOALS)
+        self.assertEqual(row["eligibility_result"], W.DEFERRED)
+        self.assertNotEqual(row["eligibility_result"], W.CLEAN_VERIFIED)
+        self.assertNotEqual(row["eligibility_result"], W.WORK_AVAILABLE)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,13 @@
+[package]
+name = "saipen-admission-doctor"
+version = "0.1.0"
+edition = "2021"
+description = "Rust port of the SAIPEN admission-doctor classification (T-2317)"
+license = "MIT"
+
+[features]
+default = []
+wrong-port = []
+
+[dependencies]
+serde_json = "1"

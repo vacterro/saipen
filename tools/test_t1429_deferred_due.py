@@ -28,6 +28,7 @@ from saipen_engine.board import (  # noqa: E402
     parse_board,
     retry_not_before,
 )
+from saipen_engine import operator_task  # noqa: E402
 from saipen_engine.journal import ensure_project_lineage  # noqa: E402
 from saipen_engine.operations import (  # noqa: E402
     ticket_add,
@@ -231,6 +232,15 @@ class DeferredDueTests(unittest.TestCase):
         self._tmp.append(base)
         tid = _add(project, "clear due Work")
         _block(project, tid, "BLOCKED_EXTERNAL -- operator gate", "2026-09-20T21:00:00Z")
+        # T-461: a due instant is only legal on an operator-owned class, and
+        # lifting one needs the authenticated resolve-gate carrier, never text.
+        original = operator_task.witness
+        operator_task.witness = lambda text, **kwargs: {
+            "witness": "operator_carrier",
+            "compared_digest": "0" * 64,
+            "operator_origin": {"action": "resolve-gate"},
+        }
+        self.addCleanup(lambda: setattr(operator_task, "witness", original))
         result = ticket_move(project, "unblock", tid, "tester", "operator done")
         self.assertTrue(result.ok, result.to_dict())
         parsed = parse_board((project / ".saipen" / "BOARD.md").read_text(encoding="utf-8"))

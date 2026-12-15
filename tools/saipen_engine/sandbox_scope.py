@@ -43,6 +43,12 @@ SCHEMA = 1
 FULL = "FULL"
 DECLARED = "DECLARED"
 
+#: T-2377: the top-level key naming the `.saipen/evidence` entries a FAMILY
+#: shard copy keeps. It lives in this manifest, not in engine code, because an
+#: audit/producer name in executable code is itself a defect (the audit-dogfood
+#: producer-neutrality check refuses it); the decision is data, not behaviour.
+FAMILY_EVIDENCE_KEY = "family_evidence"
+
 _GIT = ".git"
 _SAIPEN_PREFIX = ".saipen/"
 #: One whole history tree, or one direct subtree of the canonical directory.
@@ -99,6 +105,47 @@ def _load(root: Path) -> tuple[dict, str | None]:
             if entry.startswith(_SAIPEN_PREFIX) and not (Path(root) / entry).is_dir():
                 raise ScopeError(f"{SCOPE_REL}: {name} declares a missing subtree {entry!r}")
     return modules, _sha256(raw)
+
+
+def family_evidence_keep(root: Path | str) -> frozenset[str] | None:
+    """The `.saipen/evidence` entries a FAMILY shard copy keeps (T-2377).
+
+    ``None`` means no family policy is declared, so the archive is copied
+    whole -- the legacy state, preserved for every project that has not opted
+    in. A declared list is validated strictly: each entry is ONE direct child
+    name of `.saipen/evidence`, never a path, wildcard or parent traversal, so
+    a typo can only narrow a copy to a name that does not exist, never reach
+    outside the archive.
+    """
+    path = Path(root) / SCOPE_REL
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ScopeError(f"{SCOPE_REL} is unreadable: {exc}") from exc
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ScopeError(f"{SCOPE_REL} is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ScopeError(f"{SCOPE_REL} must be an object with schema {SCHEMA}")
+    entries = data.get(FAMILY_EVIDENCE_KEY)
+    if entries is None:
+        return None
+    if not isinstance(entries, list) or any(
+        not isinstance(item, str)
+        or not item
+        or "/" in item
+        or "\\" in item
+        or item in (".", "..")
+        for item in entries
+    ):
+        raise ScopeError(
+            f"{SCOPE_REL}: {FAMILY_EVIDENCE_KEY} must be a list of direct "
+            ".saipen/evidence child names"
+        )
+    return frozenset(entries)
 
 
 def select_modules(root: Path | str, patterns) -> tuple[list[str], list[str]]:

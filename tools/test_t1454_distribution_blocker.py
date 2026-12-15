@@ -27,6 +27,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import autoinject as ai  # noqa: E402
+from test_hermetic_env import force_rmtree  # noqa: E402
 
 MANIFEST = """{
   "copy_trees": [{"src": "saipen", "dst": "saipen"}],
@@ -47,7 +48,7 @@ def _git(root: Path, *args: str) -> None:
 class InjectionBlockerTests(unittest.TestCase):
     def setUp(self):
         self.base = Path(tempfile.mkdtemp(prefix="saipen-t1454-"))
-        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+        self.addCleanup(force_rmtree, self.base)
         self.repo = self.base / "source"
         (self.repo / "saipen").mkdir(parents=True)
         (self.repo / "tools").mkdir()

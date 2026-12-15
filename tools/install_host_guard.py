@@ -505,6 +505,69 @@ def delegated_root(entry: dict, home: Path, source: Path) -> Path:
     return source
 
 
+def _project_encloses(path: Path) -> bool:
+    """True when a canonical SAIPEN project holds `path`.
+
+    Same walk the hook artifact makes: the nearest ancestor carrying
+    `.saipen/STATE.md` binds the session. The self-test's "no project" fixture
+    is only outside a project when this answers False for it.
+    """
+    try:
+        start = Path(path).resolve()
+    except OSError:
+        return False
+    for node in (start, *start.parents):
+        if (node / ".saipen" / "STATE.md").is_file():
+            return True
+    return False
+
+
+def _scratch_roots() -> list[Path]:
+    """The platform's scratch roots, cheapest first.
+
+    The DEFAULT temp directory can sit inside a project: on Windows it lives
+    under the operator's home, and a home that carries `.saipen/STATE.md` is a
+    project. The outside-project property then fails for a correct artifact
+    (reproduced 2026-11-28: every `host repair` of a prompt-blocking hook was
+    refused with "the hook emits outside a project"). The alternates are
+    outside the account's home by construction.
+    """
+    roots = [Path(tempfile.gettempdir())]
+    if os.name == "nt":
+        roots.append(Path(os.environ.get("SystemRoot") or r"C:\Windows") / "Temp")
+        program_data = os.environ.get("ProgramData")
+        if program_data:
+            roots.append(Path(program_data))
+    else:
+        roots.extend([Path("/tmp"), Path("/var/tmp")])
+    return roots
+
+
+def _scratch_outside_projects() -> tuple[tempfile.TemporaryDirectory | None, str]:
+    """(TemporaryDirectory, "") with no SAIPEN project above it, or (None, why)."""
+    reason = "no temporary directory outside a SAIPEN project is usable"
+    seen: set[str] = set()
+    for root in _scratch_roots():
+        key = os.path.normcase(str(root))
+        if key in seen:
+            continue
+        seen.add(key)
+        if _project_encloses(root):
+            continue
+        try:
+            scratch = tempfile.TemporaryDirectory(
+                prefix="saipen-hook-selftest-", dir=str(root)
+            )
+        except OSError as exc:
+            reason = f"{root}: {type(exc).__name__}: {exc}"
+            continue
+        if _project_encloses(Path(scratch.name)):
+            scratch.cleanup()
+            continue
+        return scratch, ""
+    return None, reason
+
+
 def self_test(artifact: Path, host: str) -> dict:
     """Prove a hook artifact is safe to put on the prompt path. Never raises.
 
@@ -521,8 +584,11 @@ def self_test(artifact: Path, host: str) -> dict:
     5. a command line of another generation -- an argument it does not know, a
        value that is missing -- is never answered with a non-zero exit status,
        which a host reads as a hook that blocks.
+
+    The throwaway tree itself is placed outside every project (`_scratch_roots`):
+    a home that carries `.saipen/STATE.md` makes the default temp directory a
+    project, and step 2 then refuses a correct artifact.
     """
-    import tempfile as _tempfile
 
     def run(arguments: list[str], event: dict | None, cwd: Path) -> tuple[int, str, str]:
         proc = subprocess.run(
@@ -544,9 +610,12 @@ def self_test(artifact: Path, host: str) -> dict:
             proc.stderr.decode("utf-8", errors="replace").strip(),
         )
 
+    scratch, unavailable = _scratch_outside_projects()
+    if scratch is None:
+        return {"ok": False, "step": "scratch", "detail": unavailable}
     try:
-        with _tempfile.TemporaryDirectory(prefix="saipen-hook-selftest-") as scratch:
-            base = Path(scratch)
+        with scratch as scratch_dir:
+            base = Path(scratch_dir)
             empty_home = base / "home"
             empty_home.mkdir()
             missing_runtime = base / "no-runtime"
@@ -791,7 +860,8 @@ def host_alive(entry: dict, home: Path, live_host: bool | None = None) -> bool:
         from saipen_engine import host_authority_process as proc
 
         images = [str(entry.get("launch_executable") or entry.get("id") or "")]
-        images += list(broker.settings().get("host_images") or [])
+        host_id = str(entry.get("id") or "")
+        images += list(broker.settings(host=host_id or None).get("host_images") or [])
         return proc.any_live([item for item in images if item]) is not False
     except Exception:
         return True
@@ -961,6 +1031,24 @@ def _install(host: str, home: Path, root: Path, *, check: bool, verify: bool = T
         named = str(owned[0].get("command", "")) if len(owned) == 1 else ""
         named_root = saipen_root_of(named) if named else None
         configured = len(owned) == 1 and _same_codex_entry(owned[0], expected)
+        if len(owned) == 1:
+            # T-2246: a hooks.json replayed from an older Windows profile names
+            # an interpreter that no longer exists, and the dead executable is
+            # the FIRST thing the host fails on -- before the bootstrap or the
+            # response checker can run. `configured` already says the entry
+            # differs; naming the missing interpreter is what makes that
+            # difference actionable instead of "config-entry-differs". Only an
+            # either-spelling absence counts, because `_interpreters_of`
+            # reads the command under both host shells.
+            reported: set[str] = set()
+            for key in ("command", "commandWindows"):
+                spelling = str(owned[0].get(key, ""))
+                if not interpreter_missing(spelling):
+                    continue
+                gone = interpreter_of(spelling)
+                if gone and gone not in reported:
+                    reported.add(gone)
+                    reasons.append(f"hook-interpreter-missing:{gone}")
         if not inserted:
             groups.append({"hooks": [expected]})
     elif host == "claude":
@@ -1004,6 +1092,12 @@ def _install(host: str, home: Path, root: Path, *, check: bool, verify: bool = T
         # as argv process hooks (shell:false), so the installed artifact is
         # started through HOOK_BOOTSTRAP with no intervening shell -- the
         # broker's max_shells:0 policy requires exactly that.
+        #
+        # T-2232: own TWO events on the one artifact. `UserPromptSubmit` is the
+        # operator-ingress transport; `Stop` is the host's iteration boundary,
+        # where a `continue: true` answer runs the next model request in the
+        # same session. ZAICODE's Stop hooks are post-render, so the gate can
+        # continue a turn but can never retract text already shown.
         hooks = data.setdefault("hooks", {})
         if not isinstance(hooks, dict):
             raise ValueError("hooks must be an object")
@@ -1013,66 +1107,128 @@ def _install(host: str, home: Path, root: Path, *, check: bool, verify: bool = T
         events = hooks.setdefault("events", {})
         if not isinstance(events, dict):
             raise ValueError("events must be an object")
-        groups = events.setdefault("UserPromptSubmit", [])
-        if not isinstance(groups, list):
-            raise ValueError("UserPromptSubmit must be an array")
-        expected_hook = {
-            "type": "process",
-            "command": sys.executable,
-            "args": [
-                "-c",
-                HOOK_BOOTSTRAP,
-                str(artifact),
-                "--host",
-                host,
-                "--saipen-root",
-                str(delegate),
-            ],
-            "timeoutMs": 30000,
-        }
-        expected_group = {"hooks": [expected_hook]}
-        owned: list[dict] = []
-        preserved: list[dict] = []
-        inserted = False
-        for group in groups:
-            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
-                raise ValueError("malformed UserPromptSubmit hook group")
-            remaining = []
-            for hook in group["hooks"]:
-                if not isinstance(hook, dict):
-                    raise ValueError("malformed hook entry")
-                args = hook.get("args")
-                is_ours = (
-                    hook.get("type") == "process"
-                    and isinstance(args, list)
-                    and any(str(item).endswith(artifact.name) for item in args)
-                    and "--saipen-root" in [str(item) for item in args]
-                )
-                if is_ours:
-                    owned.append(hook)
-                    if not inserted:
-                        remaining.append(expected_hook)
-                        inserted = True
-                else:
-                    remaining.append(hook)
-            if remaining:
-                preserved.append({**group, "hooks": remaining})
-        # The root the config ACTUALLY names, not the one this run would write:
-        # `root_current` is a claim about the installed file. Every other branch
-        # reads it from the owned entry for the same reason (T-1935).
+        expected_events = (("UserPromptSubmit", 30000), ("Stop", 60000))
         named_root = None
-        if len(owned) == 1:
-            args_owned = [str(item) for item in (owned[0].get("args") or [])]
-            if "--saipen-root" in args_owned:
-                at = args_owned.index("--saipen-root")
-                if at + 1 < len(args_owned):
-                    named_root = args_owned[at + 1]
+        configured = True
+        for event_name, timeout_ms in expected_events:
+            groups = events.setdefault(event_name, [])
+            if not isinstance(groups, list):
+                raise ValueError(f"{event_name} must be an array")
+            expected_hook = {
+                "type": "process",
+                "command": sys.executable,
+                "args": [
+                    "-c",
+                    HOOK_BOOTSTRAP,
+                    str(artifact),
+                    "--host",
+                    host,
+                    "--saipen-root",
+                    str(delegate),
+                ],
+                "timeoutMs": timeout_ms,
+            }
+            expected_group = {"hooks": [expected_hook]}
+            owned: list[dict] = []
+            preserved: list[dict] = []
+            inserted = False
+            for group in groups:
+                if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                    raise ValueError(f"malformed {event_name} hook group")
+                remaining = []
+                for hook in group["hooks"]:
+                    if not isinstance(hook, dict):
+                        raise ValueError("malformed hook entry")
+                    args = hook.get("args")
+                    is_ours = (
+                        hook.get("type") == "process"
+                        and isinstance(args, list)
+                        and any(str(item).endswith(artifact.name) for item in args)
+                        and "--saipen-root" in [str(item) for item in args]
+                    )
+                    if is_ours:
+                        owned.append(hook)
+                        if not inserted:
+                            remaining.append(expected_hook)
+                            inserted = True
+                    else:
+                        remaining.append(hook)
+                if remaining:
+                    preserved.append({**group, "hooks": remaining})
+            # The root the config ACTUALLY names, not the one this run would
+            # write: `root_current` is a claim about the installed file. Every
+            # other branch reads it from the owned entry for the same reason
+            # (T-1935). One artifact serves both events, so either entry names
+            # the same delegate; the first owned entry answers for the hook.
+            if len(owned) == 1 and named_root is None:
+                args_owned = [str(item) for item in (owned[0].get("args") or [])]
+                if "--saipen-root" in args_owned:
+                    at = args_owned.index("--saipen-root")
+                    if at + 1 < len(args_owned):
+                        named_root = args_owned[at + 1]
+            if len(owned) != 1:
+                reasons.append(
+                    f"config-entry-missing:{event_name}" if not owned
+                    else f"config-entry-duplicated:{event_name}"
+                )
+            configured = configured and len(owned) == 1 and _same_process_entry(
+                owned[0], expected_hook
+            )
+            if not inserted:
+                preserved.append(expected_group)
+            events[event_name] = preserved
         if named_root is None and not check:
             named_root = str(delegate)
-        configured = len(owned) == 1 and _same_process_entry(owned[0], expected_hook)
-        if not inserted:
-            preserved.append(expected_group)
-        events["UserPromptSubmit"] = preserved
+        style_conflicts = []
+    elif host == "antigravity":
+        # Antigravity (~/.gemini/config/hooks.json) maps each top-level hook
+        # name to its lifecycle events (`PreInvocation` flat list; `PreToolUse`
+        # matcher+hooks list). Own ONLY the `"saipen-guard"` top-level key and
+        # preserve every unrelated user hook untouched.
+        expected_pre = {"type": "command", "command": invocation, "timeout": 30}
+        expected_tool = {
+            "matcher": "run_command",
+            "hooks": [{"type": "command", "command": invocation, "timeout": 30}],
+        }
+        expected_block = {
+            "PreInvocation": [expected_pre],
+            "PreToolUse": [expected_tool],
+        }
+        existing = data.get(NAME)
+        named_root = None
+        configured = False
+        if isinstance(existing, dict):
+            pre_list = existing.get("PreInvocation")
+            tool_list = existing.get("PreToolUse")
+            if (
+                isinstance(pre_list, list)
+                and len(pre_list) == 1
+                and isinstance(pre_list[0], dict)
+                and isinstance(tool_list, list)
+                and len(tool_list) == 1
+                and isinstance(tool_list[0], dict)
+                and tool_list[0].get("matcher") == "run_command"
+                and isinstance(tool_list[0].get("hooks"), list)
+                and len(tool_list[0]["hooks"]) == 1
+                and isinstance(tool_list[0]["hooks"][0], dict)
+            ):
+                pre_now = pre_list[0]
+                tool_now = tool_list[0]["hooks"][0]
+                named_cmd = str(pre_now.get("command", ""))
+                named_root = saipen_root_of(named_cmd)
+                pre_ok = (
+                    {k: v for k, v in pre_now.items() if k != "command"}
+                    == {k: v for k, v in expected_pre.items() if k != "command"}
+                    and _same_invocation(named_cmd, expected_pre["command"])
+                )
+                tool_ok = (
+                    {k: v for k, v in tool_now.items() if k != "command"}
+                    == {k: v for k, v in expected_pre.items() if k != "command"}
+                    and _same_invocation(str(tool_now.get("command", "")), expected_pre["command"])
+                )
+                extra_keys = set(existing.keys()) - {"PreInvocation", "PreToolUse"}
+                configured = pre_ok and tool_ok and not extra_keys
+        data[NAME] = expected_block
         style_conflicts = []
     else:
         expected = {
@@ -1130,7 +1286,7 @@ def _install(host: str, home: Path, root: Path, *, check: bool, verify: bool = T
         # Preserve original settings once by content identity; never overwrite
         # a user's earlier backup. Malformed config is refused before writes.
         encoded = (json.dumps(data, indent=2) + "\n").encode("utf-8")
-        if host in ("claude", "codex"):
+        if host in ("claude", "codex", "antigravity"):
             # T-1630: the Codex branch stages and verifies too -- an artifact
             # that fails its probe must never replace the installed artifact
             # or touch the shared hooks.json.
@@ -1368,6 +1524,51 @@ def uninstall(
             data["hooks"] = kept
             if removed and not kept and set(data) <= {"version", "hooks"}:
                 data = {}
+        elif host == "antigravity":
+            for hook_name in list(data.keys()):
+                block = data.get(hook_name)
+                if not isinstance(block, dict):
+                    continue
+                block_removed = 0
+                for event_name, entries in list(block.items()):
+                    if not isinstance(entries, list):
+                        continue
+                    if event_name in ("PreToolUse", "PostToolUse"):
+                        kept_groups = []
+                        for group in entries:
+                            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                                kept_groups.append(group)
+                                continue
+                            kept = [
+                                h
+                                for h in group["hooks"]
+                                if not isinstance(h, dict)
+                                or not _uninstall_entry_is_ours(h, host, artifact)
+                            ]
+                            own_count = len(group["hooks"]) - len(kept)
+                            block_removed += own_count
+                            if kept or not own_count:
+                                kept_groups.append({**group, "hooks": kept})
+                        if kept_groups:
+                            block[event_name] = kept_groups
+                        elif block_removed:
+                            block.pop(event_name, None)
+                    else:
+                        kept = [
+                            h
+                            for h in entries
+                            if not isinstance(h, dict)
+                            or not _uninstall_entry_is_ours(h, host, artifact)
+                        ]
+                        own_count = len(entries) - len(kept)
+                        block_removed += own_count
+                        if kept:
+                            block[event_name] = kept
+                        elif own_count:
+                            block.pop(event_name, None)
+                removed += block_removed
+                if block_removed and not block:
+                    data.pop(hook_name, None)
         else:
             if not isinstance(hooks, dict):
                 raise ValueError("hooks must be an object")
@@ -1458,7 +1659,7 @@ def uninstall(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("host", choices=("kiro", "gemini", "codex", "claude", "zaicode"))
+    parser.add_argument("host", choices=("kiro", "gemini", "codex", "claude", "zaicode", "antigravity"))
     parser.add_argument("--home", type=Path, default=Path.home())
     parser.add_argument("--profile", type=Path)
     parser.add_argument("--check", action="store_true")

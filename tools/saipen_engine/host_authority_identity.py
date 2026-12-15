@@ -309,12 +309,87 @@ _script = hook_script
 #: The flag after which a shell's command line carries the command to run.
 _COMMAND_FLAGS = ("-c", "/c", "-command", "-encodedcommand")
 
+#: cmd.exe metacharacters that could chain, redirect, expand or escape commands.
+#: Legitimate HOOK_BOOTSTRAP hook commands forbid all of these (install_host_guard.py).
+_CMD_META_CHARS = frozenset("%&|<>^\r\n")
+_CMD_SAFE_FLAGS = frozenset({"/s", "/d", "/q", "/u", "/a", "/e:on", "/e:off", "/v:off"})
 
-def _shell_payloads(argv: Sequence[str]) -> list[list[str]]:
+
+def _cmd_c_payload(cmdline: str | None) -> list[str] | None:
+    """Strictly extract the single command passed to `cmd.exe /c` (or `/s /c`).
+
+    Windows hosts such as Antigravity (`agy.exe`) spawn command hooks via:
+
+        cmd /s /c "<python> -c "<HOOK_BOOTSTRAP>" <script> --host ... --saipen-root ..."
+
+    Splitting that raw command line with the C-runtime rule alone toggles quotes
+    on the inner quotes around HOOK_BOOTSTRAP, scrambling the shell argv so no
+    hook invocation can ever match. Parsing `cmd.exe`'s own `/c` rule recovers
+    the exact single command while failing closed on ANY cmd metacharacter
+    (`%&|<>^\\r\\n`), `/k`, `/v:on`, or unrecognized switch.
+    """
+    if not isinstance(cmdline, str) or not cmdline.strip():
+        return None
+    text = cmdline.strip()
+    idx = 0
+    length = len(text)
+    if text[0] == '"':
+        end = text.find('"', 1)
+        if end < 0:
+            return None
+        prog = text[1:end]
+        idx = end + 1
+    else:
+        while idx < length and text[idx] not in " \t":
+            idx += 1
+        prog = text[:idx]
+    if _stem(_basename(prog)) != "cmd":
+        return None
+    saw_c = False
+    while idx < length:
+        while idx < length and text[idx] in " \t":
+            idx += 1
+        if idx >= length:
+            break
+        if text[idx] != "/":
+            return None
+        start = idx
+        while idx < length and text[idx] not in " \t":
+            idx += 1
+        flag = text[start:idx].lower()
+        if flag == "/c":
+            saw_c = True
+            break
+        if flag not in _CMD_SAFE_FLAGS:
+            return None
+    if not saw_c:
+        return None
+    payload = text[idx:].strip()
+    if not payload:
+        return None
+    if len(payload) >= 2 and payload[0] == '"' and payload[-1] == '"':
+        payload = payload[1:-1]
+    if not payload or any(ch in _CMD_META_CHARS for ch in payload):
+        return None
+    from .host_authority_process import split_windows_command_line
+
+    tokens = split_windows_command_line(payload)
+    return tokens if tokens else None
+
+
+def _shell_payloads(
+    argv: Sequence[str], *, cmdline: str | None = None, image: object = None
+) -> list[list[str]]:
     """Every reading of "the command this shell was started to run"."""
     readings: list[list[str]] = []
+    if cmdline and _stem(_basename(image or (argv[0] if argv else ""))) == "cmd":
+        parsed = _cmd_c_payload(cmdline)
+        if parsed and parsed not in readings:
+            readings.append(parsed)
     if len(argv) >= 3:
-        readings.extend(_payload_tokens(argv[-1]))
+        for tokens in _payload_tokens(argv[-1]):
+            if tokens not in readings:
+                readings.append(tokens)
     for index, token in enumerate(argv[1:], start=1):
         if token.lower() in _COMMAND_FLAGS:
             tail = list(argv[index + 1 :])
@@ -441,7 +516,12 @@ def prove_hook_invocation(
     while cursor < len(facts) and _name_matches(facts[cursor].image, policy.shells):
         shell = facts[cursor]
         if not any(
-            _same_argv(tokens, hook_argv) for tokens in _shell_payloads(list(shell.argv or []))
+            _same_argv(tokens, hook_argv)
+            for tokens in _shell_payloads(
+                list(shell.argv or []),
+                cmdline=getattr(shell, "cmdline", None),
+                image=getattr(shell, "image", None),
+            )
         ):
             return refuse(
                 REASON_HOOK_CHAIN_UNRECOGNIZED,

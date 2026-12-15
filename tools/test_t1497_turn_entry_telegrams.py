@@ -108,7 +108,15 @@ class TurnEntryReadTests(unittest.TestCase):
         empty_home = Path(tempfile.mkdtemp(prefix="saipen-t1497-home-"))
         self.addCleanup(shutil.rmtree, empty_home, True)
         with mock.patch.dict(
-            os.environ, {"LOCALAPPDATA": str(empty_home)}, clear=False
+            os.environ,
+            {
+                "LOCALAPPDATA": str(empty_home),
+                # T-2329: an initialized host registration (ZAICODE launcher
+                # settings under APPDATA) is a legitimate owner; isolate it so
+                # a real machine mailbox never leaks into this fixture.
+                "APPDATA": str(empty_home / "AppData"),
+            },
+            clear=False,
         ), mock.patch.object(
             telegrams.subprocess, "run", side_effect=AssertionError("no process may start")
         ):
@@ -190,7 +198,9 @@ class ContinueTests(unittest.TestCase):
         empty_home = Path(tempfile.mkdtemp(prefix="saipen-t1497-home-"))
         self.addCleanup(shutil.rmtree, empty_home, True)
         with mock.patch.dict(
-            os.environ, {"LOCALAPPDATA": str(empty_home)}, clear=False
+            os.environ,
+            {"LOCALAPPDATA": str(empty_home), "APPDATA": str(empty_home / "AppData")},
+            clear=False,
         ):
             os.environ.pop(telegrams.WORKSPACE_ENV, None)
             code, plain, text = cli(Path(healthy(self)), "continue", "--json")

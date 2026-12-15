@@ -21,9 +21,9 @@ if str(TOOLS) not in sys.path:
 from saipen_engine import host_authority_client as client  # noqa: E402
 
 
-def guard_module():
-    path = ROOT / "extensions" / "adapters" / "zaicode" / "saipen-guard.py"
-    spec = importlib.util.spec_from_file_location("saipen_guard_t1913_budget", path)
+def guard_module(host="zaicode"):
+    path = ROOT / "extensions" / "adapters" / host / "saipen-guard.py"
+    spec = importlib.util.spec_from_file_location(f"saipen_guard_t1913_budget_{host}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -66,6 +66,26 @@ class HookDeadlineTests(unittest.TestCase):
         self.assertIsNone(fault)
         self.assertGreater(exchange.call_args.kwargs["timeout"], 0)
         self.assertLessEqual(exchange.call_args.kwargs["timeout"], 0.25)
+
+    def test_antigravity_renewal_uses_bounded_continue(self):
+        guard = guard_module("antigravity")
+        args = Namespace(host="antigravity", saipen_root=ROOT, home=None, self_test=False)
+        event = {"lastUserInput": "cc", "message_id": "agy-1",
+                 "session_id": "s", "cwd": str(ROOT), "hookEventName": "PreInvocation"}
+        origin = {"ok": True, "proof": {"kind": "operator-origin", "host": "antigravity"}}
+        output = io.StringIO()
+        with mock.patch.object(guard, "read_command_line", return_value=(args, None)), \
+                mock.patch.object(guard, "project_root", return_value=ROOT), \
+                mock.patch.object(guard.sys, "stdin", io.StringIO(json.dumps(event))), \
+                mock.patch.object(client, "issue_operator_origin", return_value=(origin, None)), \
+                mock.patch.object(client, "register_operator_worker", return_value=({"ok": True}, None)), \
+                mock.patch("saipen_engine.operator_task.admit_host_ingress",
+                           return_value={"ok": True, "destination_op": "continue"}), \
+                mock.patch.object(guard, "_valve_tripped", return_value=True), \
+                mock.patch.object(guard, "_engine_reply", return_value={"ok": True}) as renew, \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(guard.main(), 0)
+        self.assertEqual(renew.call_args.args[2], ["continue", "--host-bounded"])
 
     def test_hook_passes_same_deadline_through_seal_and_renewal(self):
         guard = guard_module()

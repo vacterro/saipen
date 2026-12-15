@@ -61,8 +61,9 @@ blocked items, then enter DONE (MAINTENANCE §2.4).
 An ADD evaluation completes one HUNT->ADD goal wave when it selects any route,
 including mature DONE. Increment `goal_waves` once and write
 `DEC: goal_waves N->M`. If the route is PLAN, PLAN must not count the same wave
-again. MAINTENANCE §2.4 owns persistence, the 3-wave/20-ticket valve, stop
-shape, and `cc` reauthorization.
+again. MAINTENANCE §2.4 owns persistence, the optional goal budget (off by
+default; shipped 3 waves / 20 tickets when armed), stop shape, and `cc`
+reauthorization.
 
 ## Evidence and exit
 

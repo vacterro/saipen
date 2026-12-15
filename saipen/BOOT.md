@@ -6,15 +6,17 @@ Router only; facts: REGISTRY.json; owners: INDEX.md.
 
     NEW ACTIONABLE USER INPUT        -> saipen start '<verbatim task>'
     NO NEW USER INPUT / cc / сс       -> saipen continue --json
-    STATUS REQUEST / DIAGNOSTIC NEED -> saipen status --json
+    STATUS REQUEST / DIAGNOSTIC NEED -> saipen status --view agent --json
 
-Routing is the first operational action. Entry precedes any generic skill or
+`automation` decides; full `status --json` only for missing fields/diagnostics.
+Routing is the first operational action. It precedes any generic skill or
 persona bootstrap. NEW TASK -> START FIRST: no status, continue, source,
-recover or seat/role/auth negotiation first. START owns capture/preflight/seat/claim;
-never paraphrase. STARTED: read `load_path`,
-execute `action` now. Follow returned `next`: preflight resumes with
-`saipen start --receipt SRC-###`; returned file/hex transports carry ORIGINAL
-bytes (UTF-8 write tool, no shell). Dry-run is preview only.
+recover or seat/role negotiation first. START owns capture/preflight/seat/claim;
+never paraphrase. STARTED: execute `action` now; follow returned `next`.
+Transports carry ORIGINAL bytes; dry-run is preview only.
+
+Target-free resume (`cc`/`continue`) continues active Work; a concrete
+target stays a new request.
 
 ## Transport and binding
 
@@ -26,7 +28,7 @@ A PATH miss costs one read: the `saipen_home:` line of `.saipen/STATE.md`
 an unreadable home has one stand-in, the machine runtime (RUNTIME.md):
 `%ProgramData%\SAI\SAIPEN\bin\saipen.cmd` (RUNTIME.md). No route:
 SAIPEN_HOST_RUNTIME_UNAVAILABLE; no hand checkpoint, DONE, commit or push.
-`host entry --json` proves transport. `python -m saipen`, `where`/`which saipen`
+`host entry --json` proves transport; `python -m saipen`, `where`/`which saipen`
 and a hand-built interpreter path are never transports.
 
 `cold_route` binds project/lineage/home/protocol/memory/phase:
@@ -36,9 +38,11 @@ Conflicts refuse; use returned paths, never scan/request a bound root.
 
 ## Execute
 
-1. Read STYLE.md and EXECUTION.md before any chat, Q&A too;
-   `saipen response style --json` compiles their first-output contract.
-   Language/voice and EXEC-RESPONSE-01 bind; bad/missing authority fails bootstrap.
+1. Execute the returned action first. The payload's `presentation` is the
+   compiled STYLE.md/EXECUTION.md first-output contract; run
+   `saipen response style --json` only when it is absent or fails. Style never
+   gates engineering; invalid authority fails the first chat text, not the
+   action. EXEC-RESPONSE-01 binds.
 2. Validate STATE -> current BOARD -> active LOG tail; newer checkpoints win.
    `saipen context orient --json` suffices first (CONTEXT-BUDGET-01).
    Confirm `next_action`, the previous session's pre-computed pick, against BOARD.md

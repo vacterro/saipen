@@ -108,11 +108,18 @@ class AnalysisProgressStaysSchedulableTest(unittest.TestCase):
         self.assertTrue(recorded.get("at"), "the slice must carry a timestamp")
 
     def test_a_completed_objective_may_still_quiesce(self) -> None:
-        """The repair must not turn a genuine empty corpus into a hot loop."""
+        """The repair must not turn a genuine empty corpus into a hot loop.
+
+        T-2040: "no new evidence" is NOT whole-campaign quiescence -- the
+        analysis objective may still be open. The campaign parks on the external
+        evidence boundary and names why; that is not a spin.
+        """
         result = self._step_with_discovery({"ok": True, "status": "NO_NEW_EVIDENCE"})
         state = _read_state(self.root)
-        self.assertEqual(state.get("campaign_state"), campaign.QUIESCENT_WAIT)
+        self.assertEqual(state.get("campaign_state"), campaign.EXTERNAL_BLOCKED)
+        self.assertNotEqual(state.get("campaign_state"), campaign.QUIESCENT_WAIT)
         self.assertEqual(result.get("event"), "DISCOVERY_NO_NEW_FINDINGS")
+        self.assertFalse(result.get("ok"), result)
 
     def test_new_findings_still_reach_delivery(self) -> None:
         """ANALYSIS_PROGRESS support must not swallow the findings branch."""

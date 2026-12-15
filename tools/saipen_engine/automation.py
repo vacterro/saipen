@@ -150,6 +150,8 @@ def audit_quiescent(status_out: dict) -> bool:
     the transport still owns work or diagnostics -- none of them is
     quiescent.
     """
+    if not isinstance(status_out, dict):
+        return False
     if not status_out or not status_out.get("ok"):
         return False
     if not status_out.get("clean"):
@@ -158,7 +160,12 @@ def audit_quiescent(status_out: dict) -> bool:
         return False
     if status_out.get("invalid"):
         return False
-    for orphan in status_out.get("orphans") or []:
+    orphans = status_out.get("orphans") or []
+    if not isinstance(orphans, (list, tuple)):
+        return False
+    for orphan in orphans:
+        if not isinstance(orphan, dict):
+            return False
         if orphan.get("state") == "MISSING_AFTER_CAPTURE":
             return False
     return True
@@ -174,6 +181,15 @@ def audit_epoch(status_out: dict) -> str:
     the digest never depends on map iteration order. An absent or empty inbox
     is a legal, stable digest of the empty surface.
     """
+    if not isinstance(status_out, dict):
+        return None
+    for key in ("pending", "orphans", "residue"):
+        value = status_out.get(key)
+        if value is not None and (
+            not isinstance(value, (list, tuple))
+            or any(not isinstance(item, dict) for item in value)
+        ):
+            return None
     rows: list[tuple[str, str, str]] = []
     for item in status_out.get("pending") or []:
         rows.append(
@@ -262,7 +278,18 @@ def _routing_disposition(routed: dict | None, action: str, reason: str) -> tuple
     ) == "publication-staging":
         return WAIT_USER, reason
     named: dict[str, tuple[str, str]] = {
+        # T-2278 audit: a goal-blocked route stops with RESTATE_AND_STOP and
+        # names its goal-scope blockers; continuation_assessment already
+        # classifies that reason WAIT_EXTERNAL/MAINTENANCE. The transport
+        # must agree instead of falling through to a synthetic `cc`.
+        "goal-blocked": (WAIT_EXTERNAL, "goal-blocked"),
         "foreign-live": (WAIT_EXTERNAL, "foreign-live"),
+        # T-2343: the crew circuit can itself be blocked on closure-blocking
+        # tickets; the router then emits the closed `WAIT: blocked -- ...` with
+        # reason `crew-blocked`. That is a legitimate EXTERNAL wait, not an
+        # unreadable state: without this entry the transport fell through to
+        # INVALID, so a correct wait read as a fail-closed automation failure.
+        "crew-blocked": (WAIT_EXTERNAL, "crew-blocked"),
         "read-only-mode": (BLOCKED, "read-only-mode"),
         "unblock": (BLOCKED, "unblock"),
         "audit-inbox-residue": (WAIT_USER, "audit-inbox-residue"),
@@ -282,10 +309,19 @@ def _routing_disposition(routed: dict | None, action: str, reason: str) -> tuple
     }
     if reason in named:
         return named[reason]
-    # Every other routed reason is an executable next action (finish, start,
-    # adopt, maintain, markhunt-continue, crew-converge, rejection-free audit
-    # routing): agent work, no human question.
-    return CONTINUE, reason or "routed"
+    # Every other EXECUTABLE route reason names agent work (finish, start,
+    # adopt, maintain, markhunt-continue, crew-converge, queued sources,
+    # bounded future-gate discovery). An unknown truthy label is NOT agent
+    # work: the closed prefix set is the owner's answer, not the caller's
+    # vocabulary.
+    executable_prefixes = (
+        "start", "finish", "adopt", "maintain", "queued-source", "future-gate",
+        "audit-inbox", "goal-checkpoint", "crew-converge", "markhunt",
+        "dependency-continuation", "bootstrap", "improve-in-flight", "continue",
+    )
+    if any(reason == prefix or reason.startswith(prefix + "-") for prefix in executable_prefixes):
+        return CONTINUE, reason or "routed"
+    return INVALID, reason or "unknown-route"
 
 
 # ---------------------------------------------------------------------------
@@ -351,6 +387,20 @@ def closure_gate(
     (fail closed -- absence of proof is not closure).
     """
     from .board import convergence_closure_problems
+
+    # Caller-supplied envelopes are evidence, never assumptions: a wrong-typed
+    # carrier degrades to "no evidence" so every condition stays a strict
+    # boolean instead of a crash or a truthy coercion.
+    if not isinstance(status_out, dict):
+        status_out = None
+    if not isinstance(convergence, dict):
+        convergence = None
+    if not isinstance(board, dict):
+        board = None
+    if not isinstance(history_events, (list, tuple)):
+        history_events = ()
+    if state is not None and not isinstance(state, dict):
+        state = None
 
     c_quiescent = audit_quiescent(status_out)
     board_problems = convergence_closure_problems(board or {}, agent=agent)
@@ -476,6 +526,56 @@ def automation_block(
 
         disposition, reason_code = _routing_disposition(routed, action, route_reason)
 
+        # An unverified work-exhaustion certificate is not a completion claim.
+        # The route itself already refuses ALL_WORK_COMPLETE over unchecked
+        # discovery; the transport must agree instead of promoting the same
+        # route to COMPLETE because a closure gate happened to pass. The
+        # certificate travels with the route so both surfaces read one fact.
+        certificate = (routed or {}).get("work_exhaustion") if isinstance(routed, dict) else None
+        certificate_open = False
+        certificate_problem: str | None = None
+        dispatch = None
+        if isinstance(certificate, dict):
+            from .work_exhaustion import (
+                certificate_diagnostics,
+                discovery_dispatch_for,
+                verified_quiescence,
+            )
+
+            try:
+                if certificate_diagnostics(certificate):
+                    certificate_problem = "work_exhaustion certificate is malformed"
+            except Exception:
+                certificate_problem = "work_exhaustion certificate could not be read"
+            if certificate_problem is None:
+                certificate_open = not verified_quiescence(certificate)
+                if certificate_open:
+                    dispatch = discovery_dispatch_for(certificate)
+        elif (routed or {}).get("work_exhaustion") is not None:
+            certificate_problem = "work_exhaustion certificate is not an object"
+        elif route_reason == "maintain" and not (routed or {}).get("terminal_classification"):
+            # A bare maintain route that names no terminal state is ambiguous:
+            # it neither carries the owner certificate nor states a completion
+            # claim the closure gate could decide. It cannot continue. A route
+            # WITH a terminal claim is the legacy status surface; the closure
+            # gate still decides it.
+            certificate_problem = "maintain route claims no terminal state and carries no certificate"
+
+        if dispatch is not None:
+            # A discovery successor is executable ONLY under the proven
+            # continuous-maintenance grant it was issued for. An unproven or
+            # hand-edited claim cannot turn a hint into authority.
+            try:
+                from .goal_authority import continuous_maintenance_proven
+
+                proven = isinstance(state, dict) and continuous_maintenance_proven(
+                    project_root, state
+                )
+            except Exception:
+                proven = False
+            if not proven:
+                dispatch = None
+
         gate = closure_gate(
             status_out=audit_status,
             convergence=convergence,
@@ -487,11 +587,35 @@ def automation_block(
         closure_complete = False
         completed_at: str | None = None
         if disposition == CONTINUE:
-            if gate["complete"]:
-                disposition = COMPLETE
-                reason_code = RC_CLOSURE_COMPLETE
-                closure_complete = True
-                completed_at = _latest_i_created_at(convergence)
+            if certificate_problem is not None:
+                disposition = BLOCKED
+                reason_code = certificate_problem
+            elif certificate_open:
+                if dispatch is not None:
+                    # A bounded discovery successor IS the executable
+                    # continuation; it never becomes COMPLETE and never asks
+                    # the operator for a decision the grant already covers.
+                    reason_code = str(certificate.get("status") or "incomplete-discovery")
+                else:
+                    disposition = BLOCKED
+                    reason_code = str(certificate.get("status") or "incomplete-discovery")
+            elif gate["complete"]:
+                # COMPLETE requires the route's terminal label to agree with
+                # the owner certificate; a self-declared completion label over
+                # a different certificate state is a disagreement, not proof.
+                terminal = str((routed or {}).get("terminal_classification") or "")
+                if (
+                    route_reason == "maintain"
+                    and certificate is not None
+                    and terminal != str(certificate.get("status") or "")
+                ):
+                    disposition = BLOCKED
+                    reason_code = "terminal-label-disagrees"
+                else:
+                    disposition = COMPLETE
+                    reason_code = RC_CLOSURE_COMPLETE
+                    closure_complete = True
+                    completed_at = _latest_i_created_at(convergence)
             elif route_reason == "maintain":
                 # The idle route is where the closure question is live: name
                 # the unmet conditions instead of a bare "maintain".
@@ -582,6 +706,10 @@ def automation_block(
         }
         if (routed or {}).get("primary_blocker"):
             block["primary_blocker"] = routed["primary_blocker"]
+        if isinstance(dispatch, dict):
+            # The SAME bounded discovery successor object the assessment
+            # issued; the host consumes it instead of parsing prose.
+            block["discovery_dispatch"] = dispatch
         if reason_code == "wait-safety-valve":
             from .goal_authority import bounded_resume_requirement
 

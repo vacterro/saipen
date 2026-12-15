@@ -18,6 +18,19 @@ DB = Path(r"C:/Users/vac34/.zcode/cli/db/db.sqlite")
 SESSION = "sess_a3345396-c502-4aa7-8536-eff7baf6d8cb"
 BZ = Path(r"V:/___VAC/__K/__CODE/_MISC/_BZDECOMP/.saipen")
 
+# The anchors below re-derive from the durable fixtures CAPTURED with the
+# ticket (a specific zcode session database and the bound BZDECOMP home).
+# They are host-conditional by nature: the DB belongs to the machine that
+# produced the evidence, and asserting against a path another host cannot
+# hold is an error, never a red (SAIHANDOFF VII Wave F: a check must state
+# its boundary, not assume ambient machine state). A skip here keeps the
+# receipt honest: the anchor facts are re-derived wherever the fixtures live.
+def setUpModule():
+    if not DB.is_file():
+        raise unittest.SkipTest(
+            f"the durable fixture DB for this ticket's anchors is not on this host: {DB}"
+        )
+
 
 def _part_texts(cur, message_id):
     cur.execute(

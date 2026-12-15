@@ -1,10 +1,20 @@
-"""ZAICODE transport for authenticated operator ingress.
+"""ZAICODE transport for authenticated operator ingress and turn continuation.
 
 This artifact is the host's own hook: it mints nothing itself. For an operator
 event it asks the separated SAIPEN host-authority broker to seal an
 `operator_origin`, binds that origin to the delivered ingress envelope, and
 writes the envelope into the engine's ingress cache. A model can write the same
 bytes; it cannot produce a broker-sealed origin.
+
+The same artifact is the host's iteration controller (T-2232). ZAICODE runs
+`Stop` hooks before it accepts a model turn as final and continues the same
+session when the hook answers `continue: true`. That answer is never derived
+from the model's own prose: this hook queries the canonical `saipen iteration`
+projection, translates `AUTO_KICK` into the host's continuation answer, and
+allows every other verdict (OPERATOR_WAIT, VALID_TERMINAL, RUNTIME_PAUSED, an
+unreadable verdict) to stop. The continuation is bounded by the host and by
+durable canonical progress: a Stop-hook re-entry whose STATE `last_event` did
+not move is not kicked again.
 """
 
 from __future__ import annotations
@@ -12,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -36,6 +47,241 @@ _FAULT_CLASS = {
     "bind": ("conflict", "another process holds the broker endpoint"),
     "impostor": ("untrusted", "the endpoint failed server identity verification"),
 }
+
+#: Turn-boundary state this hook keeps: the last canonical event it saw when it
+#: answered a Stop with `continue: true`. The journal is process-local cache
+#: (`.saipen/cache/` is ignored), never canonical memory: it lets a Stop-hook
+#: re-entry detect that the previous continuation produced no durable progress.
+ITERATION_CACHE_REL = Path(".saipen") / "cache" / "host-iteration.json"
+
+
+def _state_last_event(project: Path) -> str | None:
+    """The durable canonical progress counter from STATE front matter, or None.
+
+    QUALITY-TIME-01 names STATE `last_event` as one of the durable progress
+    signals. Reading it here is what distinguishes a turn that did real Work
+    from a re-entry that only returned text again.
+    """
+    try:
+        text = (project / ".saipen" / "STATE.md").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return None
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        if line.startswith("last_event:"):
+            return line.partition(":")[2].strip() or None
+    return None
+
+
+def _read_iteration_cache(project: Path) -> dict:
+    try:
+        data = json.loads((project / ITERATION_CACHE_REL).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_iteration_cache(project: Path, *, task: object, last_event: str | None) -> None:
+    path = project / ITERATION_CACHE_REL
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(
+            json.dumps(
+                {
+                    "task": task,
+                    "last_event": last_event,
+                    "kicked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                },
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
+    except OSError:
+        # The cache is an optimisation against token loops, never authority:
+        # a project that cannot write `.saipen/cache/` still gets the first
+        # kick, and the host's own continuation bound still applies.
+        return
+
+
+#: Closed phase vocabulary for the host reminder. A project cannot widen it:
+#: anything else is reported as UNKNOWN, never copied.
+_ITERATION_PHASES = frozenset(
+    {"SCOUT", "BUILD", "VERIFY", "REVIEW", "SHIP", "CLEAN", "DONE", "BLOCKED", "WAIT"}
+)
+_ITERATION_TASK = re.compile(r"^T-\d+$")
+
+
+def _iteration_directive(verdict: dict, envelope: dict) -> str:
+    """The ONE host reminder for AUTO_KICK: validated machine fields only.
+
+    Project `next_action` is never copied into the reminder. T-2309: the
+    reminder carries the exact registered operation and its structured
+    arguments from the engine's action envelope -- the host validates that
+    envelope before answering `continue`, and the next turn never has to parse
+    prose, re-derive the operation, or reconstruct a command.
+    """
+    raw_task = str(verdict.get("canonical_task") or "")
+    task = raw_task if _ITERATION_TASK.fullmatch(raw_task) else "none"
+    raw_phase = str(verdict.get("phase") or "").upper()
+    phase = raw_phase if raw_phase in _ITERATION_PHASES else "UNKNOWN"
+    operation = str(envelope.get("operation") or "")
+    arguments = envelope.get("arguments") if isinstance(envelope.get("arguments"), dict) else {}
+    typed = (
+        f"operation={operation} "
+        f"arguments={json.dumps(arguments, sort_keys=True, ensure_ascii=False)}"
+    )
+    semantics = str(envelope.get("semantics") or "")
+    if operation == "validate.run":
+        first = (
+            "run `saipen validate --json` now, then run `saipen continue --json "
+            "--host-bounded` and execute only the action it returns"
+        )
+    elif operation == "continue.phase":
+        load_path = str(arguments.get("load_path") or "")
+        target = (
+            load_path
+            if load_path
+            else f"saipen/phases/{phase.lower()}.md"
+        )
+        first = f"read {target} and execute that phase's Work"
+    elif semantics == "observation":
+        first = "execute exactly this observation through the canonical operation"
+    else:
+        first = "execute exactly this mutation through the canonical operation"
+    return (
+        "SAIPEN_ITERATION AUTO_KICK: executable Work remains "
+        f"(task={task}, phase={phase}, decision=AUTO_KICK). "
+        f"Typed machine action: {typed}. {first} before any conversational text; "
+        "never parse prose, re-derive the operation, or rebuild a command from a "
+        "diagnostic string. Reach the same canonical entry with "
+        "`saipen continue --json --host-bounded` only when that operation cannot be "
+        "executed directly, and execute only the action it returns. "
+        "Do not report goal completion."
+    )
+
+
+def _validated_action(verdict: dict, project: Path) -> dict | None:
+    """The engine's envelope, validated by the host before a kick is allowed.
+
+    T-2309: answering `continue: true` is the host dispatching a successor
+    turn, so the action it dispatches must be exact. Missing, malformed,
+    unregistered, wrong-project or diagnostic-only envelopes all return None;
+    the hook then lets the turn stop instead of making the model the fallback
+    parser. Validation is read-only and never invents an operation.
+    """
+    envelope = verdict.get("action_envelope")
+    if not isinstance(envelope, dict):
+        return None
+    if envelope.get("schema") != 2:
+        return None
+    if envelope.get("execution") != "canonical-operation":
+        return None
+    operation = envelope.get("operation")
+    if not isinstance(operation, str) or not operation:
+        return None
+    arguments = envelope.get("arguments")
+    if not isinstance(arguments, dict):
+        return None
+    try:
+        from saipen_engine.action_envelope import OPERATIONS
+        from saipen_engine.paths import project_identity
+    except Exception:
+        return None
+    if operation not in OPERATIONS:
+        return None
+    if str(envelope.get("project_ref") or "") != str(project_identity(project)):
+        return None
+    return envelope
+
+
+def handle_stop(event: dict, project: Path) -> dict:
+    """The host's turn-exit iteration controller.
+
+    `saipen iteration` is the ONE public verdict; this function only translates
+    it into ZAICODE's Stop-hook answer. A failure to read the verdict allows the
+    turn to stop -- a hook that cannot prove continuation must never trap the
+    operator in a loop. `stop_hook_active` (the host's own re-entry flag) plus an
+    unchanged durable progress counter is the no-progress bound: the first kick
+    is recorded, and an immediate re-entry that produced no canonical progress is
+    allowed to stop instead of spending another turn.
+
+    T-2309: continuation also requires an EXACT machine action. The host
+    validates the engine's envelope (schema, registered operation, project
+    binding) before it answers `continue`; an unvalidated action is a stop,
+    never a model-parsing exercise.
+    """
+    try:
+        from saipen_engine import iteration_verdict
+    except Exception as exc:
+        return {"ok": True, "iteration": "UNKNOWN", "kick": False,
+                "detail": f"engine-unreachable:{type(exc).__name__}"}
+    try:
+        verdict = iteration_verdict.project_iteration_verdict(project)
+    except Exception as exc:
+        return {"ok": True, "iteration": "UNKNOWN", "kick": False,
+                "detail": f"verdict-failed:{type(exc).__name__}"}
+    if not isinstance(verdict, dict):
+        return {"ok": True, "iteration": "UNKNOWN", "kick": False}
+
+    decision = str(verdict.get("decision") or "UNKNOWN")
+    if decision != "AUTO_KICK" or verdict.get("executable_action_remains") is not True:
+        return {"ok": True, "iteration": decision, "kick": False}
+    if (
+        verdict.get("operator_due") is True
+        or verdict.get("requires_human") is True
+        or verdict.get("valve_tripped") is True
+    ):
+        # A due operator gate is a real stop even if a stale AUTO_KICK field
+        # somehow disagrees; the human boundary wins.
+        return {"ok": True, "iteration": "OPERATOR_WAIT", "kick": False}
+
+    action = _validated_action(verdict, project)
+    if action is None:
+        return {
+            "ok": True,
+            "iteration": decision,
+            "kick": False,
+            "code": "SAIPEN_ITERATION_ACTION_INVALID",
+            "detail": (
+                "the engine published no validated exact machine action for this "
+                "continuation; a successor turn is never dispatched from prose"
+            ),
+        }
+
+    task = verdict.get("canonical_task")
+    last_event = _state_last_event(project)
+    reentry = (
+        event.get("stop_hook_active") is True
+        or event.get("stopHookActive") is True
+    )
+    cache = _read_iteration_cache(project)
+    if reentry and cache.get("last_event") == last_event and cache.get("task") == task:
+        return {
+            "ok": True,
+            "iteration": decision,
+            "kick": False,
+            "code": "SAIPEN_ITERATION_NO_PROGRESS",
+        }
+
+    _write_iteration_cache(project, task=task, last_event=last_event)
+    return {
+        "ok": True,
+        "iteration": decision,
+        "kick": True,
+        "continue": True,
+        "operation": action.get("operation"),
+        "arguments": action.get("arguments"),
+        "additionalContext": _iteration_directive(verdict, action),
+    }
 
 
 def seal_diagnostic(origin, fault, worker_result, worker_fault, sealed: bool) -> dict:
@@ -172,13 +418,31 @@ def _declared_ingress(event: dict) -> dict | None:
     session = event.get("session_id") or event.get("sessionId")
     if isinstance(session, str) and session:
         envelope["session_id"] = session
-    # A host turn id names THIS delivery; two sends of the same words are two
-    # deliveries, and the engine keys its cache on the message, not the text.
-    for key in ("turnId", "turn_id", "traceId", "trace_id"):
+    # A host turn/delivery id names THIS delivery; two sends of the same words
+    # are two deliveries, and the engine keys its cache on the delivery id.
+    for key in (
+        "delivery_id",
+        "deliveryId",
+        "message_id",
+        "messageId",
+        "turnId",
+        "turn_id",
+        "traceId",
+        "trace_id",
+    ):
         value = event.get(key)
         if isinstance(value, str) and value:
             envelope["message_id"] = value
+            if key in ("delivery_id", "deliveryId"):
+                envelope["delivery_id"] = value
             break
+    if event.get("auto_intake") is not None:
+        envelope["auto_intake"] = bool(event.get("auto_intake"))
+    if event.get("mid_turn") is not None:
+        envelope["mid_turn"] = bool(event.get("mid_turn"))
+    carrier = event.get("file_path") or event.get("carrier_path")
+    if isinstance(carrier, str) and carrier.strip():
+        envelope["file_path"] = carrier.strip()
     return envelope
 
 
@@ -194,9 +458,29 @@ _GOAL_SHORTCUTS = frozenset({"gg"})
 #: is that exact document, never prose that happens to mention authorization.
 _CAPSULE_KIND = "saipen-goal-continuation"
 
+#: The gate-decision capsule marker `gate_decision.parse_capsule` documents
+#: (SRC-228). Same closed-document rule: the broker still parses the exact
+#: bytes and binds them to the frozen gate before any authority flows.
+_GATE_DECISION_KIND = "saipen-gate-decision"
+
+#: The Work-supersession grant header `supersession.authority_grants`
+#: documents. A prose capsule, not JSON: the closed header line, one
+#: `T-OLD - T-NEW` line per grant, then the terminator. The broker still
+#: parses the exact bytes and binds the pair before any authority flows.
+_SUPERSESSION_GRANT_HEADER = (
+    "This message supplies operator authority for Work supersession:"
+)
+_SUPERSESSION_GRANT_TERMINATOR = "only."
+
 #: Host command sigils this hook understands as PREFIXES around a protocol
 #: command (`/goal cc all` is the native spelling of `saipen cc all`).
 _HOST_WRAPPERS = ("saipen", "goal")
+
+#: Management subcommands under `saipen goal <verb>` (T-2023/SRC-393). Never
+#: sealed as goal pivots; fallback mirror of `cold_recovery.GOAL_MANAGEMENT_VERBS`.
+_GOAL_MANAGEMENT_VERBS = frozenset(
+    {"propose", "status", "list", "eval", "replenish", "pause", "resume", "add"}
+)
 
 
 def _goal_shortcut(token: str, root: Path | None) -> bool:
@@ -309,16 +593,78 @@ def _goal_objective_local(text: str, root: Path | None = None) -> str | None:
         # ("Use: gg <objective>"), not a goal entry to seal.
         return None
     if head.lower() == "goal" and (canonical or aliased):
-        # `saipen goal authorize --file <capsule>` is the CLI's own documented
-        # authorization spelling, an authorization rather than an entry. Sealing
-        # it as a goal named after the flag string is the defect the canonical
-        # parser now refuses upstream.
-        if rest[0].lower() == "authorize":
+        # `saipen goal authorize --file <capsule>` is the authorization form,
+        # and `_GOAL_MANAGEMENT_VERBS` are goal-management subcommands (T-2023).
+        # Neither is ever a new goal objective.
+        if rest[0].lower() in (_GOAL_MANAGEMENT_VERBS | {"authorize"}):
             return None
         return " ".join(rest)
     if _goal_shortcut(head, root):
         return " ".join(rest)
     return None
+
+
+def _goal_management_command(text: str, root: Path | None = None) -> str | None:
+    """Canonical management command string for `saipen goal <verb> ...`, or None."""
+    if root is not None:
+        tools = root / "tools"
+        if str(tools) not in sys.path:
+            sys.path.insert(0, str(tools))
+    try:
+        from saipen_engine.cold_recovery import goal_management_command
+
+        return goal_management_command(text)
+    except Exception:
+        pass
+    raw = str(text or "")
+    if len([line for line in raw.splitlines() if line.strip()]) > 1:
+        return None
+    compact = " ".join(raw.split())
+    if not compact:
+        return None
+    aliased = compact.startswith("/")
+    body = compact[1:].strip() if aliased else compact
+    if not body:
+        return None
+    lowered = body.lower()
+    for wrapper in _HOST_WRAPPERS:
+        if lowered == wrapper:
+            return None
+        if lowered.startswith(wrapper + " "):
+            body = body[len(wrapper) :].strip()
+            aliased = True
+            break
+    tokens = body.split()
+    canonical = False
+    if tokens and tokens[0].lower() == "saipen":
+        tokens = tokens[1:]
+        canonical = True
+    if len(tokens) < 2:
+        return None
+    head, rest = tokens[0], tokens[1:]
+    if head.lower() == "goal" and (canonical or aliased) and rest[0].lower() in _GOAL_MANAGEMENT_VERBS:
+        return "saipen goal " + " ".join(rest)
+    return None
+
+
+def _goal_management_preview(project: Path | None, root: Path | None, text: str) -> dict:
+    """Read-only preview for goal-management commands; never mutates or seals."""
+    cmd = _goal_management_command(text, root)
+    if not cmd:
+        return {
+            "ok": False,
+            "mutated": False,
+            "code": "GOAL_MANAGEMENT_UNRECOGNIZED",
+            "detail": "text is not a recognized goal-management command",
+        }
+    return {
+        "ok": True,
+        "mutated": False,
+        "code": "GOAL_MANAGEMENT_TERMINAL",
+        "command": cmd,
+        "project": str(project) if project is not None else None,
+        "detail": "read-only goal-management route; never sealed as a goal pivot",
+    }
 
 
 def _grant_file(text: str) -> str | None:
@@ -344,7 +690,7 @@ def _grant_file(text: str) -> str | None:
             aliased = True
             break
     tokens = body.split()
-    if len(tokens) == 2 and tokens[0].lower() == "saipen":
+    if len(tokens) >= 2 and tokens[0].lower() == "saipen":
         tokens = tokens[1:]
     if len(tokens) != 4 or tokens[0].lower() != "goal":
         return None
@@ -354,29 +700,83 @@ def _grant_file(text: str) -> str | None:
     if not raw:
         return None
     path = Path(raw)
-    if path.is_absolute() or ".." in path.parts:
+    if path.is_absolute() or path.anchor or raw.startswith(("/", "\\")) or ".." in path.parts:
         return None
     return raw
 
 
-def _grant_capsule(text: str) -> bool:
-    """True when this text IS an exact goal-authorization capsule.
+def _capsule_kind(text: str) -> str | None:
+    """The closed `kind` of this text when it IS one exact capsule document.
 
-    A capsule is a closed self-describing document, so nothing else can be
-    mistaken for one. Shape only: the broker still parses it and requires it to
-    equal `goal_authority.current_binding`, so a capsule naming any other goal
-    is refused there rather than trusted here.
+    Shape only: the broker still parses the full document and binds it (to
+    the live goal binding, or to the frozen gate) before any authority
+    flows, so a capsule naming any other scope is refused there rather
+    than trusted here. Prose is never a capsule.
     """
     stripped = str(text or "").lstrip()
     if not stripped.startswith("{"):
-        return False
+        return None
     if len(stripped.encode("utf-8")) > MAX_BYTES:
-        return False
+        return None
     try:
         value = json.loads(stripped)
     except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    kind = value.get("kind")
+    return kind if isinstance(kind, str) else None
+
+
+def _grant_capsule(text: str) -> bool:
+    """True when this text IS an exact goal-authorization capsule."""
+    return _capsule_kind(text) == _CAPSULE_KIND
+
+
+def _gate_decision_capsule(text: str) -> bool:
+    """True when this text IS an exact gate-decision capsule (SRC-228)."""
+    return _capsule_kind(text) == _GATE_DECISION_KIND
+
+
+_SUPERSESSION_PAIR_RE = re.compile(r"^[ \t]*(T-\d+)[ \t]+-[ \t]+(T-\d+)[ \t]*$")
+
+
+def _supersession_capsule(text: str) -> bool:
+    """True when this text IS a closed Work-supersession grant capsule.
+
+    Shape only, mirroring `supersession.authority_grants`: the exact header
+    line, one or more `T-OLD - T-NEW` lines, then the terminator line, with
+    nothing else outside the block. The broker still parses the full bytes
+    and binds the exact pair before any authority flows. Prose mentioning
+    supersession is never a capsule.
+    """
+    raw = str(text or "")
+    if len(raw.encode("utf-8")) > MAX_BYTES:
         return False
-    return isinstance(value, dict) and value.get("kind") == _CAPSULE_KIND
+    lines = raw.splitlines()
+    header_at = None
+    for i, line in enumerate(lines):
+        if line.rstrip() == _SUPERSESSION_GRANT_HEADER:
+            header_at = i
+            break
+    if header_at is None:
+        return False
+    pairs = 0
+    j = header_at + 1
+    while j < len(lines):
+        candidate = lines[j]
+        if not candidate.strip():
+            j += 1
+            continue
+        if candidate.rstrip() == _SUPERSESSION_GRANT_TERMINATOR:
+            break
+        if not _SUPERSESSION_PAIR_RE.fullmatch(candidate):
+            return False
+        pairs += 1
+        j += 1
+    else:
+        return False
+    return pairs >= 1
 
 
 def declared_action(text: str, root: Path | None = None) -> str:
@@ -387,6 +787,10 @@ def declared_action(text: str, root: Path | None = None) -> str:
     continuation it already was, so the safety valve keeps tripping for a run
     that never asked for persistence.
     """
+    if _gate_decision_capsule(text):
+        return "resolve-gate"
+    if _supersession_capsule(text):
+        return "supersede"
     if _grant_capsule(text):
         return "authorize-goal"
     if _grant_file(text) is not None:
@@ -407,7 +811,7 @@ def grant_capsule_text(text: str, project: Path) -> str | None:
     rewritten; a missing or unreadable file yields None, which the caller
     reports rather than turning into a different action.
     """
-    if _grant_capsule(text):
+    if _grant_capsule(text) or _gate_decision_capsule(text) or _supersession_capsule(text):
         return str(text)
     relative = _grant_file(text)
     if relative is None:
@@ -437,7 +841,10 @@ def _valve_tripped(project: Path, root: Path | None) -> bool:
         from saipen_engine.state import parse_state
 
         text = (project / ".saipen" / "STATE.md").read_text(encoding="utf-8-sig")
-        return bool(goal_authority.budget_exhausted(parse_state(text)))
+        # F04: the CONSUMER project root decides the effective budget. Resolving
+        # it against the engine directory made a project-level `goal_budget`
+        # override invisible to this hook.
+        return bool(goal_authority.budget_exhausted(parse_state(text), project))
     except Exception:
         return False
 
@@ -450,6 +857,7 @@ def _engine_reply(
     deadline: float | None,
     prefix: str,
     timeout: float | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict:
     """Run the canonical engine from THIS hook and read its one JSON answer.
 
@@ -471,10 +879,14 @@ def _engine_reply(
     )
     if remaining <= 0:
         return {"ok": False, "code": f"{prefix}_TIMEOUT", "detail": "hook callback budget exhausted"}
+    child_env = dict(os.environ)
+    if extra_env:
+        child_env.update({k: v for k, v in extra_env.items() if v is not None})
     try:
         proc = subprocess.run(
             [sys.executable, str(entry), *argv, "--json", "--project-root", str(project)],
             cwd=str(project), capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=child_env,
             timeout=min(RENEWAL_TIMEOUT, remaining),
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -512,7 +924,9 @@ def _renew(project: Path, root: Path | None, *, deadline: float | None = None) -
         return None
     if not (root / "tools" / "saipen.py").is_file():
         return None
-    reply = _engine_reply(project, root, ["continue"], deadline=deadline, prefix="RENEWAL")
+    reply = _engine_reply(
+        project, root, ["continue", "--host-bounded"], deadline=deadline, prefix="RENEWAL"
+    )
     if "document" not in reply:
         return reply
     doc = reply["document"]
@@ -521,6 +935,161 @@ def _renew(project: Path, root: Path | None, *, deadline: float | None = None) -
         "code": doc.get("code"),
         "goal_waves": doc.get("goal_waves"),
         "goal_tickets": doc.get("goal_tickets"),
+    }
+
+
+def _has_active_work_for_append(project: Path, root: Path | None) -> bool:
+    """True when the project currently has an active controlling source to amend."""
+    if root is not None:
+        tools = root / "tools"
+        if str(tools) not in sys.path:
+            sys.path.insert(0, str(tools))
+    try:
+        from saipen_engine import source_append
+
+        target = source_append.resolve_controlling_source(project)
+        return bool(isinstance(target, dict) and target.get("ok") and target.get("source"))
+    except Exception:
+        return False
+
+
+def _spend_mid_turn_intake(
+    project: Path,
+    root: Path,
+    *,
+    carrier_path: str,
+    action: str,
+    session: str,
+    message_id: str,
+    deadline: float | None,
+) -> dict:
+    """Complete machine-owned mid-turn intake below this registered worker.
+
+    SAIHANDOFF XXIV §7: the model must not run registration commands supplied
+    through host reminders. Running intake as a child of the hook both passes
+    the broker's worker-ancestry check and consumes the exact delivery ingress
+    atomically before the directive is surfaced to the model.
+    """
+    extra_env: dict[str, str] = {}
+    if session:
+        extra_env["SAIPEN_HOST_SESSION"] = session
+    if message_id:
+        extra_env["SAIPEN_MESSAGE_ID"] = message_id
+    if action == "append":
+        appended = _engine_reply(
+            project,
+            root,
+            ["source", "append", "--file", carrier_path],
+            deadline=deadline,
+            prefix="INTAKE",
+            extra_env=extra_env,
+        )
+        doc = appended.get("document") if isinstance(appended, dict) else None
+        if not (isinstance(doc, dict) and doc.get("ok") and doc.get("receipt")):
+            return {
+                "ok": False,
+                "code": (doc or appended).get("code") if isinstance(doc or appended, dict) else "INTAKE_FAILED",
+                "detail": (doc or appended).get("detail") if isinstance(doc or appended, dict) else None,
+                "disposition": "PENDING_AUTHORITY",
+                "amended": False,
+            }
+        receipt_id = str(doc["receipt"])
+        append_code = str(doc.get("code") or "")
+        if append_code == "APPEND_IS_SOURCE":
+            return {
+                "ok": True,
+                "code": append_code,
+                "disposition": "UNCHANGED_SOURCE",
+                "receipt": receipt_id,
+                "source": doc.get("source"),
+                "ticket": None,
+                "amended": False,
+                "duplicate": True,
+                "added_requirements": [],
+                "next_action": "saipen continue --json",
+            }
+        if append_code == "ALREADY_APPENDED" and str(doc.get("state") or "").upper() == "PROJECTED":
+            return {
+                "ok": True,
+                "code": append_code,
+                "disposition": "AMENDED_ACTIVE_OBJECTIVE",
+                "receipt": receipt_id,
+                "source": doc.get("source"),
+                "ticket": None,
+                "amended": True,
+                "duplicate": True,
+                "added_requirements": [],
+                "next_action": doc.get("canonical_next_command") or "saipen continue --json",
+            }
+        applied = _engine_reply(
+            project,
+            root,
+            ["source", "apply-append", receipt_id],
+            deadline=deadline,
+            prefix="INTAKE_APPLY",
+            extra_env=extra_env,
+        )
+        adoc = applied.get("document") if isinstance(applied, dict) else None
+        if isinstance(adoc, dict) and adoc.get("ok"):
+            created_work = adoc.get("created_work")
+            auth_block = adoc.get("authority") if isinstance(adoc.get("authority"), dict) else {}
+            amended_active = (not created_work) and (auth_block.get("amend_work", True) is not False)
+            derived = adoc.get("derived_clauses")
+            if not isinstance(derived, list):
+                derived = adoc.get("added_requirements") or []
+            return {
+                "ok": True,
+                "code": adoc.get("code") or "APPEND_APPLIED",
+                "disposition": (
+                    "AMENDED_ACTIVE_OBJECTIVE"
+                    if amended_active
+                    else "CREATED_CANDIDATE_WORK"
+                ),
+                "receipt": receipt_id,
+                "source": doc.get("source"),
+                "ticket": adoc.get("work") or adoc.get("ticket"),
+                "created_work": created_work,
+                "amended": amended_active,
+                "duplicate": append_code == "ALREADY_APPENDED",
+                "added_requirements": list(derived),
+                "next_action": adoc.get("next_action") or adoc.get("canonical_next_command"),
+            }
+        return {
+            "ok": True,
+            "code": doc.get("code") or "APPEND_RECORDED",
+            "disposition": "RECORDED_PENDING_APPLY",
+            "receipt": receipt_id,
+            "source": doc.get("source"),
+            "ticket": (adoc or {}).get("work") if isinstance(adoc, dict) else None,
+            "amended": False,
+            "apply_code": (adoc or applied).get("code") if isinstance(adoc or applied, dict) else None,
+            "next_action": doc.get("canonical_next_command") or f"saipen source apply-append {receipt_id}",
+        }
+    started = _engine_reply(
+        project,
+        root,
+        ["start", "--file", carrier_path],
+        deadline=deadline,
+        prefix="INTAKE",
+        extra_env=extra_env,
+    )
+    sdoc = started.get("document") if isinstance(started, dict) else None
+    if isinstance(sdoc, dict) and sdoc.get("ok"):
+        return {
+            "ok": True,
+            "code": sdoc.get("code") or "STARTED",
+            "disposition": "STARTED_OR_RECORDED",
+            "receipt": sdoc.get("receipt"),
+            "ticket": sdoc.get("ticket"),
+            "amended": False,
+            "next_action": sdoc.get("action") or sdoc.get("next_action") or sdoc.get("canonical_next_command"),
+        }
+    return {
+        "ok": False,
+        "code": (sdoc or started).get("code") if isinstance(sdoc or started, dict) else "INTAKE_FAILED",
+        "detail": (sdoc or started).get("detail") if isinstance(sdoc or started, dict) else None,
+        "disposition": "PENDING_AUTHORITY",
+        "amended": False,
     }
 
 
@@ -580,6 +1149,80 @@ def _spend_grant(project: Path, root: Path, text: str, *, deadline: float | None
     }
 
 
+def _spend_supersede_capture(project: Path, root: Path, text: str, *, deadline: float | None) -> dict:
+    """Capture the Work-supersession capsule this hook just sealed.
+
+    `saipen authority capture --file <path>` reads the capsule from a FILE,
+    so the exact operator bytes are staged and removed whatever happens.
+    Nothing is rewritten: the digest the broker verifies is of these
+    unmodified bytes. The result names the minted authority-only Source;
+    the supersession itself (`ticket supersede --authority <SRC-###>`)
+    stays a separate, explicitly journaled step. This capture is NOT a
+    gate-decision spend: the supersession authority is read from the
+    captured Source's own grant lines by `supersession.authority_error`.
+    """
+    import tempfile
+
+    handle = tempfile.NamedTemporaryFile(
+        "wb", prefix="saipen-supersede-", suffix=".txt", delete=False
+    )
+    try:
+        handle.write(text.encode("utf-8"))
+        handle.close()
+        reply = _engine_reply(
+            project, root, ["authority", "capture", "--file", handle.name],
+            deadline=deadline, prefix="SUPERSEDE_CAPTURE",
+        )
+    finally:
+        with suppress(OSError):
+            Path(handle.name).unlink()
+    if "document" not in reply:
+        return reply
+    doc = reply["document"]
+    return {
+        "ok": bool(doc.get("ok")),
+        "code": doc.get("code"),
+        "receipt": doc.get("receipt"),
+        "detail": doc.get("detail"),
+    }
+
+
+def _spend_gate_decision_capture(project: Path, root: Path, text: str, *, deadline: float | None) -> dict:
+    """Capture the gate-decision capsule this hook just sealed as resolve-gate.
+
+    `saipen authority capture --file <path>` reads the capsule from a FILE,
+    so the exact operator bytes are staged and removed whatever happens.
+    Nothing is rewritten: the digest the broker verifies is of these
+    unmodified bytes. The result names the minted authority-only Source;
+    consumption (`recover resolve-blocker <SRC-###>`) stays a separate,
+    explicitly journaled step the operator's next action performs.
+    """
+    import tempfile
+
+    handle = tempfile.NamedTemporaryFile(
+        "wb", prefix="saipen-gate-decision-", suffix=".json", delete=False
+    )
+    try:
+        handle.write(text.encode("utf-8"))
+        handle.close()
+        reply = _engine_reply(
+            project, root, ["authority", "capture", "--file", handle.name],
+            deadline=deadline, prefix="GATE_CAPTURE",
+        )
+    finally:
+        with suppress(OSError):
+            Path(handle.name).unlink()
+    if "document" not in reply:
+        return reply
+    doc = reply["document"]
+    return {
+        "ok": bool(doc.get("ok")),
+        "code": doc.get("code"),
+        "receipt": doc.get("receipt"),
+        "detail": doc.get("detail"),
+    }
+
+
 def read_command_line(argv: list[str] | None = None) -> tuple[argparse.Namespace, str | None]:
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--host", nargs="?")
@@ -631,6 +1274,13 @@ def main() -> int:
         print(json.dumps({"ok": False, "code": "PROJECT_UNBOUND", "detail": "no SAIPEN project for this event"}))
         return 0
 
+    # T-2232: the turn boundary. ZAICODE runs this artifact as its Stop hook
+    # and accepts `continue: true` as permission to run the next model request
+    # in the same session. The verdict is canonical; this branch only ports it.
+    if (event.get("hook_event_name") or event.get("hookEventName")) == "Stop":
+        print(json.dumps(handle_stop(event, project)))
+        return 0
+
     session = event.get("session_id")
     if not isinstance(session, str) or not session:
         session = event.get("sessionId")
@@ -642,7 +1292,9 @@ def main() -> int:
         return 0
 
     text = str(ingress.get("request_text") or "")
-    message_id = str(ingress.get("message_id") or "")
+    message_id = str(ingress.get("message_id") or ingress.get("delivery_id") or "")
+    auto_intake_requested = bool(ingress.get("auto_intake") or ingress.get("mid_turn"))
+    carrier_path = str(ingress.get("file_path") or "").strip() or None
     action = declared_action(text, root)
 
     try:
@@ -651,6 +1303,31 @@ def main() -> int:
     except Exception as exc:
         print(json.dumps({"ok": False, "code": "ENGINE_UNREACHABLE", "detail": f"runtime import failed: {type(exc).__name__}"}))
         return 0
+
+    _is_rt_cont = getattr(operator_task, "is_runtime_generated_goal_continuation", None)
+    if callable(_is_rt_cont) and _is_rt_cont(text):
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "code": "RUNTIME_CONTINUATION_IGNORED",
+                    "ingress_id": None,
+                    "sealed": False,
+                    "authenticated": False,
+                    "auto_intake": None,
+                }
+            )
+        )
+        return 0
+
+    if (
+        auto_intake_requested
+        and carrier_path
+        and action == "continue"
+        and _goal_management_command(text, root) is None
+        and not operator_task._is_continuation_text(text)
+    ):
+        action = "append" if _has_active_work_for_append(project, root) else "start"
 
     origin = None
     fault = None
@@ -705,6 +1382,8 @@ def main() -> int:
             worker_result = {"ok": False, "code": "ENGINE_UNREACHABLE", "detail": f"{type(exc).__name__}"}
 
     envelope = dict(ingress)
+    if message_id and not envelope.get("message_id"):
+        envelope["message_id"] = message_id
     if sealed and isinstance(proof, dict):
         envelope["operator_origin"] = proof
 
@@ -731,7 +1410,10 @@ def main() -> int:
     # proof -- the agent's own shell is that worker's sibling, not its child.
     # Only a continuation: a NEW task enters through `saipen start`, which owns
     # its own receipt path, so renewing here would judge the wrong command.
-    if sealed and result.get("destination_op") == "continue" and _valve_tripped(project, root):
+    mgmt_command = _goal_management_command(text, root)
+    if mgmt_command is not None:
+        result["goal_management"] = _goal_management_preview(project, root, text)
+    elif sealed and result.get("destination_op") == "continue" and _valve_tripped(project, root):
         renewal = _renew(project, root, deadline=deadline)
         if renewal is not None:
             result["renewal"] = renewal
@@ -742,7 +1424,33 @@ def main() -> int:
     # can ever verify: the broker refuses the agent's sibling shell. So the
     # hook completes exactly the command the operator's own bytes named, and
     # reports it under its own key so a reader can tell it apart from admission.
-    if sealed and root is not None and action == "goal":
+    if sealed and root is not None and action == "supersede":
+        capsule = grant_capsule_text(text, project)
+        if capsule is None:
+            result["supersede_capture"] = {
+                "ok": False,
+                "code": "SUPERSESSION_CAPSULE_UNREADABLE",
+                "detail": "the supersession capsule bytes could not be read; "
+                          "nothing was captured",
+            }
+        else:
+            result["supersede_capture"] = _spend_supersede_capture(
+                project, root, capsule, deadline=deadline
+            )
+    elif sealed and root is not None and action == "resolve-gate":
+        capsule = grant_capsule_text(text, project)
+        if capsule is None:
+            result["gate_decision_capture"] = {
+                "ok": False,
+                "code": "GATE_CAPSULE_UNREADABLE",
+                "detail": "the gate-decision capsule bytes could not be read; "
+                          "nothing was captured",
+            }
+        else:
+            result["gate_decision_capture"] = _spend_gate_decision_capture(
+                project, root, capsule, deadline=deadline
+            )
+    elif sealed and root is not None and action == "goal":
         objective = _goal_objective(text, root)
         if objective:
             result["goal_entry"] = _spend_goal(project, root, objective, deadline=deadline)
@@ -759,6 +1467,23 @@ def main() -> int:
             result["goal_authorization"] = _spend_grant(
                 project, root, capsule, deadline=deadline
             )
+    elif (
+        sealed
+        and root is not None
+        and auto_intake_requested
+        and carrier_path
+        and action in ("append", "start")
+        and result.get("ok") is True
+    ):
+        result["auto_intake"] = _spend_mid_turn_intake(
+            project,
+            root,
+            carrier_path=carrier_path,
+            action=action,
+            session=session,
+            message_id=message_id,
+            deadline=deadline,
+        )
 
     print(json.dumps(result))
     return 0

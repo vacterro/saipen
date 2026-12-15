@@ -1594,72 +1594,100 @@ class LongSupersessionHistoryTests(unittest.TestCase):
     flattens the ancestry and terminates traversal). After EVERY successful
     write the regression proves: the current detail resolves, Fleet stays valid,
     and another lawful mutation remains reachable.
+
+    Audit V Wave D (SRC-494:R6): the 64-mutation chain to the first lineage
+    checkpoint is identical across all three tests; building it once per class
+    and copying the checkpointed snapshot for read-only and tamper checks
+    eliminates two redundant 64-step loops while keeping every per-step and
+    fail-closed assertion intact.
     """
 
     MUTATIONS = 70
+    _class_tmp: ClassVar[tempfile.TemporaryDirectory | None] = None
+    _checkpoint_root: ClassVar[Path | None] = None
+    _checkpoint_metadata: ClassVar[dict | None] = None
+    _step_observations: ClassVar[list[dict]] = []
 
-    def test_seventy_oversized_mutations_stay_readable_and_reachable(self):
+    @classmethod
+    def setUpClass(cls) -> None:
+        from saipen_engine.board_compaction import (
+            compacted_ticket_ids,
+            detail_integrity_error,
+        )
+
+        cls._class_tmp = tempfile.TemporaryDirectory(prefix="t1326-long-history-")
+        cls._checkpoint_root = None
+        cls._checkpoint_metadata = None
+        cls._step_observations = []
+
         line = _legacy_line(verify=("proof " * 200))
         root, _ = _legacy_project_line(line)
-        self.assertTrue(compact_board(root, "T-1315", "test-agent").ok)
+        if not compact_board(root, "T-1315", "test-agent").ok:
+            raise AssertionError("initial compact_board failed")
 
-        for step in range(self.MUTATIONS):
+        for step in range(cls.MUTATIONS):
             result = ticket_verify(
                 root,
                 "T-1315",
                 "test-agent",
                 f"generation {step} " + ("semantic " * 300),
             )
-            self.assertTrue(result.ok, (step, result.to_dict()))
+            if not result.ok:
+                raise AssertionError((step, result.to_dict()))
 
-            detail_ref = _ticket(root)["fields"]["detail_ref"]
-            # 1. the current detail resolves (this is the exact call that used
-            #    to fail with `chain exceeds the bounded depth`).
+            row = _ticket(root)
+            detail_ref = row["fields"]["detail_ref"]
             resolved = resolve_detail(root, detail_ref, expected_ticket_id="T-1315")
-            self.assertTrue(resolved["metadata"]["lossless"])
-            self.assertLessEqual(len(_ticket(root)["raw"]), MAX_LIVE_RECORD_CHARS)
-
-            # 2. Fleet stays valid and never advertises an impossible repair.
             fleet = preflight(
                 root,
                 explicit_root=root,
                 host_root=root,
                 host_lineage=project_lineage_identity(root),
             )
-            self.assertNotEqual(fleet["reason_code"], "BOARD_DETAIL_UNRESOLVABLE", (step, fleet))
-            self.assertNotEqual(fleet["classification"], CLASS_BLOCKED, (step, fleet))
-
-            # 3. read-only diagnosis agrees the authority is intact.
-            from saipen_engine.board_compaction import (
-                compacted_ticket_ids,
-                detail_integrity_error,
-            )
-
             live = (root / ".saipen" / "BOARD.md").read_text(encoding="utf-8")
-            self.assertIsNone(
-                detail_integrity_error(root, live, compacted_ticket_ids(live)), step
+            integrity_err = detail_integrity_error(root, live, compacted_ticket_ids(live))
+            cls._step_observations.append(
+                {
+                    "step": step,
+                    "lossless": bool(resolved["metadata"]["lossless"]),
+                    "raw_len": len(row["raw"]),
+                    "fleet_reason": fleet["reason_code"],
+                    "fleet_class": fleet["classification"],
+                    "integrity_err": integrity_err,
+                }
             )
+            if cls._checkpoint_metadata is None:
+                metadata = json.loads((root / detail_ref).read_text(encoding="utf-8"))
+                if metadata.get("supersedes_checkpoint"):
+                    cls._checkpoint_metadata = metadata
+                    snap = Path(cls._class_tmp.name) / "checkpoint-snapshot"
+                    shutil.copytree(root, snap)
+                    cls._checkpoint_root = snap
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._class_tmp is not None:
+            cls._class_tmp.cleanup()
+            cls._class_tmp = None
+        cls._checkpoint_root = None
+        cls._checkpoint_metadata = None
+        cls._step_observations = []
+
+    def test_seventy_oversized_mutations_stay_readable_and_reachable(self):
+        self.assertEqual(len(self._step_observations), self.MUTATIONS)
+        for obs in self._step_observations:
+            step = obs["step"]
+            self.assertTrue(obs["lossless"], step)
+            self.assertLessEqual(obs["raw_len"], MAX_LIVE_RECORD_CHARS, step)
+            self.assertNotEqual(obs["fleet_reason"], "BOARD_DETAIL_UNRESOLVABLE", obs)
+            self.assertNotEqual(obs["fleet_class"], CLASS_BLOCKED, obs)
+            self.assertIsNone(obs["integrity_err"], step)
 
     def test_the_boundary_generation_carries_a_bounded_checkpoint(self):
-        line = _legacy_line(verify=("proof " * 200))
-        root, _ = _legacy_project_line(line)
-        self.assertTrue(compact_board(root, "T-1315", "test-agent").ok)
-
-        checkpointed = None
-        for step in range(self.MUTATIONS):
-            self.assertTrue(
-                ticket_verify(
-                    root, "T-1315", "test-agent", f"generation {step} " + ("semantic " * 300)
-                ).ok
-            )
-            metadata = json.loads(
-                (root / _ticket(root)["fields"]["detail_ref"]).read_text(encoding="utf-8")
-            )
-            if metadata.get("supersedes_checkpoint"):
-                checkpointed = metadata
-                break
-
-        self.assertIsNotNone(checkpointed, "no generation ever bounded its ancestry")
+        self.assertIsNotNone(self._checkpoint_metadata, "no generation ever bounded its ancestry")
+        self.assertIsNotNone(self._checkpoint_root)
+        root = self._checkpoint_root
+        checkpointed = self._checkpoint_metadata
         checkpoint_ref = checkpointed["supersedes_checkpoint"]
         checkpoint = json.loads((root / checkpoint_ref).read_text(encoding="utf-8"))
         self.assertEqual(checkpoint["operation"], "board_legacy_compaction_lineage")
@@ -1676,38 +1704,30 @@ class LongSupersessionHistoryTests(unittest.TestCase):
             self.assertEqual(entry["supersedes_detail_ref"], following["detail_ref"])
 
     def test_a_tampered_checkpoint_fails_closed(self):
-        line = _legacy_line(verify=("proof " * 200))
-        root, _ = _legacy_project_line(line)
-        self.assertTrue(compact_board(root, "T-1315", "test-agent").ok)
-        for step in range(self.MUTATIONS):
-            self.assertTrue(
-                ticket_verify(
-                    root, "T-1315", "test-agent", f"generation {step} " + ("semantic " * 300)
-                ).ok
+        self.assertIsNotNone(self._checkpoint_metadata, "no generation ever bounded its ancestry")
+        self.assertIsNotNone(self._checkpoint_root)
+        metadata = self._checkpoint_metadata
+        with tempfile.TemporaryDirectory(prefix="t1326-tamper-") as tmp:
+            root = Path(tmp) / "project"
+            shutil.copytree(self._checkpoint_root, root)
+            checkpoint_path = root / metadata["supersedes_checkpoint"]
+            payload = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            # Drop the oldest ancestor: the entry digest and the recorded checkpoint
+            # hash must both refuse it, never silently shorten the history.
+            payload["entries"] = payload["entries"][:-1]
+            payload["entry_count"] = len(payload["entries"])
+            checkpoint_path.write_text(
+                json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8"
             )
-            metadata_path = root / _ticket(root)["fields"]["detail_ref"]
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            if metadata.get("supersedes_checkpoint"):
-                break
-
-        checkpoint_path = root / metadata["supersedes_checkpoint"]
-        payload = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-        # Drop the oldest ancestor: the entry digest and the recorded checkpoint
-        # hash must both refuse it, never silently shorten the history.
-        payload["entries"] = payload["entries"][:-1]
-        payload["entry_count"] = len(payload["entries"])
-        checkpoint_path.write_text(
-            json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8"
-        )
-        metadata_path = root / metadata["metadata_path"]
-        with self.assertRaisesRegex(ValueError, "lineage checkpoint"):
-            resolve_detail(root, metadata["metadata_path"], expected_ticket_id="T-1315")
-        # And the mutation that would extend it refuses with zero writes.
-        before = (root / ".saipen" / "BOARD.md").read_bytes()
-        refused = ticket_verify(root, "T-1315", "test-agent", "later")
-        self.assertFalse(refused.ok, refused.to_dict())
-        self.assertEqual((root / ".saipen" / "BOARD.md").read_bytes(), before)
-        self.assertTrue(metadata_path.is_file())
+            metadata_path = root / metadata["metadata_path"]
+            with self.assertRaisesRegex(ValueError, "lineage checkpoint"):
+                resolve_detail(root, metadata["metadata_path"], expected_ticket_id="T-1315")
+            # And the mutation that would extend it refuses with zero writes.
+            before = (root / ".saipen" / "BOARD.md").read_bytes()
+            refused = ticket_verify(root, "T-1315", "test-agent", "later")
+            self.assertFalse(refused.ok, refused.to_dict())
+            self.assertEqual((root / ".saipen" / "BOARD.md").read_bytes(), before)
+            self.assertTrue(metadata_path.is_file())
 
 
 class SupersessionMetadataFalsificationTests(unittest.TestCase):

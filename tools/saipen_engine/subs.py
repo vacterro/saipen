@@ -363,6 +363,24 @@ def _refuse(code: str, detail: str = "", **extra) -> Result:
     return Result(ok=False, code=code, message=detail, data=extra)
 
 
+def _refuse_lock_error(exc: PermissionError, **extra) -> Result | None:
+    """Translate writer-lock PermissionError into structured WRITER_BUSY / CAPABILITY_READ_ONLY."""
+    from .lock import NOT_WRITABLE, writer_busy_payload
+
+    if "WRITER_BUSY" in str(exc):
+        busy = writer_busy_payload(exc)
+        return _refuse(
+            "WRITER_BUSY",
+            busy["detail"],
+            remediation=busy["remediation"],
+            **({"holder": busy["holder"]} if "holder" in busy else {}),
+            **extra,
+        )
+    if str(exc).startswith(NOT_WRITABLE):
+        return _refuse("CAPABILITY_READ_ONLY", str(exc).split(": ", 1)[1], **extra)
+    return None
+
+
 def _reject_reparse_ancestors(root: Path, path: Path) -> None:
     """Fail when an owned path would traverse a symlink or junction."""
     root = root.absolute()
@@ -2316,27 +2334,33 @@ def sub_sync(
         "utf-8"
     )
     actor = agent or "saipen-cli"
-    with project_writer_lock(root):
-        if not _sources_unchanged(changed):
-            return _refuse(
-                "STALE_STATE", "shared-contract source changed after sync planning; replan"
+    try:
+        with project_writer_lock(root):
+            if not _sources_unchanged(changed):
+                return _refuse(
+                    "STALE_STATE", "shared-contract source changed after sync planning; replan"
+                )
+            commit = run_mutation(
+                root,
+                op_id,
+                "sub_sync",
+                actor,
+                project_identity(root),
+                hash_bytes(b"sub_sync:" + semantic),
+                mutation_targets,
+                preconditions=preconditions,
+                read_preconditions={
+                    **{str(plan["source_root"].resolve()): plan["source_tree_plan_hash"]},
+                    **_external_read_preconditions(changed),
+                },
+                verification_policy="sub_sync",
+                receipt_metadata=plan["receipt_metadata"],
             )
-        commit = run_mutation(
-            root,
-            op_id,
-            "sub_sync",
-            actor,
-            project_identity(root),
-            hash_bytes(b"sub_sync:" + semantic),
-            mutation_targets,
-            preconditions=preconditions,
-            read_preconditions={
-                **{str(plan["source_root"].resolve()): plan["source_tree_plan_hash"]},
-                **_external_read_preconditions(changed),
-            },
-            verification_policy="sub_sync",
-            receipt_metadata=plan["receipt_metadata"],
-        )
+    except PermissionError as exc:
+        failure = _refuse_lock_error(exc)
+        if failure is not None:
+            return failure
+        raise
     if not commit.get("ok"):
         return _refuse(commit.get("code", "VALIDATION_FAILED"), commit.get("detail", ""))
     return Result(
@@ -2685,23 +2709,29 @@ def sub_spawn(
             },
         )
     op_id = "sub-spawn-" + __import__("uuid").uuid4().hex[:8]
-    with project_writer_lock(root):
-        if hash_tree(target) != instance_tree_hash:
-            return _refuse(
-                "STALE_STATE", f"subSaipen {name!r} target changed after planning", name=name
+    try:
+        with project_writer_lock(root):
+            if hash_tree(target) != instance_tree_hash:
+                return _refuse(
+                    "STALE_STATE", f"subSaipen {name!r} target changed after planning", name=name
+                )
+            commit = run_mutation(
+                root,
+                op_id,
+                "sub_spawn",
+                agent or name,
+                project_identity(root),
+                hash_bytes(("sub_spawn:" + name).encode("utf-8")),
+                mutation_targets,
+                preconditions=write_preconditions,
+                read_preconditions=source_preconditions,
+                verification_policy="sub_lifecycle",
             )
-        commit = run_mutation(
-            root,
-            op_id,
-            "sub_spawn",
-            agent or name,
-            project_identity(root),
-            hash_bytes(("sub_spawn:" + name).encode("utf-8")),
-            mutation_targets,
-            preconditions=write_preconditions,
-            read_preconditions=source_preconditions,
-            verification_policy="sub_lifecycle",
-        )
+    except PermissionError as exc:
+        failure = _refuse_lock_error(exc)
+        if failure is not None:
+            return failure
+        raise
     if not commit.get("ok"):
         return _refuse(commit.get("code", "VALIDATION_FAILED"), commit.get("detail", ""), name=name)
     return Result(
@@ -2857,27 +2887,33 @@ def sub_adopt(
             },
         )
     op_id = "sub-adopt-" + __import__("uuid").uuid4().hex[:8]
-    with project_writer_lock(root):
-        commit = run_mutation(
-            root,
-            op_id,
-            "sub_adopt",
-            actor,
-            project_identity(root),
-            hash_bytes(("sub_adopt:" + name).encode("utf-8")),
-            [
-                {
-                    "path": rel,
-                    "role": "state",
-                    "content": doc.encode(new_text),
-                    "before_hash": doc.raw_hash,
-                    "after_hash": hash_bytes(doc.encode(new_text)),
-                }
-            ],
-            preconditions={rel: doc.raw_hash},
-            read_preconditions=lifecycle_reads,
-            verification_policy="sub_lifecycle",
-        )
+    try:
+        with project_writer_lock(root):
+            commit = run_mutation(
+                root,
+                op_id,
+                "sub_adopt",
+                actor,
+                project_identity(root),
+                hash_bytes(("sub_adopt:" + name).encode("utf-8")),
+                [
+                    {
+                        "path": rel,
+                        "role": "state",
+                        "content": doc.encode(new_text),
+                        "before_hash": doc.raw_hash,
+                        "after_hash": hash_bytes(doc.encode(new_text)),
+                    }
+                ],
+                preconditions={rel: doc.raw_hash},
+                read_preconditions=lifecycle_reads,
+                verification_policy="sub_lifecycle",
+            )
+    except PermissionError as exc:
+        failure = _refuse_lock_error(exc)
+        if failure is not None:
+            return failure
+        raise
     if not commit.get("ok"):
         return _refuse(commit.get("code", "VALIDATION_FAILED"), commit.get("detail", ""), name=name)
     return Result(
@@ -2989,19 +3025,25 @@ def sub_pause(
             },
         )
     op_id = "sub-pause-" + __import__("uuid").uuid4().hex[:8]
-    with project_writer_lock(root):
-        commit = run_mutation(
-            root,
-            op_id,
-            "sub_pause",
-            actor,
-            project_identity(root),
-            hash_bytes(("sub_pause:" + name).encode("utf-8")),
-            targets,
-            preconditions={rel: doc.raw_hash, log_rel: _captured_hash(log_raw)},
-            read_preconditions=lifecycle_reads,
-            verification_policy="sub_lifecycle",
-        )
+    try:
+        with project_writer_lock(root):
+            commit = run_mutation(
+                root,
+                op_id,
+                "sub_pause",
+                actor,
+                project_identity(root),
+                hash_bytes(("sub_pause:" + name).encode("utf-8")),
+                targets,
+                preconditions={rel: doc.raw_hash, log_rel: _captured_hash(log_raw)},
+                read_preconditions=lifecycle_reads,
+                verification_policy="sub_lifecycle",
+            )
+    except PermissionError as exc:
+        failure = _refuse_lock_error(exc)
+        if failure is not None:
+            return failure
+        raise
     if not commit.get("ok"):
         return _refuse(commit.get("code", "VALIDATION_FAILED"), commit.get("detail", ""), name=name)
     return Result(
@@ -3112,19 +3154,25 @@ def sub_resume(
             },
         )
     op_id = "sub-resume-" + __import__("uuid").uuid4().hex[:8]
-    with project_writer_lock(root):
-        commit = run_mutation(
-            root,
-            op_id,
-            "sub_resume",
-            actor,
-            project_identity(root),
-            hash_bytes(("sub_resume:" + name).encode("utf-8")),
-            targets,
-            preconditions={rel: doc.raw_hash, log_rel: _captured_hash(log_raw)},
-            read_preconditions=lifecycle_reads,
-            verification_policy="sub_lifecycle",
-        )
+    try:
+        with project_writer_lock(root):
+            commit = run_mutation(
+                root,
+                op_id,
+                "sub_resume",
+                actor,
+                project_identity(root),
+                hash_bytes(("sub_resume:" + name).encode("utf-8")),
+                targets,
+                preconditions={rel: doc.raw_hash, log_rel: _captured_hash(log_raw)},
+                read_preconditions=lifecycle_reads,
+                verification_policy="sub_lifecycle",
+            )
+    except PermissionError as exc:
+        failure = _refuse_lock_error(exc)
+        if failure is not None:
+            return failure
+        raise
     if not commit.get("ok"):
         return _refuse(commit.get("code", "VALIDATION_FAILED"), commit.get("detail", ""), name=name)
     return Result(
@@ -3421,29 +3469,35 @@ def sub_reconcile(
             },
         )
     op_id = "sub-reconcile-" + __import__("uuid").uuid4().hex[:8]
-    with project_writer_lock(root):
-        commit = run_mutation(
-            root,
-            op_id,
-            "sub_reconcile",
-            agent or "saipen-cli",
-            project_identity(root),
-            hash_bytes(("sub_reconcile:" + name + ":" + kind).encode("utf-8")),
-            targets,
-            preconditions={
-                rel: doc.raw_hash,
-                log_rel: _captured_hash(log_raw),
-            },
-            read_preconditions=lifecycle_reads,
-            verification_policy="sub_lifecycle",
-            receipt_metadata={
-                "producer": name,
-                "verdict": kind,
-                "outcome": outcome,
-                "authority": authority,
-                "dispatched_by": agent or "saipen-cli",
-            },
-        )
+    try:
+        with project_writer_lock(root):
+            commit = run_mutation(
+                root,
+                op_id,
+                "sub_reconcile",
+                agent or "saipen-cli",
+                project_identity(root),
+                hash_bytes(("sub_reconcile:" + name + ":" + kind).encode("utf-8")),
+                targets,
+                preconditions={
+                    rel: doc.raw_hash,
+                    log_rel: _captured_hash(log_raw),
+                },
+                read_preconditions=lifecycle_reads,
+                verification_policy="sub_lifecycle",
+                receipt_metadata={
+                    "producer": name,
+                    "verdict": kind,
+                    "outcome": outcome,
+                    "authority": authority,
+                    "dispatched_by": agent or "saipen-cli",
+                },
+            )
+    except PermissionError as exc:
+        failure = _refuse_lock_error(exc)
+        if failure is not None:
+            return failure
+        raise
     if not commit.get("ok"):
         return _refuse(commit.get("code", "VALIDATION_FAILED"), commit.get("detail", ""), name=name)
     return Result(
@@ -3675,22 +3729,34 @@ def sub_clean(
             "INVALID_MANIFEST", "; ".join(manifest_errors[:5]), name=name, errors=manifest_errors
         )
     entry = next((candidate for candidate in entries if candidate.name == name), None)
-    if entry is None:
+    orphaned = entry is None
+    if orphaned:
         if not os.path.lexists(instance):
             return Result(ok=True, code="ALREADY_CLEAN", data={"name": name})
-        return _refuse(
-            "RECOVERY_REQUIRED", f"unregistered instance still exists for {name!r}", name=name
-        )
+        # T-1004: an unregistered instance directory (entered registries'
+        # blind spot at a project commit, e.g. extensions/subs/saitranslate
+        # in Wintage) was previously a dead end: spawn answered
+        # ALREADY_CLAIMED, clean answered RECOVERY_REQUIRED, and the
+        # validator kept scanning the orphan's stale STATE forever. The
+        # orphan path below is the SAME evidence-gated archive+delete as a
+        # registered clean, minus the MANIFEST rewrite (there is no entry to
+        # remove): snapshot every file into .saipen/recovery/subs/<name>/
+        # <op>/instance with a receipt, refuse on any blocker, then delete
+        # journaled. Nothing is lost; nothing needs a hand edit.
     try:
-        if _entry_dir(root, entry).resolve() != instance.resolve():
+        if entry is not None and _entry_dir(root, entry).resolve() != instance.resolve():
             return _refuse(
                 "PATH_ESCAPE", f"MANIFEST path does not bind {name!r} instance", name=name
             )
         snapshot = _capture_clean_instance(instance)
         from sub_clean import sub_clean_blockers
 
-        blockers = sub_clean_blockers(instance, root / ".saipen" / "recovery" / "subs" / name)
-        new_manifest = _clean_manifest_bytes(manifest_raw, name)
+        blockers = sub_clean_blockers(
+            instance,
+            root / ".saipen" / "recovery" / "subs" / name,
+            archive_all=orphaned,
+        )
+        new_manifest = None if orphaned else _clean_manifest_bytes(manifest_raw, name)
     except (RuntimeError, ValueError, OSError) as exc:
         return _refuse("VALIDATION_FAILED", str(exc), name=name)
     if blockers:
@@ -3731,17 +3797,18 @@ def sub_clean(
         }
         for rel, raw in sorted(snapshot["files"].items())
     ]
-    targets.extend(
-        [
-            {
-                "path": f"{archive_rel}/receipt.json",
-                "role": "report",
-                "action": "write",
-                "content": receipt_raw,
-            },
-            {"path": MANIFEST_REL, "role": "manifest", "action": "write", "content": new_manifest},
-        ]
+    targets.append(
+        {
+            "path": f"{archive_rel}/receipt.json",
+            "role": "report",
+            "action": "write",
+            "content": receipt_raw,
+        }
     )
+    if new_manifest is not None:
+        targets.append(
+            {"path": MANIFEST_REL, "role": "manifest", "action": "write", "content": new_manifest}
+        )
     source_prefix = f"{SUBS_REL}/{name}"
     targets.extend(
         {"path": f"{source_prefix}/{rel}", "role": "generic", "action": "delete_file"}
@@ -3776,39 +3843,45 @@ def sub_clean(
         )
 
     try:
-        with project_writer_lock(root):
-            live_manifest = _read_bytes_maybe(root / MANIFEST_REL)
-            try:
-                live_snapshot = _capture_clean_instance(instance)
-            except RuntimeError:
-                live_snapshot = None
-            if live_manifest != manifest_raw or live_snapshot != snapshot:
-                return _refuse(
-                    "STALE_STATE",
-                    "MANIFEST or instance tree changed after clean "
-                    "planning; zero cleanup writes performed",
-                    name=name,
+        try:
+            with project_writer_lock(root):
+                live_manifest = _read_bytes_maybe(root / MANIFEST_REL)
+                try:
+                    live_snapshot = _capture_clean_instance(instance)
+                except RuntimeError:
+                    live_snapshot = None
+                if live_manifest != manifest_raw or live_snapshot != snapshot:
+                    return _refuse(
+                        "STALE_STATE",
+                        "MANIFEST or instance tree changed after clean "
+                        "planning; zero cleanup writes performed",
+                        name=name,
+                    )
+                if os.path.lexists(archive_root):
+                    return _refuse(
+                        "STALE_STATE", f"archive destination already exists: {archive_rel}", name=name
+                    )
+                commit = run_mutation(
+                    root,
+                    op_id,
+                    "sub_clean",
+                    agent or "saipen-cli",
+                    project_identity(root),
+                    hash_bytes(("sub_clean:" + name + ":" + snapshot["tree_hash"]).encode("utf-8")),
+                    targets,
+                    preconditions={
+                        MANIFEST_REL: hash_bytes(manifest_raw),
+                        **{f"{archive_instance_rel}/{rel}": "" for rel in snapshot["files"]},
+                        f"{archive_rel}/receipt.json": "",
+                        **{f"{source_prefix}/{rel}": digest for rel, digest in file_hashes.items()},
+                    },
+                    verification_policy="sub_clean",
                 )
-            if os.path.lexists(archive_root):
-                return _refuse(
-                    "STALE_STATE", f"archive destination already exists: {archive_rel}", name=name
-                )
-            commit = run_mutation(
-                root,
-                op_id,
-                "sub_clean",
-                agent or "saipen-cli",
-                project_identity(root),
-                hash_bytes(("sub_clean:" + name + ":" + snapshot["tree_hash"]).encode("utf-8")),
-                targets,
-                preconditions={
-                    MANIFEST_REL: hash_bytes(manifest_raw),
-                    **{f"{archive_instance_rel}/{rel}": "" for rel in snapshot["files"]},
-                    f"{archive_rel}/receipt.json": "",
-                    **{f"{source_prefix}/{rel}": digest for rel, digest in file_hashes.items()},
-                },
-                verification_policy="sub_clean",
-            )
+        except PermissionError as exc:
+            failure = _refuse_lock_error(exc)
+            if failure is not None:
+                return failure
+            raise
     except PermissionError as exc:
         from .lock import writer_busy_payload
 
@@ -3904,7 +3977,10 @@ def _mark_package_reviewed(text: str, package_id: str) -> str:
             continue
         match = OUTBOX_FIELD_RE.match(line)
         if active and match and match.group(1) == "status":
-            if match.group(2).strip() != "ready":
+            # T-542: a superseded (stale) collected generation may still be
+            # reviewed once its exact proof exists; the status line is the
+            # only field this rewrite touches.
+            if match.group(2).strip() not in ("ready", "stale"):
                 raise ValueError(f"package {package_id} is no longer READY")
             lines[index] = "- **status:** reviewed"
             changed += 1
@@ -3984,15 +4060,20 @@ def _iter_operation_records(root: Path, records: tuple[dict, ...] | None = None)
 
 
 def _durable_collect_witness(
-    root: Path, last_collect: str, identity: str, records: tuple[dict, ...] | None = None
+    root: Path,
+    last_collect: str,
+    identity: str,
+    records: tuple[dict, ...] | None = None,
+    package: OutboxPackage | None = None,
+    board_text: str | None = None,
 ) -> bool:
-    """Structured-only collection dedup witness (T-1003 sweep).
+    """Structured-only collection dedup witness with canonical hypothesis support.
 
     Free prose is never mechanical evidence: a package_identity SHA mentioned
     inside an arbitrary BOARD description or LOG message is NOT proof an
     intake happened. The ONLY witness is a COMMITTED `sub_collect` operation
     receipt whose structured receipt_metadata carries the exact
-    `package_identity`.
+    `package_identity` or matching producer, package, source and role revision.
 
     The MANIFEST `last_collect` marker is an INDEX, never authority: it is a
     journal target of the very collect op that also writes it, so a collect
@@ -4007,8 +4088,31 @@ def _durable_collect_witness(
         if not _durable_collect_receipt(record):
             continue
         meta = record.get("receipt_metadata") or {}
-        if identity in (meta.get("package_identities") or ()):
+        identities = meta.get("package_identities")
+        if identity and isinstance(identities, list) and identity in identities:
             return True
+        if package is None:
+            continue
+        # An explicit identity list is the exact digest; a hypothesis may not
+        # substitute for it. Hypotheses answer only the receipts that carry no
+        # identity list at all.
+        if identities is not None:
+            continue
+        hypotheses = meta.get("hypotheses")
+        if not isinstance(hypotheses, list) or len(hypotheses) != 1:
+            continue
+        h = hypotheses[0]
+        prod = package.fields.get("producer") or getattr(package, "producer", "")
+        if (
+            isinstance(h, dict)
+            and h.get("producer") == prod
+            and h.get("package_id") == package.package_id
+            and h.get("source_head") == package.fields.get("source_head")
+            and h.get("source_tree_fingerprint") == package.fields.get("source_tree_fingerprint")
+            and h.get("role_revision") == package.fields.get("role_revision")
+        ):
+            return True
+
     return False
 
 
@@ -4048,27 +4152,393 @@ def _durable_collect_receipt(record: dict) -> bool:
 def _collect_linkage(
     root: Path, records: tuple[dict, ...] | None = None
 ) -> tuple[set[str], dict[str, str]]:
-    """Durable intake linkage (items 4/13/16): every package identity with a
-    COMMITTED sub_collect receipt, and its exact linked Core review ticket.
+    collected, links = _collect_links(root, records)
+    return collected, {identity: binding[0] for identity, binding in links.items()}
 
-    The receipt's structured receipt_metadata binds package_identities to
-    tickets positionally -- that binding is the INTAKE != REVIEW relation.
-    The MANIFEST last_collect marker is a dedup witness; the ticket link is
-    the disposition relation.
-    """
+
+def _collect_links(root: Path, records: tuple[dict, ...] | None = None):
+    """Exact positional intake links; ambiguous generations retain no authority."""
     collected: set[str] = set()
-    links: dict[str, str] = {}
+    links: dict[str, tuple[str, str]] = {}
+    ticket_links: dict[str, tuple[str, str]] = {}
+    invalid: set[str] = set()
+    from .journal import op_id_provenance
+
     for record in _iter_operation_records(root, records):
-        meta = record.get("receipt_metadata") or {}
         if not _durable_collect_receipt(record):
             continue
-        identities = meta.get("package_identities") or []
-        tickets = meta.get("tickets") or []
-        for index, identity in enumerate(identities):
-            collected.add(identity)
-            if index < len(tickets):
-                links[identity] = tickets[index]
-    return collected, links
+        meta = record.get("receipt_metadata") or {}
+        identities = meta.get("package_identities")
+        tickets = meta.get("tickets")
+        if not isinstance(identities, list):
+            continue
+        known = {value for value in identities if isinstance(value, str)
+                 and ROLE_REVISION_RE.fullmatch(value)}
+        collected.update(known)
+        op = record.get("op_id")
+        owned = {target.get("path") for target in record.get("targets", ())
+                 if target.get("applied") is True}
+        if (not {".saipen/LOG.md", ".saipen/BOARD.md", ".saipen/STATE.md"}.issubset(owned)
+                or not known or len(known) != len(identities)
+                or not isinstance(tickets, list) or len(tickets) != len(identities)
+                or any(not isinstance(tid, str) or not re.fullmatch(r"T-\d+", tid) for tid in tickets)
+                or len(set(tickets)) != len(tickets) or op_id_provenance(op) != "canonical"):
+            invalid.update(known)
+            continue
+        for identity, ticket in zip(identities, tickets):
+            binding = (ticket, op)
+            if identity in links and links[identity] != binding:
+                invalid.add(identity)
+            prior = ticket_links.get(ticket)
+            if prior is not None and prior != (identity, op):
+                invalid.update((identity, prior[0]))
+            ticket_links[ticket] = (identity, op)
+            links[identity] = binding
+    return collected, {identity: binding for identity, binding in links.items()
+                       if identity not in invalid}
+
+
+
+_REVIEW_BINDING_KEYS = ("package_identity", "producer", "package", "source_head",
+                        "source_tree_fingerprint", "role_revision", "collect_op")
+_REVIEW_BINDINGS = re.compile(
+    r"(?:^|;\s*)(" + "|".join(_REVIEW_BINDING_KEYS) + r")=([^;\s]+)(?=;|$)"
+)
+_REVIEW_RECORD = re.compile(r"record:(\S+) sha256:([0-9a-f]{64})(?=;|\s|$)")
+#: T-2372: the engine's normal Core review is a DEC checkpoint whose text is
+#: `review -> PASS [target: T-###] conf: high -- ...` (see operations'
+#: verification command). The exact-proof matcher used to require the bare RUN
+#: shape `review -> PASS conf: high -- ...` AND scanned only RUN events, so a
+#: correctly reviewed package could never be disposed. The optional target
+#: bracket is accepted here; the seven bindings, the executed-record citation
+#: and the committed checkpoint proof stay mandatory.
+_REVIEW_PREFIX = re.compile(r"^review -> PASS(?: \[target: T-\d+\])? conf: high -- ")
+
+
+
+def _collect_hypotheses_problem(metadata: dict, package: OutboxPackage) -> str:
+    """Validate an explicit collect hypothesis block against one package.
+
+    An ABSENT block is legacy and allowed. A PRESENT block must be a non-empty
+    array of well-formed, distinct hypotheses, exactly one of which binds this
+    package's producer, package id, source head, tree fingerprint and role
+    revision. A contradictory, duplicated or empty block is not exact evidence
+    (T-2040), and the identity list may not launder it.
+    """
+    if "hypotheses" not in metadata:
+        return ""
+    hypotheses = metadata.get("hypotheses")
+    if not isinstance(hypotheses, list) or not hypotheses:
+        return "collect hypothesis block is not a non-empty array"
+    if any(not isinstance(item, dict) for item in hypotheses):
+        return "collect hypothesis block contains a non-object entry"
+    keys = ("producer", "package_id", "source_head", "source_tree_fingerprint",
+            "role_revision")
+    if any(set(item) != set(keys) for item in hypotheses):
+        return "collect hypothesis does not contain the exact generation fields"
+    if any(not isinstance(item[key], str) or not item[key]
+           for item in hypotheses for key in keys):
+        return "collect hypothesis generation fields must be non-empty strings"
+    unique = {tuple(item[key] for key in keys) for item in hypotheses}
+    if len(unique) != len(hypotheses):
+        return "collect hypothesis block repeats one generation"
+    producer = package.fields.get("producer") or getattr(package, "producer", "")
+    expected = {
+        "producer": producer,
+        "package_id": package.package_id,
+        "source_head": package.fields.get("source_head"),
+        "source_tree_fingerprint": package.fields.get("source_tree_fingerprint"),
+        "role_revision": package.fields.get("role_revision"),
+    }
+    matches = [item for item in hypotheses if item == expected]
+    if len(matches) != 1:
+        return "collect hypotheses do not bind this exact package generation"
+    return ""
+
+
+def _package_review_bindings(package: OutboxPackage, collect_op: str) -> dict[str, str]:
+    return {"package_identity": package_identity(package), "package": package.package_id,
+            **{key: package.fields.get(key, "") for key in
+               ("producer", "source_head", "source_tree_fingerprint", "role_revision")},
+            "collect_op": collect_op}
+
+
+def _checkpoint_proves(event: dict, records: tuple[dict, ...]) -> bool:
+    """The committed owner must bind this exact ticket/text, not merely an op tag."""
+    from .journal import op_id_provenance
+    from .plan import semantic_payload_hash
+
+    op = event.get("op_id")
+    matches = [record for record in records if record.get("op_id") == op]
+    if op_id_provenance(op) != "canonical" or len(matches) != 1:
+        return False
+    record = matches[0]
+    return (record.get("operation") == "checkpoint" and record.get("status") == "COMMITTED"
+            and record.get("agent") == event.get("agent")
+            and {".saipen/LOG.md", ".saipen/STATE.md"}.issubset(
+                target.get("path") for target in record.get("targets", ())
+                if target.get("applied") is True)
+            and record.get("semantic_payload_hash") == semantic_payload_hash({
+                "operation": "checkpoint", "taxonomy": event.get("taxonomy"),
+                "ticket": event.get("ticket"), "description": event.get("text")}))
+
+
+def _verify_boundary_proves(event: dict, records: tuple[dict, ...]) -> bool:
+    from .journal import op_id_provenance
+    from .plan import semantic_payload_hash
+
+    if _checkpoint_proves(event, records):
+        return True
+    matches = [record for record in records if record.get("op_id") == event.get("op_id")]
+    if op_id_provenance(event.get("op_id")) != "canonical" or len(matches) != 1:
+        return False
+    record = matches[0]
+    return (record.get("operation") == "transition" and record.get("status") == "COMMITTED"
+            and record.get("agent") == event.get("agent")
+            and {".saipen/LOG.md", ".saipen/STATE.md"}.issubset(
+                target.get("path") for target in record.get("targets", ())
+                if target.get("applied") is True)
+            and any(record.get("semantic_payload_hash") == semantic_payload_hash({
+                "operation": "transition", "destination": "VERIFY", "from_phase": phase,
+                "ticket": event.get("ticket"), "agent": event.get("agent")})
+                    for phase in ("SCOUT", "BUILD", "VERIFY", "REVIEW", "SHIP")))
+
+
+def _independent_core_review(
+    root: Path, package: OutboxPackage, ticket: str, collect_op: str,
+    records: tuple[dict, ...], history=None,
+) -> tuple[dict | None, str]:
+    """Ticket-local review of an exact generation backed by native executed evidence.
+
+    ponytail: focused-unit evidence only; add another native validator when a
+    collected review requires a different executed family. No prose fallback.
+    """
+    from .focused_unit import MARKER, RECORD_DIR_REL, record_problem
+    from .log import (_claims_failure, _is_regression_evidence, _is_verify_boundary,
+                      read_history_snapshot, snapshot_contract_errors)
+    from .paths import prove_owned_dir_chain, prove_owned_regular, read_bound_regular_bytes
+
+    if history is None:
+        history = read_history_snapshot(root)
+    if problems := snapshot_contract_errors(history):
+        return None, "invalid review history: " + "; ".join(problems[:3])
+    # The collect authority is exactly ONE COMMITTED `sub_collect` receipt.
+    # A RESOLVED/accept_live record still deduplicates intake, but it is not
+    # committed review authority; a duplicated op id is ambiguous authority
+    # (T-2040).
+    collect_records = [record for record in records if record.get("op_id") == collect_op]
+    if len(collect_records) != 1:
+        return None, "missing or duplicate collect receipt"
+    collect_record = collect_records[0]
+    if (collect_record.get("operation") != "sub_collect"
+            or collect_record.get("status") != "COMMITTED"):
+        return None, "collect receipt is not a COMMITTED sub_collect operation"
+    # A collect receipt that names hypotheses must prove THIS generation in
+    # every one of them: a contradictory or duplicate block is not exact
+    # evidence, and the identity list alone may not launder it (T-2040).
+    problem = _collect_hypotheses_problem(
+        (collect_record.get("receipt_metadata") or {}), package
+    )
+    if problem:
+        return None, problem
+    _collected, links = _collect_links(root, records)
+    expected = _package_review_bindings(package, collect_op)
+    if links.get(expected["package_identity"]) != (ticket, collect_op):
+        return None, "missing or ambiguous exact collect linkage"
+    own = [event for event in history.events
+           if event.get("ticket") == ticket
+           and event.get("taxonomy") in ("RUN", "DEC")]
+    intake = [event for event in own if event.get("op_id") == collect_op]
+    if len(intake) != 1:
+        return None, "missing unique ticket-local collect event"
+    intake_bindings = _REVIEW_BINDINGS.findall(intake[0].get("text", ""))
+    if (len(intake_bindings) != 6
+            or dict(intake_bindings) != {key: value for key, value in expected.items() if key != "collect_op"}):
+        return None, "collect event does not bind the full package generation"
+    later = [event for event in own if event["event"] > intake[0]["event"]]
+    boundaries = [event for event in later if _is_verify_boundary(event)]
+    if not boundaries or not _verify_boundary_proves(boundaries[-1], records):
+        return None, "no committed ticket-local VERIFY boundary"
+    cycle = [event for event in later if event["event"] > boundaries[-1]["event"]]
+    reviews = [event for event in cycle if event.get("text", "").startswith("review ->")]
+    review_ticket = ticket
+    if not reviews:
+        # T-542: the linked ticket may have been closed through the ordinary
+        # chain before the bound review shape existed, after which the
+        # checkpoint predicate refuses new events on it. Accept the SAME
+        # exact proof shape on a redo ticket -- but only under every guard
+        # the ticket-local path applies: the redo ticket is terminal, its own
+        # VERIFY boundary proves, the review names this generation's full
+        # bindings (incl. collect_op) plus the focused citation, and the
+        # executed record precedes it in the redo cycle. Identity is
+        # unchanged; only the event's ticket carrier may differ.
+        redo_proof = _redo_ticket_review(root, package, ticket, collect_op, expected, records, history)
+        if redo_proof is None:
+            return None, "no ticket-local independent Core review"
+        return redo_proof, ""
+    review = reviews[-1]
+    if review.get("agent") == expected["producer"]:
+        return None, "package producer cannot author its own independent Core review"
+    text = review.get("text", "")
+    pairs = _REVIEW_BINDINGS.findall(text)
+    citations = _REVIEW_RECORD.findall(text)
+    if (not _REVIEW_PREFIX.match(text)
+            or len(pairs) != len(expected) or dict(pairs) != expected
+            or len(citations) != 1 or not _checkpoint_proves(review, records)):
+        return None, "latest independent Core review lacks exact committed passing proof"
+    citation = citations[0]
+    if any(event["event"] > review["event"] and _checkpoint_proves(event, records)
+           and not _is_regression_evidence(event.get("text", ""))
+           and _claims_failure(event.get("text", "")) for event in cycle):
+        return None, "later ticket-local verification failed"
+    executed = [event for event in cycle if event.get("text", "").startswith(MARKER + " ")]
+    if (not executed or executed[-1]["event"] >= review["event"]
+            or not executed[-1].get("text", "").startswith(MARKER + " PASS conf: high ")
+            or _REVIEW_RECORD.findall(executed[-1]["text"]) != [citation]
+            or not _checkpoint_proves(executed[-1], records)):
+        return None, "no exact committed executed-evidence citation for this review"
+    if executed[-1].get("agent") == expected["producer"]:
+        return None, "package producer cannot supply its own executed evidence"
+    relative, digest = citation
+    if not relative.startswith(RECORD_DIR_REL + "/") or "\\" in relative or ":" in relative \
+            or any(part in ("", ".", "..") for part in relative.split("/")):
+        return None, "review record is outside owned focused evidence"
+    path = root / relative
+    try:
+        prove_owned_dir_chain(path.parent, kind="Core review evidence", ownership_root=root)
+        info = prove_owned_regular(path, kind="Core review evidence")
+        raw = read_bound_regular_bytes(path, info, max_bytes=8 * 1024 * 1024)
+        if hashlib.sha256(raw).hexdigest() != digest:
+            return None, "review record digest mismatch"
+        record = json.loads(raw)
+        problem = record_problem(root, record)
+        if problem:
+            return None, problem
+        from .verification_cache import replay_supported
+
+        if not replay_supported(record["verification_identity"]):
+            return None, "executed review has unresolved runtime dependencies"
+        configuration = record["verification_identity"]["configuration"]
+        if configuration.get("family") != "focused-unit" \
+                or configuration.get("patterns") != record["patterns"]:
+            return None, "executed review selection differs from its bound configuration"
+        if history.hash != read_history_snapshot(root).hash:
+            return None, "review history changed during evidence validation"
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return None, f"independent Core review evidence unavailable: {exc}"
+    # The proof IS the receipt binding: every package field that the review
+    # text had to name, plus the exact executed record and its digest. Callers
+    # persist this whole object so a later verifier never reconstructs a
+    # weaker subset (T-2040).
+    return {**expected, "ticket_id": ticket, "review_event": f"E-{review['event']}",
+            "record": relative, "record_sha256": digest}, ""
+
+
+def _redo_ticket_review(root: Path, package: OutboxPackage, ticket: str, collect_op: str,
+                        expected: dict, records: tuple[dict, ...], history) -> dict | None:
+    """T-542: bound review proof carried by a redo ticket (see caller).
+
+    Scans every other ticket's RUN/DEC events for a `review -> PASS` text
+    carrying this generation's exact bindings (all seven keys incl.
+    collect_op) and one focused citation. The first textually matching
+    review must then pass the SAME gauntlet as the ticket-local path,
+    evaluated in the redo ticket's own cycle: terminal redo ticket, own
+    VERIFY boundary proves, committed checkpoint, producer independence
+    for both review and executed events, executed-before-review order
+    with the identical citation, no later failure claim, and the focused
+    record digest + record_problem + replay checks. Any mismatch returns
+    None -- a redo ticket proves nothing by assertion, only by re-running
+    the identical proof on its own cycle.
+    """
+    from .focused_unit import MARKER, RECORD_DIR_REL, record_problem
+    from .log import (_claims_failure, _is_regression_evidence, _is_verify_boundary)
+    from .paths import prove_owned_dir_chain, prove_owned_regular, read_bound_regular_bytes
+
+    candidates = []
+    for event in history.events:
+        if event.get("ticket") == ticket or event.get("taxonomy") not in ("RUN", "DEC"):
+            continue
+        text = event.get("text", "")
+        if not str(text).startswith("review ->"):
+            continue
+        pairs = _REVIEW_BINDINGS.findall(text)
+        if len(pairs) != len(expected) or dict(pairs) != expected:
+            continue
+        citations = _REVIEW_RECORD.findall(text)
+        if len(citations) != 1:
+            continue
+        candidates.append((event, citations[0]))
+    if not candidates:
+        return None
+    # Several bound reviews may exist on ONE redo ticket (a first attempt
+    # whose proof was never consumed, then a fresh attempt). They must all
+    # sit on the same ticket; the latest one is the proof carrier, and it
+    # still has to pass the full gauntlet below in its own cycle.
+    if len({event.get("ticket") for event, _cite in candidates}) != 1:
+        return None
+    candidates.sort(key=lambda item: item[0]["event"])
+    review, citation = candidates[-1]
+    redo_ticket = review.get("ticket")
+    if not redo_ticket or not _terminal_tickets(root, (redo_ticket,)).get(redo_ticket):
+        return None
+    if review.get("agent") == expected["producer"]:
+        return None
+    text = review.get("text", "")
+    if not _REVIEW_PREFIX.match(text) or not _checkpoint_proves(review, records):
+        return None
+    own = [event for event in history.events
+           if event.get("ticket") == redo_ticket
+           and event.get("taxonomy") in ("RUN", "DEC")]
+    boundaries = [event for event in own if _is_verify_boundary(event)]
+    if not boundaries or not _verify_boundary_proves(boundaries[-1], records):
+        return None
+    cycle = [event for event in own if event["event"] > boundaries[-1]["event"]]
+    if any(event["event"] > review["event"] and _checkpoint_proves(event, records)
+           and not _is_regression_evidence(event.get("text", ""))
+           and _claims_failure(event.get("text", "")) for event in cycle):
+        return None
+    executed = [event for event in cycle if event.get("text", "").startswith(MARKER + " ")]
+    if (not executed or executed[-1]["event"] >= review["event"]
+            or not executed[-1].get("text", "").startswith(MARKER + " PASS conf: high ")
+            or _REVIEW_RECORD.findall(executed[-1]["text"]) != [citation]
+            or not _checkpoint_proves(executed[-1], records)
+            or executed[-1].get("agent") == expected["producer"]):
+        return None
+    relative, digest = citation
+    if not relative.startswith(RECORD_DIR_REL + "/") or "\\" in relative or ":" in relative \
+            or any(part in ("", ".", "..") for part in relative.split("/")):
+        return None
+    path = root / relative
+    try:
+        prove_owned_dir_chain(path.parent, kind="Core review evidence", ownership_root=root)
+        info = prove_owned_regular(path, kind="Core review evidence")
+        raw = read_bound_regular_bytes(path, info, max_bytes=8 * 1024 * 1024)
+        if hashlib.sha256(raw).hexdigest() != digest:
+            return None
+        record = json.loads(raw)
+        if record_problem(root, record):
+            return None
+        from .verification_cache import replay_supported
+
+        if not replay_supported(record["verification_identity"]):
+            return None
+        configuration = record["verification_identity"]["configuration"]
+        if configuration.get("family") != "focused-unit" \
+                or configuration.get("patterns") != record["patterns"]:
+            return None
+        if history.hash != _history_hash(root):
+            return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return {**expected, "ticket_id": ticket, "review_ticket": redo_ticket,
+            "review_event": f"E-{review['event']}",
+            "record": relative, "record_sha256": digest}
+
+
+def _history_hash(root: Path) -> str:
+    from .log import read_history_snapshot
+
+    return read_history_snapshot(root).hash
 
 
 def _terminal_tickets(root: Path, extra_ids: tuple[str, ...] = ()) -> dict[str, bool]:
@@ -4118,16 +4588,12 @@ def _collect_review_state(
     """The INTAKE/REVIEW relation for one role's current packages (item 16).
 
     Returns structured flags the health derivation consumes:
-    - reviewed_without_disposition: a current package claims 'reviewed' but
-      has no durable collect receipt with a terminal linked Core ticket --
-      REVIEWED TEXT IS NOT A REVIEW DISPOSITION, this is INVALID.
-    - ready_collected_open: current READY package durably collected, linked
-      Core review ticket not terminal -- REVIEW_PENDING (Core owns it now).
-    - ready_collected_terminal: collected and the linked ticket IS terminal,
-      but the disposition mark has not been applied -- REVIEW_PENDING with
-      disposition_pending True (a mechanical DISPOSE action remains).
-    - ready_uncollected: current READY package with no collect receipt --
-      READY_FOR_REVIEW (intake is the missing action).
+    - reviewed_without_disposition: current reviewed claim without exact
+      durable collect linkage, independent executed Core review, terminal ticket.
+    - ready_collected_open: intake exists but review or terminality is missing.
+    - ready_collected_terminal: review proof and terminality both qualify;
+      disposition_pending True schedules only the remaining mechanical mark.
+    - ready_uncollected: intake is the missing action.
     """
     out = {
         "reviewed_without_disposition": False,
@@ -4142,8 +4608,15 @@ def _collect_review_state(
     current_role = current_local_role_revision(root, name, saipen_home)
     if current_role is None:
         return out
-    collected, links = _collect_linkage(root, records)
-    terminal = _terminal_tickets(root, tuple(links.values()))
+    records = tuple(_iter_operation_records(root, records))
+    collected, links = _collect_links(root, records)
+    terminal = _terminal_tickets(root, tuple(binding[0] for binding in links.values()))
+    from .log import read_history_snapshot
+
+    try:
+        history = read_history_snapshot(root)
+    except Exception:
+        history = None
     for package in model.packages:
         if package.legacy:
             continue
@@ -4157,8 +4630,12 @@ def _collect_review_state(
         if package.fields.get("role_revision") != current_role:
             continue
         identity = package_identity(package)
-        ticket = links.get(identity)
-        disposed = bool(ticket and terminal.get(ticket) is True)
+        binding = links.get(identity)
+        ticket = binding[0] if binding else None
+        disposed = False
+        if ticket and terminal.get(ticket) is True and history is not None:
+            proof, _problem = _independent_core_review(root, package, ticket, binding[1], records, history)
+            disposed = proof is not None
         if status == "reviewed":
             if not (identity in collected and disposed):
                 out["reviewed_without_disposition"] = True
@@ -4368,11 +4845,16 @@ def sub_collect(
         # receipt' is ALREADY_COLLECTED, never a second ticket.
         durable = {
             identity
-            for identity in (
-                {identity for _package, identity, _info in current_ready}
-                | {identity for _package, identity in reviewed}
+            for package, identity, _info in current_ready
+            if _durable_collect_witness(
+                root, last_collect, identity, records=_collect_records, package=package, board_text=board_doc.text_norm
             )
-            if _durable_collect_witness(root, last_collect, identity, records=_collect_records)
+        } | {
+            identity
+            for package, identity in reviewed
+            if _durable_collect_witness(
+                root, last_collect, identity, records=_collect_records, package=package, board_text=board_doc.text_norm
+            )
         }
         fresh_ready = [
             (package, identity, info)
@@ -4613,28 +5095,44 @@ def sub_collect(
                 "would_write": changed,
             },
         )
-    with project_writer_lock(root):
-        commit = run_mutation(
-            root,
-            op_id,
-            "sub_collect",
-            agent or "saipen-cli",
-            project_identity(root),
-            hash_bytes(
-                ("sub_collect:" + ",".join(item["identity"] for item in planned)).encode("utf-8")
-            ),
-            targets,
-            preconditions=preconditions,
-            read_preconditions=read_preconditions,
-            verification_policy="sub_collect",
-            receipt_metadata={
-                "operation": "sub_collect",
-                "status": "COMMITTED",
-                "package_identities": [item["identity"] for item in planned],
-                "producers": sorted({item["producer"] for item in planned}),
-                "tickets": [t["ticket"] for t in tickets],
-            },
-        )
+    try:
+        with project_writer_lock(root):
+            commit = run_mutation(
+                root,
+                op_id,
+                "sub_collect",
+                agent or "saipen-cli",
+                project_identity(root),
+                hash_bytes(
+                    ("sub_collect:" + ",".join(item["identity"] for item in planned)).encode("utf-8")
+                ),
+                targets,
+                preconditions=preconditions,
+                read_preconditions=read_preconditions,
+                verification_policy="sub_collect",
+                receipt_metadata={
+                    "operation": "sub_collect",
+                    "status": "COMMITTED",
+                    "package_identities": [item["identity"] for item in planned],
+                    "producers": sorted({item["producer"] for item in planned}),
+                    "tickets": [t["ticket"] for t in tickets],
+                    "hypotheses": [
+                        {
+                            "producer": item["producer"],
+                            "package_id": item["package"].package_id,
+                            "source_head": item["package"].fields.get("source_head", ""),
+                            "source_tree_fingerprint": item["package"].fields.get("source_tree_fingerprint", ""),
+                            "role_revision": item["package"].fields.get("role_revision", ""),
+                        }
+                        for item in planned
+                    ],
+                },
+            )
+    except PermissionError as exc:
+        failure = _refuse_lock_error(exc)
+        if failure is not None:
+            return failure
+        raise
     if not commit.get("ok"):
         return _refuse(
             commit.get("code", "VALIDATION_FAILED"), commit.get("detail", ""), tickets=tickets
@@ -4662,13 +5160,14 @@ def sub_disposition(
     dry_run: bool = False,
 ) -> Result:
     """CORE DISPOSITION: mark a collected core-review package `reviewed` ONLY
-    after its linked Core review ticket is terminal (items 4/13/16).
+    after its linked ticket has independent review proof and is terminal.
 
     INTAKE != REVIEW: sub_collect only queues the hypothesis; this operation
     writes the reviewed claim, and only when:
       - the package carries the CURRENT role revision,
       - a durable collect receipt links its immutable identity to a Core
         review ticket,
+      - that ticket has exact ticket-local independently executed Core review,
       - that ticket is terminal (DONE or BLOCKED) on the Core board.
     The source triple is deliberately NOT part of that selection: collect
     writes a receipt into the very tree whose fingerprint the package recorded,
@@ -4722,7 +5221,14 @@ def sub_disposition(
     for package in model.packages:
         if package.legacy:
             continue
-        if package.status != "ready":
+        # T-542: a package a later sweep marked stale (superseded by a newer
+        # generation) is still the collected generation awaiting disposition
+        # when its proof exists. Disposition must consider stale packages
+        # too; the proof itself (exact bindings + collect linkage) is the
+        # authority, and a reviewed claim on a superseded generation is
+        # harmless history -- it retires exactly the bytes that were
+        # collected, nothing newer.
+        if package.status not in ("ready", "stale"):
             continue
         if package_id is not None and package.package_id != package_id:
             continue
@@ -4756,7 +5262,9 @@ def sub_disposition(
     package = candidates[0]
     identity = package_identity(package)
     try:
-        collected, links = _collect_linkage(root)
+        records = tuple(_iter_operation_records(root))
+        collected, links = _collect_links(root, records)
+        review_board_hash = _captured_hash(_read_bytes_maybe(root / ".saipen/BOARD.md"))
     except Exception as exc:
         from .journal import SemanticReceiptCorruptionError
 
@@ -4770,7 +5278,8 @@ def sub_disposition(
                 package=package.package_id,
             )
         raise
-    ticket = links.get(identity)
+    binding = links.get(identity)
+    ticket = binding[0] if binding else None
     if identity not in collected or not ticket:
         return _refuse(
             "VALIDATION_FAILED",
@@ -4788,6 +5297,18 @@ def sub_disposition(
             "Core disposition (DONE or BLOCKED) first",
             name=name,
             ticket=ticket,
+        )
+
+    try:
+        review_history = read_history_snapshot(root)
+        proof, problem = _independent_core_review(root, package, ticket, binding[1], records, review_history)
+    except Exception as exc:
+        proof, problem = None, f"review authority unavailable: {exc}"
+    if proof is None:
+        return _refuse(
+            "VALIDATION_FAILED",
+            f"{name}/{package.package_id}: independent Core review required for {ticket}: {problem}",
+            name=name, ticket=ticket,
         )
 
     try:
@@ -4810,7 +5331,9 @@ def sub_disposition(
         tail,
         "DEC",
         f"disposition {name}/{package.package_id} reviewed after Core "
-        f"review {ticket} terminal; package_identity={identity}",
+        f"review {ticket} terminal; package_identity={identity}; "
+        f"role_revision={package.fields['role_revision']}; collect_op={proof['collect_op']}; "
+        f"review_event={proof['review_event']}",
         ticket=None,
         agent=agent or "saipen-cli",
         now=now_log,
@@ -4835,6 +5358,8 @@ def sub_disposition(
             "VALIDATION_FAILED",
             f"cannot capture history for CORE-005 validation: {type(exc).__name__}: {exc}",
         )
+    if _history.hash != review_history.hash or board_doc.raw_hash != review_board_hash:
+        return _refuse("STALE_STATE", "review history or ticket changed during disposition planning; zero writes")
     errors = validate_texts(
         new_state, board_doc.text_norm, new_log, current_agent=agent or "saipen-cli",
         sealed_events=_history,
@@ -4859,7 +5384,11 @@ def sub_disposition(
     read_preconditions = {
         ".": source_dependency,
         ".saipen/BOARD.md": board_doc.raw_hash,
+        proof["record"]: proof["record_sha256"][:16],
         **sealed_dependencies,
+        **{rel: _captured_hash(_read_bytes_maybe(root / rel))
+           for event in review_history.events
+           for rel in re.findall(r"(?:^|\s)original_event: (\S+)", event.get("text", ""))},
     }
     changed = [target["path"] for target in targets]
     if dry_run:
@@ -4871,34 +5400,42 @@ def sub_disposition(
                 "package": package.package_id,
                 "package_identity": identity,
                 "ticket": ticket,
+                "collect_op": proof["collect_op"],
+                "review_event": proof["review_event"],
                 "dry_run": True,
                 "would_result": "SUB_DISPOSITIONED",
                 "would_write": changed,
             },
         )
-    with project_writer_lock(root):
-        commit = run_mutation(
-            root,
-            op_id,
-            "sub_disposition",
-            agent or "saipen-cli",
-            project_identity(root),
-            hash_bytes(("sub_disposition:" + identity).encode("utf-8")),
-            targets,
-            preconditions=preconditions,
-            read_preconditions=read_preconditions,
-            verification_policy="sub_disposition",
-            receipt_metadata={
-                "operation": "sub_disposition",
-                "status": "COMMITTED",
-                "package_identity": identity,
-                "producer": name,
-                "package": package.package_id,
-                "ticket_id": ticket,
-                "source_head": package.fields.get("source_head"),
-                "source_tree_fingerprint": package.fields.get("source_tree_fingerprint"),
-            },
-        )
+    try:
+        with project_writer_lock(root):
+            live_records = tuple(_iter_operation_records(root))
+            live_proof, problem = _independent_core_review(root, package, ticket, binding[1], live_records)
+            if live_proof != proof or not _terminal_tickets(root, (ticket,)).get(ticket):
+                return _refuse("STALE_STATE", "independent Core review changed before APPLY: " + problem)
+            commit = run_mutation(
+                root,
+                op_id,
+                "sub_disposition",
+                agent or "saipen-cli",
+                project_identity(root),
+                hash_bytes(("sub_disposition:" + identity).encode("utf-8")),
+                targets,
+                preconditions=preconditions,
+                read_preconditions=read_preconditions,
+                verification_policy="sub_disposition",
+                receipt_metadata={
+                    **proof,
+                    "operation": "sub_disposition",
+                    "status": "COMMITTED",
+                    "producer": name,
+                },
+            )
+    except PermissionError as exc:
+        failure = _refuse_lock_error(exc)
+        if failure is not None:
+            return failure
+        raise
     if not commit.get("ok"):
         return _refuse(
             commit.get("code", "VALIDATION_FAILED"),

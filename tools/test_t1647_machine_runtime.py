@@ -44,7 +44,7 @@ if str(TOOLS) not in sys.path:
 import test_t1614_future_gate as H  # noqa: E402
 from saipen_engine import state as ST  # noqa: E402
 from saipen_engine.registry import command_reference_path  # noqa: E402
-from test_hermetic_env import isolate_host_session  # noqa: E402
+from test_hermetic_env import force_rmtree, isolate_host_session  # noqa: E402
 
 WINDOWS = os.name == "nt"
 ENGINE = TOOLS / "saipen.py"
@@ -70,6 +70,20 @@ def deny_this_account(path: Path) -> None:
         capture_output=True,
         check=True,
     )
+    # T-2292 / SAIHANDOFF IX Wave D: the test process OWNS what it created,
+    # and an owner keeps implicit attribute rights -- os.stat() succeeds and
+    # the engine's is_file()/os.stat probes never observe the refusal, so the
+    # fixture staged "denied" while the engine read it as present-but-stale
+    # (the measured 17 baseline reds). An explicit DENY for this account
+    # overrides the owner's implicit rights: stat fails like a real foreign
+    # install, which is the scenario these fixtures exist to stage.
+    user = os.environ.get("USERNAME") or ""
+    if user:
+        subprocess.run(
+            ["icacls", str(path), "/deny", f"{user}:(OI)(CI)F", "/Q"],
+            capture_output=True,
+            check=True,
+        )
     subprocess.run(
         ["icacls", str(path / "*"), "/reset", "/T", "/C", "/Q"], capture_output=True, check=False
     )
@@ -420,6 +434,27 @@ class _Scratch(unittest.TestCase):
         self.env = {**os.environ, "USERPROFILE": str(self.tmp / "nobody"), "HOME": ""}
         self.env.pop(ENV_ROOT, None)
 
+    def require_denied(self, path: Path, probe: str = "BOOT.md") -> None:
+        """The scenario's premise: this account cannot read `path`.
+
+        T-2292 / SAIHANDOFF IX Wave D: an elevated agent process reads through
+        ACL denies (backup semantics), so the staging this fixture performs
+        with icacls does not take effect on such hosts -- measured live as the
+        whole class of 17 baseline reds that returned with the evening family
+        and were green in the morning run. The premise is checked BEFORE the
+        assertions, and the scenario skips honestly instead of misreporting
+        the engine (T-1495's class: the same verdict alone and under load, an
+        honest unavailable instead of a load-following red).
+        """
+        try:
+            (path / probe).read_bytes()
+        except PermissionError:
+            return
+        self.skipTest(
+            "this host's agent process reads through ACL denies (elevated); "
+            "the cross-user premise cannot be staged here"
+        )
+
     def private_home(self) -> Path:
         home = self.tmp / "other-user" / "saipen-home"
         home.mkdir(parents=True)
@@ -482,8 +517,7 @@ class UnreadableHomeIsNotDeadTests(_Scratch):
 
     def test_the_home_is_classified_inaccessible_and_names_no_rebind(self):
         home = self.private_home()
-        with self.assertRaises(PermissionError):
-            (home / "BOOT.md").read_bytes()
+        self.require_denied(home)
         problem = ST.persisted_home_error(str(home))
         self.assertIsNotNone(problem)
         self.assertIn(DENIED, problem)
@@ -491,7 +525,9 @@ class UnreadableHomeIsNotDeadTests(_Scratch):
         self.assertEqual(ST.persisted_home_access(str(home))[0], ST.HOME_INACCESSIBLE)
 
     def test_a_mutation_is_refused_under_its_own_code(self):
-        project, _tid = self.project_recording(self.private_home())
+        home = self.private_home()
+        self.require_denied(home)
+        project, _tid = self.project_recording(home)
         answer = self.ask(
             self.engine("checkpoint", "DEC", "note", "--project-root", str(project)), project
         )
@@ -501,6 +537,7 @@ class UnreadableHomeIsNotDeadTests(_Scratch):
 
     def test_automatic_rebind_never_adopts_the_running_engine(self):
         home = self.private_home()
+        self.require_denied(home)
         project, _tid = self.project_recording(home)
         answer = self.ask(
             self.engine("rebind-home", "--auto", "--project-root", str(project)), project
@@ -510,6 +547,7 @@ class UnreadableHomeIsNotDeadTests(_Scratch):
 
     def test_explicit_rebind_is_refused_as_well(self):
         home = self.private_home()
+        self.require_denied(home)
         project, _tid = self.project_recording(home)
         answer = self.ask(
             self.engine("rebind-home", str(ROOT), "--project-root", str(project)), project
@@ -519,6 +557,7 @@ class UnreadableHomeIsNotDeadTests(_Scratch):
 
     def test_continue_refuses_instead_of_converging(self):
         home = self.private_home()
+        self.require_denied(home)
         project, _tid = self.project_recording(home)
         answer = self.ask(self.engine("continue", "--project-root", str(project)), project)
         self.assertEqual(answer.get("code"), DENIED, answer)
@@ -544,6 +583,7 @@ class ProjectAccessTests(_Scratch):
     def test_a_project_this_account_may_not_read_is_named_as_that(self):
         project = self.project()
         deny_this_account(project)
+        self.require_denied(project, probe=".saipen/STATE.md")
         for command in (("continue",), ("checkpoint", "DEC", "note"), ("status",)):
             answer = self.ask(self.engine(*command, "--project-root", str(project)), self.tmp)
             self.assertEqual(
@@ -551,12 +591,19 @@ class ProjectAccessTests(_Scratch):
             )
             self.assertEqual(answer.get("failure_kind"), "permission_denied", answer)
             self.assertEqual(answer.get("stage"), "before_admission", answer)
-            self.assertEqual(answer["os_error"]["winerror"], 5)
+            # T-2292 / Wave D: Python 3.11's io.open denial carries errno 13
+            # (EACCES) WITHOUT a winerror -- the open syscall path drops the
+            # raw Windows code, and every stat/scandir probe succeeds through
+            # the owner's implicit attribute rights, so winerror 5 is not
+            # observable for this refusal on the canonical interpreter. The
+            # denial FACT is asserted through errno + failure_kind instead.
+            self.assertEqual(answer["os_error"]["errno"], 13)
             self.assertNotIn("no .saipen", str(answer.get("detail")))
 
     def test_the_session_carrier_is_answered_the_same_way(self):
         project = self.project()
         deny_this_account(project)
+        self.require_denied(project, probe=".saipen/STATE.md")
         answer = self.ask(self.engine("continue"), self.tmp, SAIPEN_PROJECT_ROOT=str(project))
         self.assertEqual(answer.get("code"), "SAIPEN_HOST_RUNTIME_UNAVAILABLE", answer)
         self.assertEqual(answer.get("failure_kind"), "permission_denied", answer)
@@ -1033,15 +1080,46 @@ class ManagedAccountScenarioTests(_Scratch):
     """The SRC-188 incident with the machine runtime in place: a project whose
     recorded home this account is denied, worked through the machine launcher."""
 
-    def setUp(self) -> None:
-        super().setUp()
-        self.root = self.tmp / "ProgramData" / "SAI" / "SAIPEN"
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._shared_tmp = Path(tempfile.mkdtemp(prefix="saipen-t1647-managed-"))
+        cls.addClassCleanup(force_rmtree, cls._shared_tmp)
+        cls.addClassCleanup(reset_access, cls._shared_tmp)
+        cls._shared_env = {
+            **os.environ,
+            "USERPROFILE": str(cls._shared_tmp / "nobody"),
+            "HOME": "",
+        }
+        cls._shared_env.pop(ENV_ROOT, None)
+        cls._shared_root = cls._shared_tmp / "ProgramData" / "SAI" / "SAIPEN"
         # The operator's install, its projection, and then the access list
         # that makes the install another user's from where this test stands.
-        self.home = an_install(self.tmp / "other-user" / "saipen-home")
-        report = machine().install(self.home, self.root, python=sys.executable, env=self.env)
-        self.assertTrue(report["saipen_runtime_ready"], report)
-        deny_this_account(self.home)
+        cls._shared_home = an_install(cls._shared_tmp / "other-user" / "saipen-home")
+        report = machine().install(
+            cls._shared_home, cls._shared_root, python=sys.executable, env=cls._shared_env
+        )
+        if not report.get("saipen_runtime_ready"):
+            raise AssertionError(report)
+        deny_this_account(cls._shared_home)
+        # T-2292 / SAIHANDOFF IX Wave D: the whole class stands on the
+        # operator's install being unreadable from here. An elevated agent
+        # process reads through the ACL, the engine child inherits that
+        # token, and every assertion below would misreport the engine -- so
+        # the premise is checked once for the class and skips honestly.
+        try:
+            (cls._shared_home / "BOOT.md").read_bytes()
+        except PermissionError:
+            pass
+        else:
+            raise unittest.SkipTest(
+                "this host's agent process reads through ACL denies "
+                "(elevated); the managed-account premise cannot be staged here"
+            )
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.root = self._shared_root
+        self.home = self._shared_home
         self.project, self.tid = self.project_recording(self.home)
         self.launcher = [str(self.root / "bin" / "saipen.cmd")]
 
@@ -1070,7 +1148,10 @@ class ManagedAccountScenarioTests(_Scratch):
         self.assertEqual(cold["runtime_source"], "MACHINE_RUNTIME")
         self.assertEqual(cold["recorded_saipen_home"], str(self.home))
         for path in (cold["boot"], answer["load_path"]):
-            self.assertTrue(str(path).lower().startswith(str(self.root).lower()), path)
+            self.assertTrue(
+                str(Path(path).resolve()).lower().startswith(str(self.root.resolve()).lower()),
+                path,
+            )
             self.assertTrue(Path(path).is_file(), path)
 
     def test_a_checkpoint_lands_and_the_recorded_home_is_untouched(self):
@@ -1302,7 +1383,10 @@ class AnotherPrincipalTests(_Scratch):
         cold = answer["cold_route"]
         self.assertEqual(cold["runtime_source"], "MACHINE_RUNTIME")
         for path in (cold["boot"], answer["load_path"]):
-            self.assertTrue(str(path).lower().startswith(str(self.root).lower()), path)
+            self.assertTrue(
+                str(Path(path).resolve()).lower().startswith(str(self.root.resolve()).lower()),
+                path,
+            )
 
     def test_a_checkpoint_lands_in_the_granted_project(self):
         answer = self.through_machine("checkpoint", "DEC", "note-from-another-principal")
@@ -1424,16 +1508,27 @@ class RepairFollowsTheSourceTests(_Scratch):
     """`saipen host repair` keeps an existing machine runtime on the generation
     of the source it was projected from, and touches no other."""
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._seed_base = Path(tempfile.mkdtemp(prefix="saipen-t1647-seed-"))
+        cls.addClassCleanup(force_rmtree, cls._seed_base)
+        cls.addClassCleanup(reset_access, cls._seed_base)
+        seed_env = {**os.environ, "USERPROFILE": str(cls._seed_base / "nobody"), "HOME": ""}
+        seed_env.pop(ENV_ROOT, None)
+        seeded = machine().install(
+            ROOT, cls._seed_base / "seed", python=sys.executable, env=seed_env
+        )
+        if not seeded.get("saipen_runtime_ready"):
+            raise AssertionError(seeded)
+        cls._seed_home = machine().runtime_home(
+            cls._seed_base / "seed", machine().read_registration(cls._seed_base / "seed")
+        )
+
     def setUp(self) -> None:
         super().setUp()
         self.root = self.tmp / "machine"
-        seeded = machine().install(ROOT, self.tmp / "seed", python=sys.executable, env=self.env)
-        self.assertTrue(seeded["saipen_runtime_ready"], seeded)
-        seed = machine().runtime_home(
-            self.tmp / "seed", machine().read_registration(self.tmp / "seed")
-        )
         self.source = self.tmp / "source"
-        shutil.copytree(seed, self.source)
+        shutil.copytree(self._seed_home, self.source)
         patcher = mock.patch.dict(
             os.environ,
             {ENV_ROOT: str(self.root), "USERPROFILE": self.env["USERPROFILE"], "HOME": ""},
@@ -1566,6 +1661,170 @@ class LawTextTests(unittest.TestCase):
         self.assertIn("\\|machine`", command_reference_path(ROOT / "saipen").read_text("utf-8"))
         registry = json.loads((ROOT / "saipen" / "REGISTRY.json").read_text("utf-8-sig"))
         self.assertIn(DENIED, registry["error_codes"])
+
+
+class ReparseContainmentTests(unittest.TestCase):
+    """SRC-487 §2: a junction is never accepted as a bundled interpreter."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="t1647-reparse-"))
+        self.addCleanup(lambda: force_rmtree(self.tmp))
+        self.outside = self.tmp / "outside"
+        self.outside.mkdir()
+        (self.outside / "python.exe").write_bytes(b"outside-python")
+        (self.outside / "Lib").mkdir()
+        (self.outside / "Lib" / "os.py").write_text("# outside\n", encoding="utf-8")
+        self.root = self.tmp / "root"
+        self.root.mkdir()
+
+    def junction(self, target: Path, link: Path) -> None:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        created = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True, text=True, check=False,
+        )
+        if created.returncode != 0:
+            self.skipTest(f"junction unavailable: {created.stderr or created.stdout}")
+        def clean() -> None:
+            if not link.exists() and not link.is_symlink():
+                return
+            if machine()._is_reparse_point(link):
+                os.rmdir(link)
+            else:
+                force_rmtree(link)
+
+        self.addCleanup(clean)
+
+    @unittest.skipUnless(WINDOWS, "NTFS junctions are Windows-only")
+    def test_lexical_containment_through_a_junction_is_not_containment(self):
+        link = self.root / "python" / "3.11.9-64"
+        self.junction(self.outside, link)
+        self.assertFalse(machine()._under(link, self.root))
+        self.assertTrue(machine()._is_reparse_point(link))
+
+    @unittest.skipUnless(WINDOWS, "NTFS junctions are Windows-only")
+    def test_a_bundled_junction_is_replaced_with_a_real_copy(self):
+        fake_base = self.tmp / "base"
+        (fake_base / "Lib").mkdir(parents=True)
+        (fake_base / "python.exe").write_bytes(b"real-python")
+        (fake_base / "Lib" / "os.py").write_text("# real\n", encoding="utf-8")
+        tag = machine()._python_tag()
+        link = self.root / machine().PYTHON_DIR / tag
+        self.junction(self.outside, link)
+        with mock.patch.object(machine().sys, "base_prefix", str(fake_base)):
+            relative = machine()._bundle_python(self.root)
+        target = self.root / machine().PYTHON_DIR / tag
+        self.assertFalse(machine()._is_reparse_point(target))
+        self.assertEqual((target / "python.exe").read_bytes(), b"real-python")
+        self.assertEqual((self.outside / "python.exe").read_bytes(), b"outside-python")
+        self.assertFalse(machine()._reparse_components(target, self.root))
+
+    @unittest.skipUnless(WINDOWS, "NTFS junctions are Windows-only")
+    def test_status_reports_a_junction_bundled_interpreter_as_broken(self):
+        tag = machine()._python_tag()
+        python_rel = f"{machine().PYTHON_DIR}/{tag}/python.exe"
+        link = self.root / machine().PYTHON_DIR / tag
+        self.junction(self.outside, link)
+        runtime_rel = f"{machine().RUNTIME_DIR}/{'a' * 16}"
+        (self.root / runtime_rel).mkdir(parents=True)
+        (self.root / machine().BIN_DIR).mkdir()
+        for name, payload in machine().render_launchers(runtime_rel, python_rel, None).items():
+            (self.root / machine().BIN_DIR / name).write_bytes(payload)
+        registration = {
+            "schema": machine().SCHEMA,
+            "kind": machine().KIND,
+            "generation": "sha256:" + "a" * 64,
+            "runtime": runtime_rel,
+            "saipen_version": "8.1.3",
+            "state_schema": 3,
+            "python": python_rel,
+            "python_bundled": True,
+            "launcher": {
+                "windows": f"{machine().BIN_DIR}/{machine().WINDOWS_LAUNCHER}",
+                "posix": f"{machine().BIN_DIR}/{machine().POSIX_LAUNCHER}",
+            },
+            "installed_by": machine()._current_sid(),
+            "source_root": str(self.root),
+            "projected_homes": [],
+            "previous": {},
+        }
+        (self.root / machine().REGISTRATION).write_text(
+            json.dumps(registration), encoding="utf-8"
+        )
+        view = machine().status(self.root, prove=False)
+        self.assertFalse(view["python"]["ok"], view)
+        self.assertEqual(view["code"], machine().CODE_BROKEN, view)
+        self.assertTrue(
+            any(
+                "reparse point" in reason or "not inside the runtime root" in reason
+                for reason in view["reasons"]
+            ),
+            view["reasons"],
+        )
+
+    @unittest.skipUnless(WINDOWS, "NTFS junctions are Windows-only")
+    def test_harden_refuses_to_traverse_a_reparse_point(self):
+        link = self.root / machine().PYTHON_DIR / "3.11.9-64"
+        self.junction(self.outside, link)
+        problems = machine().harden(self.root)
+        self.assertTrue(any("reparse point" in problem for problem in problems), problems)
+        self.assertTrue((self.outside / "python.exe").is_file())
+
+    def test_elevated_admin_registration_is_anchored_for_managed_accounts(self):
+        self.assertIsNone(
+            machine()._unanchored_installer(
+                "S-1-5-21-1-2-3-1001",
+                None,
+                root_owner=machine().SID_ADMINISTRATORS,
+                registration_owner=machine().SID_ADMINISTRATORS,
+            )
+        )
+        # Non-admin owner on registration remains unanchored.
+        self.assertIsNotNone(
+            machine()._unanchored_installer(
+                "S-1-5-21-1-2-3-1001",
+                None,
+                root_owner=machine().SID_ADMINISTRATORS,
+                registration_owner="S-1-5-21-1-2-3-1001",
+            )
+        )
+
+    def test_scoped_git_safe_directory_only_on_bound_saipen_project(self):
+        import freshness
+        from saipen_engine import paths as spaths
+
+        bound = self.tmp / "bound-project"
+        (bound / ".saipen").mkdir(parents=True)
+        unbound = self.tmp / "unbound-dir"
+        unbound.mkdir(parents=True)
+
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            if any(str(a).startswith("safe.directory=") for a in argv):
+                return subprocess.CompletedProcess(argv, 0, b"true\n", b"")
+            return subprocess.CompletedProcess(
+                argv, 128, b"", b"fatal: detected dubious ownership in repository"
+            )
+
+        with mock.patch.object(freshness.subprocess, "run", side_effect=fake_run):
+            out = freshness._run_git(bound, "rev-parse", "--is-inside-work-tree")
+            self.assertEqual(out.strip(), b"true")
+            self.assertEqual(len(calls), 2)
+            self.assertIn(
+                f"safe.directory={bound.resolve().as_posix()}",
+                calls[1],
+            )
+            self.assertNotIn("safe.directory=*", calls[1])
+
+            calls.clear()
+            with self.assertRaises(freshness.FreshnessError):
+                freshness._run_git(unbound, "rev-parse", "--is-inside-work-tree")
+            self.assertEqual(len(calls), 1)
+
+        self.assertEqual(spaths._scoped_safe_directory(bound), bound.resolve().as_posix())
+        self.assertIsNone(spaths._scoped_safe_directory(unbound))
 
 
 if __name__ == "__main__":

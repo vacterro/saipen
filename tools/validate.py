@@ -55,7 +55,7 @@ source-text assertions (e.g. naive string inclusion) to verify runtime logic.
 
 import ast
 import datetime
-from saipen_engine.phases import ANY_FROM, TICKET_BEARING_PHASES, VALID_TRANSITIONS
+from saipen_engine.phases import ALL_PHASES, ANY_FROM, TICKET_BEARING_PHASES, VALID_TRANSITIONS
 from saipen_engine.commands import (
     CYRILLIC_CONFUSABLE_MAP,
     derive_cyrillic_twins as _derive_cyrillic_twins,
@@ -254,66 +254,203 @@ def _implemented_improve_contract(path):
 
     canonical_assignment = False
     if bare_branch is not None:
-        assignments = []
-        proof_stores = []
-        write_lines = []
-        assignment_payloads = []
-        for node in route_nodes(bare_branch):
-            if (
-                isinstance(node, ast.Name)
-                and node.id == "proof_levels"
-                and isinstance(node.ctx, ast.Store)
-            ):
-                proof_stores.append(node.lineno)
-            if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id == "proof_levels"
-            ):
-                value = node.value
+        protected_fields = frozenset({"code", "proof_levels"})
+        forbidden_reflection = frozenset({"locals", "vars", "globals", "exec", "eval"})
+
+        def unconditional_spine(stmts):
+            """Yield statements executed unconditionally along the branch spine."""
+            for stmt in stmts:
+                yield stmt
+                if isinstance(stmt, (ast.Try, ast.With)):
+                    yield from unconditional_spine(stmt.body)
+                elif isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Constant):
+                    chosen = stmt.body if bool(stmt.test.value) else stmt.orelse
+                    yield from unconditional_spine(chosen)
+
+        def extract_canonical_dict(dict_node):
+            """Return strict {str_key: expr} or None if unpacking/dynamic/duplicate protected keys."""
+            fields = {}
+            seen_protected = set()
+            for key, value in zip(dict_node.keys, dict_node.values):
+                if key is None or not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+                    return None
+                if key.value in protected_fields:
+                    if key.value in seen_protected:
+                        return None
+                    seen_protected.add(key.value)
+                fields[key.value] = value
+            return fields
+
+        def has_assignment_code_key(dict_node):
+            for key, value in zip(dict_node.keys, dict_node.values):
                 if (
-                    isinstance(value, ast.Call)
-                    and isinstance(value.func, ast.Name)
-                    and value.func.id == "_canonical_proof_levels"
-                    and not value.args
-                    and not value.keywords
+                    isinstance(key, ast.Constant)
+                    and key.value == "code"
+                    and isinstance(value, ast.Constant)
+                    and value.value == "IMPROVE_AUDIT_ASSIGNMENT"
                 ):
-                    assignments.append(node.lineno)
+                    return True
+            return False
+
+        # Walk reachable branch AST once, recording parent links and name occurrences.
+        parents = {}
+        all_nodes = []
+        stack = [bare_branch]
+        while stack:
+            current = stack.pop()
+            all_nodes.append(current)
+            if isinstance(current, (ast.If, ast.While)) and isinstance(current.test, ast.Constant):
+                raw_children = current.body if bool(current.test.value) else current.orelse
+            else:
+                raw_children = ast.iter_child_nodes(current)
+            children = []
+            for child in raw_children:
+                if isinstance(
+                    child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+                ):
+                    continue
+                parents[child] = current
+                children.append(child)
+            stack.extend(reversed(children))
+
+        spine_index = {
+            stmt: idx for idx, stmt in enumerate(unconditional_spine(bare_branch.body))
+        }
+        names_by_id = {}
+        write_lines = []
+        has_reflection_call = False
+        proof_assigns = []
+        dict_assigns_by_name = {}
+
+        for node in all_nodes:
+            if isinstance(node, ast.Name):
+                names_by_id.setdefault(node.id, []).append(node)
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in forbidden_reflection
+            ):
+                has_reflection_call = True
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
                 and node.func.id in {"create_cycle", "register_seat", "create_report"}
             ):
                 write_lines.append(node.lineno)
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                target_id = node.targets[0].id
+                if (
+                    target_id == "proof_levels"
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id == "_canonical_proof_levels"
+                    and not node.value.args
+                    and not node.value.keywords
+                ):
+                    proof_assigns.append(node)
+                if isinstance(node.value, ast.Dict):
+                    dict_assigns_by_name.setdefault(target_id, []).append(node)
+
+        # Evaluate `_emit(...)` calls: support either a direct dict literal or
+        # one unconditionally-bound named dict with only permitted optional-field
+        # subscript writes and zero aliases/escapes/mutations.
+        assignment_emits = []
+        for node in all_nodes:
             if not (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
                 and node.func.id == "_emit"
                 and node.args
-                and isinstance(node.args[0], ast.Dict)
             ):
                 continue
-            fields = {
-                key.value: value
-                for key, value in zip(node.args[0].keys, node.args[0].values)
-                if isinstance(key, ast.Constant) and isinstance(key.value, str)
-            }
-            code = fields.get("code")
-            proof = fields.get("proof_levels")
-            if isinstance(code, ast.Constant) and code.value == "IMPROVE_AUDIT_ASSIGNMENT":
-                assignment_payloads.append(proof)
-        assignment_emitted = (
-            len(assignment_payloads) == 1
-            and isinstance(assignment_payloads[0], ast.Name)
-            and assignment_payloads[0].id == "proof_levels"
-        )
-        canonical_assignment = (
-            len(assignments) == 1
-            and len(proof_stores) == 1
-            and assignment_emitted
-            and (not write_lines or assignments[0] < min(write_lines))
-        )
+            emit_stmt = parents.get(node)
+            emit_idx = spine_index.get(emit_stmt) if isinstance(emit_stmt, ast.Expr) else None
+            payload_node = node.args[0]
+
+            if isinstance(payload_node, ast.Dict):
+                if not has_assignment_code_key(payload_node):
+                    continue
+                fields = extract_canonical_dict(payload_node)
+                if fields is None or emit_idx is None:
+                    assignment_emits.append((None, None))
+                else:
+                    assignment_emits.append((emit_idx, fields.get("proof_levels")))
+                continue
+
+            if isinstance(payload_node, ast.Name):
+                var_name = payload_node.id
+                var_dicts = dict_assigns_by_name.get(var_name, [])
+                if not any(has_assignment_code_key(stmt.value) for stmt in var_dicts):
+                    continue
+                if emit_idx is None or len(var_dicts) != 1:
+                    assignment_emits.append((None, None))
+                    continue
+                bind_stmt = var_dicts[0]
+                bind_idx = spine_index.get(bind_stmt)
+                if bind_idx is None or bind_idx >= emit_idx:
+                    assignment_emits.append((None, None))
+                    continue
+                fields = extract_canonical_dict(bind_stmt.value)
+                if fields is None:
+                    assignment_emits.append((None, None))
+                    continue
+                # Strict white-list over every reference to `var_name`: only the
+                # single binding target, the single `_emit(var_name, ...)` arg,
+                # and plain subscript assignments to non-protected constant str
+                # keys after the binding. Any other write, delete, annotated or
+                # augmented assign, method call, alias, or escape fails closed.
+                var_safe = True
+                for occ in names_by_id.get(var_name, []):
+                    if occ is bind_stmt.targets[0] or occ is payload_node:
+                        continue
+                    parent = parents.get(occ)
+                    grandparent = parents.get(parent) if parent is not None else None
+                    if (
+                        isinstance(parent, ast.Subscript)
+                        and parent.value is occ
+                        and isinstance(parent.ctx, ast.Store)
+                        and isinstance(parent.slice, ast.Constant)
+                        and isinstance(parent.slice.value, str)
+                        and parent.slice.value not in protected_fields
+                        and isinstance(grandparent, ast.Assign)
+                        and len(grandparent.targets) == 1
+                        and grandparent.targets[0] is parent
+                        and occ.lineno > bind_stmt.lineno
+                    ):
+                        continue
+                    var_safe = False
+                    break
+                if var_safe:
+                    assignment_emits.append((emit_idx, fields.get("proof_levels")))
+                else:
+                    assignment_emits.append((None, None))
+
+        if (
+            not has_reflection_call
+            and len(assignment_emits) == 1
+            and assignment_emits[0][0] is not None
+            and isinstance(assignment_emits[0][1], ast.Name)
+            and assignment_emits[0][1].id == "proof_levels"
+            and len(proof_assigns) == 1
+        ):
+            emit_idx, proof_expr = assignment_emits[0]
+            proof_stmt = proof_assigns[0]
+            proof_idx = spine_index.get(proof_stmt)
+            proof_occs = names_by_id.get("proof_levels", [])
+            proof_safe = (
+                proof_idx is not None
+                and proof_idx < emit_idx
+                and all(
+                    occ is proof_stmt.targets[0] or occ is proof_expr
+                    for occ in proof_occs
+                )
+                and (not write_lines or proof_stmt.lineno < min(write_lines))
+            )
+            canonical_assignment = proof_safe
     return actions, canonical_assignment
 
 
@@ -499,7 +636,8 @@ def _parse_cli(argv):
 def _git_from(cwd, *args):
     try:
         result = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", check=False
+            ["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+            timeout=15.0, check=False
         )
     except (OSError, subprocess.SubprocessError):
         return 1, ""
@@ -527,6 +665,49 @@ if PROJECT_ROOT is None:
     print(f"{prefix}{PROJECT_ROOT_SOURCE}")
     sys.exit(1)
 os.chdir(PROJECT_ROOT)
+
+# SAIHANDOFF 30.11.26: an owner-accepted retention boundary is a HISTORICAL
+# fact, not current corruption. The validator downgrades exactly the findings
+# that can only mean "the artifact was retired": a dangling parent edge the
+# retention record names, and a compacted DONE row whose detail store is
+# inside the retired range. Current rows and current-ledger damage stay
+# failures; the project's own status carries PARTIAL_ACCEPTED, so the accepted
+# state stays observable instead of being reported as health.
+_RETENTION_CACHE: dict = {}
+
+
+def _retention_edges() -> frozenset:
+    if "edges" not in _RETENTION_CACHE:
+        try:
+            from saipen_engine.history_retention import accepted_edges
+
+            _RETENTION_CACHE["edges"] = frozenset(accepted_edges(PROJECT_ROOT))
+        except Exception:  # an unprovable acceptance stays armed
+            _RETENTION_CACHE["edges"] = frozenset()
+    return _RETENTION_CACHE["edges"]
+
+
+def _retention_boundary() -> int | None:
+    if "boundary" not in _RETENTION_CACHE:
+        try:
+            from saipen_engine.history_retention import retired_before
+
+            _RETENTION_CACHE["boundary"] = retired_before(PROJECT_ROOT)
+        except Exception:
+            _RETENTION_CACHE["boundary"] = None
+    return _RETENTION_CACHE["boundary"]
+
+
+def _retained_parent_edge(child, parent) -> bool:
+    try:
+        return (int(child), int(parent)) in _retention_edges()
+    except (TypeError, ValueError):
+        return False
+
+
+def _history_retired() -> bool:
+    return _retention_boundary() is not None
+
 
 # §2 Conformance Closure: every ordinary validator run -- PASS or FAIL --
 # emits ONE structured conformance receipt via the canonical engine. We wrap
@@ -584,7 +765,7 @@ def _git(*args):
     from a pre-commit hook and in projects that are not repositories at all."""
     try:
         r = subprocess.run(["git", *args], capture_output=True, text=True,
-            encoding="utf-8", check=False)
+            encoding="utf-8", timeout=30.0, check=False)
     except (OSError, subprocess.SubprocessError):
         return 1, ""
     return r.returncode, r.stdout
@@ -781,6 +962,12 @@ def _phase_next_action_error(value):
             f"the uppercase § 1.6 enum value, and the phase doc is loaded "
             f"from its lowercased name, not from what the state says"
         )
+    if ph not in ALL_PHASES:
+        return (
+            f"{value!r} names phase {ph!r}, which is not in the § 1.6 enum "
+            f"({', '.join(sorted(ALL_PHASES))}) -- a reader would load "
+            f"phases/{ph.lower()}.md and find nothing to execute"
+        )
     _five = "/".join(sorted(TICKET_BEARING_PHASES))
     if ph in TICKET_BEARING_PHASES and not ref:
         return (
@@ -974,6 +1161,7 @@ def _source_metadata_repair_hint(problem: str) -> str:
 
 
 try:
+    from saipen_engine.intake import accepted_work_loss_markers as _accepted_work_loss_markers
     from saipen_engine.intake import validate_project as _validate_source_receipts
 
     for _source_problem in _validate_source_receipts(PROJECT_ROOT):
@@ -993,6 +1181,19 @@ try:
                 f"source receipts -- {_source_problem}"
                 + (f"; repair with {_metadata_hint}" if _metadata_hint else "")
             )
+    for _wl_marker in _accepted_work_loss_markers(PROJECT_ROOT):
+        _wl_count = _wl_marker["history_lost_requirements"]
+        _wl_count_str = "unknown" if _wl_count is None else str(_wl_count)
+        _wl_cov_state = _wl_marker.get("coverage_state")
+        _wl_cov_clause = f", coverage_state={_wl_cov_state}" if _wl_cov_state else ""
+        warn(
+            "accepted-work-loss",
+            f"source receipt {_wl_marker['receipt']} closed as SOURCE_WORK_LOST "
+            f"(lost_work={_wl_marker['lost_work']}, "
+            f"authority={_wl_marker['authority_kind']}:{_wl_marker['authority_ref']}, "
+            f"history_lost_requirements={_wl_count_str}{_wl_cov_clause}, "
+            f"event={_wl_marker['event_id']}; non-PASS accepted loss, receipt archived verbatim)",
+        )
 except (OSError, ValueError) as _source_exc:
     fail(f"source receipts -- validation unavailable: {_source_exc}")
 
@@ -2045,16 +2246,31 @@ if _ag_tok:
         f"upgrade, which is the false alarm that check exists to prevent"
     )
 
-# RFC § 2.4 safety-valve ceilings. Named rather than inlined so the trip check
-# below and any future reader see the same two numbers the RFC states.
-GOAL_WAVE_CAP = 3
-GOAL_TICKET_CAP = 20
+# RFC § 2.4 safety-valve ceilings. The caps are read from the ONE policy owner
+# (`goal_authority.effective_caps`), because the valve itself is switchable:
+# when it is off there is no tripped state to demand a WAIT line for.
 # T-401: releases a WARN slug must survive before it needs a live owner ticket.
 # The baseline's first/last seen fields are the age data; a slug still emitted
 # after this many consecutive releases MUST be named by a live BOARD ticket.
 WARN_OWNER_SPAN = 3
 
 from saipen_engine import goal_authority as _goal_authority  # noqa: E402
+
+_GOAL_CAPS = _goal_authority.effective_caps(PROJECT_ROOT)
+GOAL_WAVE_CAP, GOAL_TICKET_CAP = _GOAL_CAPS or (0, 0)
+_GOAL_POLICY = _goal_authority.budget_policy(PROJECT_ROOT)
+if _GOAL_POLICY["problem"]:
+    # F08: the goal budget is OPTIONAL, so a malformed budget override is a
+    # truthful configuration diagnostic, not a stop. `budget_policy` already
+    # ignored the broken surface and fell through to the next precedence level;
+    # failing here would turn a typo in an advisory setting into the recurring
+    # operator loop the cap was switched off to remove. Unrelated effect and
+    # security policy keeps its own fail-safe reading.
+    warn(
+        "goal-budget",
+        "goal-authority: invalid budget policy override ignored -- "
+        + _GOAL_POLICY["problem"],
+    )
 
 for _grant_error in _goal_authority.prove(PROJECT_ROOT, state):
     fail("goal-authority: " + _grant_error)
@@ -2080,7 +2296,7 @@ if intent == "goal":
         # checking it, which is precisely the "restart walks past the valve"
         # failure the persisted counters exist to prevent (v7.92.0).
         waves, ticks = state.get("goal_waves"), state.get("goal_tickets")
-        if waves >= GOAL_WAVE_CAP or ticks >= GOAL_TICKET_CAP:
+        if _GOAL_CAPS is not None and (waves >= GOAL_WAVE_CAP or ticks >= GOAL_TICKET_CAP):
             na = state.get("next_action", "") or ""
             if not na.startswith("WAIT:") or "safety valve" not in na.lower():
                 fail(
@@ -2597,14 +2813,39 @@ for tid, t in tickets.items():
             if _dr_original and not Path(_dr_original).is_file():
                 _dr_missing = _dr_original
         if _dr_missing:
-            fail(
-                f"BOARD.md:{line_no} ticket {tid} detail_ref does not resolve: "
-                f"{_dr_missing} -- the row is a compact projection and the full "
-                f"record it cites is not in this checkout (T-1668)"
-            )
+            # SAIHANDOFF 30.11.26: under an owner-accepted retention boundary a
+            # compact row may cite a detail store the operator's cleanup
+            # retired. A DONE row's full text is history; a BLOCKED row's is
+            # preserved on the row itself and the missing store becomes a named
+            # follow-up, not a global red. TODO/DOING keep the hard failure:
+            # there the full acceptance text is current execution authority.
+            if section in ("## DONE", "## BLOCKED") and _history_retired():
+                warn(
+                    "history-retention",
+                    f"BOARD.md:{line_no} ticket {tid} detail_ref {_dr_missing} is "
+                    "a retired historical record accepted by an owner retention "
+                    f"record (history_status PARTIAL_ACCEPTED); the {section.strip('# ')} "
+                    "row keeps its compact text and the full record cannot be "
+                    "reconstructed (T-1668 stays armed for TODO/DOING)",
+                )
+            else:
+                fail(
+                    f"BOARD.md:{line_no} ticket {tid} detail_ref does not resolve: "
+                    f"{_dr_missing} -- the row is a compact projection and the full "
+                    f"record it cites is not in this checkout (T-1668)"
+                )
 
-    # An owner with no claim_time, or the reverse, is half a claim.
-    if bool(fields.get("owner")) != bool(_ct):
+    # An owner with no claim_time, or the reverse, is half a claim -- on LIVE
+    # work. Terminal exception mirrors reconcile._TERMINAL_SECTIONS exactly
+    # (T-1003): a ## DONE record's owner is historical attribution, not a
+    # lease, so owner-without-claim_time there is provenance, not a defect;
+    # warning on it forever (the only "repair" being a canonical-write
+    # violation) trained readers to ignore this class. claim_time without
+    # owner still warns in every section -- no doctrine exempts it.
+    _half_claim_terminal = (
+        section == "## DONE" and bool(fields.get("owner")) and not bool(_ct)
+    )
+    if bool(fields.get("owner")) != bool(_ct) and not _half_claim_terminal:
         warn(
             "half-claim",
             f"BOARD.md:{line_no} ticket {tid} carries "
@@ -3077,6 +3318,7 @@ if state.get("stop_reason") == "GOAL_BLOCKED":
 from saipen_engine.board import (  # noqa: E402
     closure_cohort as _closure_cohort,
     closure_mode as _closure_mode,
+    external_evidence as _external_evidence,
     implementation_source as _implementation_source,
 )
 from saipen_engine.closure import (  # noqa: E402
@@ -3152,6 +3394,32 @@ for _tid, _t in sorted(tickets.items()):
         from saipen_engine import external as _external_mod
 
         _closure_problems.extend(_external_mod.resolution_problems(PROJECT_ROOT, _tid, _t))
+# T-2239: a moved engine generation no longer invalidates an external closure --
+# the receipt's subject is the external implementation, the engine is the
+# instrument. The move is still REPORTED, so nobody inherits old evidence
+# silently and a reader can ask for fresh checks through
+# `ticket resolve-external <T-###> --revalidate` where the receipt carries them.
+from saipen_engine import external as _external_drift  # noqa: E402
+
+for _tid, _t in sorted(tickets.items()):
+    if _t["section"] != "## DONE" or _closure_mode(_t) != "external_implementation":
+        continue
+    _receipt_id = _external_evidence(_t)
+    if not _receipt_id:
+        continue
+    try:
+        _record = _external_drift.load_receipt(PROJECT_ROOT, _receipt_id)
+    except Exception:  # noqa: BLE001 - a bad receipt is already a closure problem
+        continue
+    _drift = _external_drift.engine_generation_drift(PROJECT_ROOT, _record)
+    if _drift:
+        warn(
+            "closure_provenance_drift",
+            f"{_tid} cites {_drift['receipt']}, sealed by engine "
+            f"{str(_drift['recorded'])[:23]}... while the {_drift['where']} is "
+            f"{str(_drift['current'])[:23]}... -- provenance, not invalidation "
+            "(T-2239): the external implementation is the receipt's subject",
+        )
 if _closure_problems:
     fail(
         "closure provenance does not resolve: "
@@ -3534,12 +3802,20 @@ if log_files:
             seen_ids[eid] = loc
             prev_id = max(prev_id, eid)
             if parent is not None and int(parent) not in seen_ids:
-                fail(
-                    f"{loc} parent E-{int(parent):03d} doesn't exist "
-                    f"earlier in the sequence -- dangling parent breaks the graph "
-                    f"Recovery depends on (RFC § 1.2)"
-                )
-                log_ok = False
+                if _retained_parent_edge(eid, int(parent)):
+                    warn(
+                        "history-retention",
+                        f"{loc} parent E-{int(parent):03d} is a retired historical "
+                        "parent accepted by an owner retention record "
+                        "(history_status PARTIAL_ACCEPTED)",
+                    )
+                else:
+                    fail(
+                        f"{loc} parent E-{int(parent):03d} doesn't exist "
+                        f"earlier in the sequence -- dangling parent breaks the graph "
+                        f"Recovery depends on (RFC § 1.2)"
+                    )
+                    log_ok = False
             # Future tense in the first clause: the line records a plan, not
             # an event. Same severity split the DATE check uses -- the active
             # log is still the writer's to get right, sealed history is
@@ -3714,6 +3990,23 @@ if log_files:
                 if _ev is None:
                     continue
                 _all_events.append((_lf, _line_no, _line, _ev))
+        def _structural_marker_prefix(_text: str, _marker: str) -> bool:
+            """T-1548a: the marker must BEGIN the event text.
+
+            A RUN/DEC sentence that merely MENTIONS a structural phrase (a
+            hand-repair note naming `transition_from`, or quoting the
+            phase-edge wording) is describing an operation, not performing
+            one. The engine's `structural_marker_events` helper applies the
+            same anchoring rule. The bare `transition` marker additionally
+            needs a word boundary so `transition_from` prose cannot match it.
+            """
+            if not _text.startswith(_marker):
+                return False
+            if _marker == "transition":
+                _rest = _text[len(_marker):]
+                return not _rest or _rest[0].isspace()
+            return True
+
         _provenance_missing_full = []
         for _lf, _line_no, _line, _ev in sorted(_all_events, key=lambda e: e[3]["event"]):
             if _ev["op_id"] and _first_op_event is None:
@@ -3724,7 +4017,7 @@ if log_files:
                 continue
             _text = _ev["text"] or ""
             if _ev["taxonomy"] in ("DEC", "RUN") and any(
-                _mk in _text for _mk in _provenance_markers
+                _structural_marker_prefix(_text, _mk) for _mk in _provenance_markers
             ):
                 _provenance_missing.append(f"{_lf.as_posix()}:{_line_no} E-{_ev['event']}")
                 _provenance_missing_full.append(
@@ -4090,6 +4383,31 @@ if log_files:
                 continue
             _ev_ok, _ev_reason = _closure_evidence(_done_id, _closure_events)
             if not _ev_ok:
+                # SAIHANDOFF 30.11.26: a legacy DONE ticket whose whole closing
+                # cycle lived in the owner-accepted retired range keeps only
+                # adoption/repair records here. Demanding current-cycle proof
+                # would read accepted historical loss as a current forgery and
+                # turned 100+ historical rows into a permanent global red.
+                # A ticket that still has ANY surviving phase transition keeps
+                # the strict gate: its cycle survived, so an absent PASS is real.
+                try:
+                    from saipen_engine.closure import retired_lifecycle_only as _retired_only
+
+                    from saipen_engine.history_retention import retired_before as _ret_before
+
+                    _ret_boundary = _ret_before(PROJECT_ROOT)
+                except Exception:
+                    _ret_boundary = None
+                if _retired_only(_closure_events, _done_id, _ret_boundary):
+                    warn(
+                        "history-retention",
+                        f"ticket {_done_id} is ## DONE and its closing lifecycle "
+                        "predates the accepted retention boundary; the surviving "
+                        "history carries no lifecycle transition, so the evidence "
+                        "absence is accepted history (history_status "
+                        "PARTIAL_ACCEPTED), not a current forgery",
+                    )
+                    continue
                 # DONE-work re-verification (T-158 Stage 2): an already-DONE
                 # Work may satisfy current-tree closure evidence through EITHER
                 # a legitimate current VERIFY boundary OR a valid current-tree
@@ -4480,6 +4798,7 @@ if log_files:
             for _lf in log_files:
                 _known_tickets.update(re.findall(r"\bT-\d+\b", read_doc(_lf)))
             _sweep_errors = []
+            _retired_sweep_links = []
             # T-154: the executable repair used to be embedded INSIDE one
             # `_sweep_errors` element, and the emitted message then cut the
             # list with `[:6]` -- so a repair on the seventh error or later
@@ -4517,12 +4836,33 @@ if log_files:
                         _run = int(_run_m.group(1))
                     if _disp == "CONFIRMED":
                         if _ticket == "-" or _ticket not in _known_tickets:
-                            _sweep_errors.append(
-                                f"{_sweep}:{_line_no} CONFIRMED "
-                                f"{_ref} has no canonical ticket (board or "
-                                "LOG); Core sweep is the only path from a "
-                                "report to canonical work"
-                            )
+                            # SAIHANDOFF 30.11.26: a legacy cycle that predates
+                            # the owner-accepted retention boundary may cite
+                            # tickets whose every canonical record was retired.
+                            # That is unverifiable history, not a current
+                            # red control; a cycle at/after the boundary stays
+                            # a hard failure.
+                            try:
+                                from saipen_engine.history_retention import (
+                                    cycle_predates_acceptance as _cycle_predates,
+                                )
+
+                                _retired_link = _ticket != "-" and _cycle_predates(
+                                    PROJECT_ROOT, _cycle_id
+                                )
+                            except Exception:
+                                _retired_link = False
+                            if _retired_link:
+                                _retired_sweep_links.append(
+                                    f"{_sweep}:{_line_no} {_ref} -> {_ticket}"
+                                )
+                            else:
+                                _sweep_errors.append(
+                                    f"{_sweep}:{_line_no} CONFIRMED "
+                                    f"{_ref} has no canonical ticket (board or "
+                                    "LOG); Core sweep is the only path from a "
+                                    "report to canonical work"
+                                )
                         if _repro != "y":
                             # T-1612: this is the reproduction gate, and it is
                             # the ONLY one. `reproduced` (was the observed
@@ -4602,13 +4942,22 @@ if log_files:
                         # never is, is authority without reproduction -- and
                         # the CONFIRMED/reproduced gate above enforces that for
                         # every class without exception.
-                        _cls_m = re.search(
-                            rf"^{_imp}\b[^\n]*?\[[^\]]*\]\s*"
-                            r"\[([A-Z_]+)\]",
-                            _rt2,
-                            re.MULTILINE,
-                        )
-                        _cls = _cls_m.group(1) if _cls_m else ""
+                        # T-1521: the class comes from the EXACT parsed
+                        # (run, IMP) finding, never from the first textual
+                        # match in the whole report. `re.search` over the whole
+                        # body returned RUN-1's bracket when RUN-2 reused the
+                        # same IMP number, so a PROJECT_VIOLATION finding in
+                        # RUN-2 was judged as RUN-1's PROTOCOL_VIOLATION and
+                        # the ticket the canonical reasoning writer accepted
+                        # was refused (T-1508). Both consumers now resolve the
+                        # same composite identity; a bare legacy ref keeps the
+                        # run-less match it already validated.
+                        _cls = ""
+                        for _cand in _parsed_rep.findings:
+                            if _cand.imp == _imp and (
+                                    _run is None or _cand.run == _run):
+                                _cls = _cand.cls or ""
+                                break
                         if _disp == "CONFIRMED" and _ticket in _board_tickets:
                             _tf = _board_tickets[_ticket].get("fields", {})
                             if _cls == "PROTOCOL_VIOLATION" and (
@@ -4717,6 +5066,16 @@ if log_files:
                         "finding reference (bare IMP-NNN legacy or the full "
                         "composite <cycle>/<seat>/<report>#RUN-N/IMP-NNN)"
                     )
+            if _retired_sweep_links:
+                warn(
+                    "history-retention",
+                    f"{len(_retired_sweep_links)} legacy CONFIRMED sweep "
+                    "link(s) name tickets whose canonical records are retired "
+                    "under the owner-accepted boundary (history_status "
+                    "PARTIAL_ACCEPTED); the archived sweep evidence is kept "
+                    "verbatim, and only cycles at/after the boundary are "
+                    "failed: " + "; ".join(_retired_sweep_links[:6]),
+                )
             if _sweep_errors:
                 fail(
                     "core sweep [sweep-ticket-link] -- "
@@ -4860,13 +5219,58 @@ if log_files:
     for _lf in log_files:
         for _ln, _line in enumerate(_lf.read_text(encoding="utf-8-sig").splitlines(), 1):
             for _h in re.findall(r"hunt -> clean @([0-9a-f]{7,40})\b", _line):
-                _hunt_marks.append((_lf, _ln, _h))
+                _hunt_marks.append((_lf, _ln, _h, _line))
     if _hunt_marks and _git("rev-parse", "--git-dir")[0] == 0:
         _remote_refs = _git("for-each-ref", "--format=%(refname)", "refs/remotes")
         _has_remote = _remote_refs[0] == 0 and bool(_remote_refs[1].strip())
-        _bad_active, _bad_sealed, _stray_active, _stray_sealed = [], [], [], []
+        # T-2326: collect commits explicitly claimed as published (local
+        # metadata only -- never a faked remote query) so a pre-publication
+        # `mode: no-publish` mark cannot disguise a published/remote-durable
+        # claim whose commit never reached a remote branch.
+        _published_commits: set[str] = set()
+        _cohort_reg_path = active_log.parent / "kitchen" / "cohort_registry.json"
+        if _cohort_reg_path.is_file():
+            try:
+                _creg = json.loads(read_doc(_cohort_reg_path))
+                for _c in (_creg.get("cohorts") or {}).values():
+                    if isinstance(_c, dict) and str(_c.get("publication_status") or "").lower() == "published":
+                        _cc = str(_c.get("commit") or "").strip().lower()
+                        if re.fullmatch(r"[0-9a-f]{7,40}", _cc):
+                            _published_commits.add(_cc)
+            except (OSError, ValueError):
+                pass
+        for _act_line in active_log.read_text(encoding="utf-8-sig").splitlines():
+            if re.search(r"RUN:\s+ship\b.*->\s*(?:pushed|published)\b", _act_line) and "skipped publish" not in _act_line:
+                for _ch in re.findall(r"@([0-9a-f]{7,40})\b|\bcommit[:=]\s*([0-9a-f]{7,40})\b", _act_line):
+                    _tok = (_ch[0] or _ch[1]).lower()
+                    if _tok:
+                        _published_commits.add(_tok)
+
+        def _commit_claimed_published(_h_val: str, _line_text: str) -> bool:
+            if mode != "no-publish":
+                return True
+            _hl = _h_val.lower()
+            for _pc in _published_commits:
+                if _pc.startswith(_hl) or _hl.startswith(_pc):
+                    return True
+            if re.search(
+                r"(?:publication_state\s*[:=]\s*published|\bpublished_remote_durable\b|"
+                r"\bremote[-_]durable\b|->\s*(?:pushed|published)\b)",
+                _line_text,
+                re.IGNORECASE,
+            ) and not re.search(
+                r"\b(?:not\s+published|not\s+remote[-_]durable|publication\s+pending|pre-publication|skipped\s+publish)\b",
+                _line_text,
+                re.IGNORECASE,
+            ):
+                return True
+            return False
+
+        _bad_active, _bad_sealed = [], []
+        _stray_active, _stray_sealed = [], []
+        _pending_active, _remote_durable = [], []
         _seen, _reach = {}, {}
-        for _lf, _ln, _h in _hunt_marks:
+        for _lf, _ln, _h, _line in _hunt_marks:
             _loc = f"{_lf.as_posix()}:{_ln} @{_h}"
             if _h not in _seen:
                 _seen[_h] = _git("cat-file", "-e", f"{_h}^{{commit}}")[0] == 0
@@ -4876,7 +5280,16 @@ if log_files:
                 if _h not in _reach:
                     _reach[_h] = bool(_git("branch", "-r", "--contains", _h)[1].strip())
                 if not _reach[_h]:
-                    (_stray_active if _lf == active_log else _stray_sealed).append(_loc)
+                    if _lf == active_log:
+                        if _commit_claimed_published(_h, _line):
+                            _stray_active.append(_loc)
+                        else:
+                            _pending_active.append(_loc)
+                    else:
+                        if _commit_claimed_published(_h, _line):
+                            _stray_sealed.append(_loc)
+                else:
+                    _remote_durable.append(_loc)
         if _bad_active:
             fail(
                 "LOG.md records a clean hunt against commit(s) this "
@@ -4905,10 +5318,23 @@ if log_files:
                 f"and new marks are FAILed (T-1642)"
             )
         if not (_bad_active or _stray_active):
-            ok(
-                f"hunt skip marks resolve to real commits on the remote "
-                f"({len(_hunt_marks)} checked)"
-            )
+            if _pending_active:
+                ok(
+                    f"hunt skip marks locally verified clean, publication pending "
+                    f"(mode: no-publish; {len(_pending_active)} local-only "
+                    f"pre-publication, {len(_remote_durable)} published/remote-durable; "
+                    f"remote durability still required once publication is claimed)"
+                )
+            elif _has_remote:
+                ok(
+                    f"hunt skip marks resolve to real commits on the remote "
+                    f"({len(_hunt_marks)} checked; published/remote-durable)"
+                )
+            else:
+                ok(
+                    f"hunt skip marks locally verified clean "
+                    f"({len(_hunt_marks)} checked; no remote configured)"
+                )
 
     # RFC § 2.4 requires every goal counter bump to leave `DEC: goal_waves N->M`
     # (or goal_tickets), because § 1.5 Recovery rebuilds the counters by
@@ -8444,6 +8870,7 @@ else:
     #      catches the next one at the commit that adds it. Adding a real
     #      root file means adding it here, which is one line and a decision.
     ROOT_ALLOWED = {
+        "AGENTS.md",
         ".gitattributes",
         ".gitignore",
         "BROCHURE_DED.md",
@@ -8515,8 +8942,9 @@ else:
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=15.0,
         )
-    except FileNotFoundError:
+    except (FileNotFoundError, subprocess.TimeoutExpired):
         # T-1322: `git` is ABSENT here, not "git present but not a clone". The
         # comment below already contemplates the gitless export layout, but the
         # call itself was unguarded: a missing executable raised out of the
@@ -9347,6 +9775,10 @@ else:
         ("extensions/**/*.md", "prescribed-WAIT category check"),
         ("guides/GUIDE_*.md", "guide WAIT-shape check"),
         ("GUIDE.md", "guide WAIT-shape check"),
+        (
+            "AGENTS.md",
+            "managed project-hygiene marker pair, workspace contract and launcher instructions checked by tools/test_project_hygiene.py",
+        ),
         ("tests/scenarios/*/README.md", "required-field-count check + expect/reason parsing"),
         (
             "tests/fixtures/protocol-diagnosis/[ab].md",
@@ -9391,6 +9823,10 @@ else:
         ("BROCHURE_EN.md", "non-normative presentation brochure"),
         ("BROCHURE_RU.md", "non-normative presentation brochure"),
         ("BROCHURE_ET.md", "non-normative presentation brochure"),
+        (
+            "_work/probes/run-*/evidence.md",
+            "registered probe-run evidence summaries; not protocol documents",
+        ),
         ("BROCHURE_JA.md", "non-normative presentation brochure"),
         ("KNOWLEDGE/HABITS-browser-hang.md", "cross-agent habit note, not a rule source"),
         (
@@ -9466,20 +9902,65 @@ else:
             "WorkBuddy AI internal working memory (agent/project notes, generated); tooling state, not a shipped SAIPEN document",
         ),
           ("impl1.md", "large roadmap handoff artifact, not normative; gitignored, lifecycle ends with deletion after full execution"),
+        (
+            "_work/probes/run-*/consumer-*/.saipen/*.md",
+            "temporary consumer homes minted by live probes to exercise a "
+            "machine-home standing-policy registration (T-2280 A10 residue): "
+            "their evidential read happened live during verification, and they "
+            "are probe fixtures, not a shipped rule source",
+        ),
       ]
     if IS_SAIPEN_HOME:
         import fnmatch
 
         home = Path(".")
-        surface = sorted(
-            q.as_posix()
-            for q in home.rglob("*.md")
-            if (
-                not q.as_posix().startswith(".saipen/")
-                or q.as_posix().startswith(".saipen/KNOWLEDGE/")
-            )
-            and ".git/" not in q.as_posix()
-        )
+        # Same set the rglob built, but the walk PRUNES the two subtrees whose
+        # every file the predicate rejects: `.git` and `.saipen/<anything but
+        # KNOWLEDGE>`. On a real memory tree that is most of the filesystem,
+        # and the predicate below stays the authority for what is included.
+        surface = []
+        for _dirpath, _dirnames, _filenames in os.walk(home):
+            _rel = os.path.relpath(_dirpath, home).replace(os.sep, "/")
+            if _rel == ".":
+                _rel = ""
+            _dirnames[:] = [name for name in _dirnames if name != ".git"]
+            # T-2275 / SAIHANDOFF VII §9 + SRC-471:R011: a REGISTERED
+            # disposable run under the workspace root (`_work/<class>/run-<id>`
+            # whose RUN.json is the ownership contract) is owned temporary
+            # work, never a shipped document: its .saipen fixture homes and
+            # probe notes are the exact class T-2281 exempted one path-pattern
+            # at a time. Ownership is the marker CONTRACT -- project identity,
+            # run id, class and placement (project_hygiene.registered_run) --
+            # never a bare RUN.json filename. A scratch directory in _work whose
+            # marker is missing, foreign or unreadable is not registered, so it
+            # still surfaces and must still be accounted for: pruned is
+            # provenance-backed, never "everything under _work".
+            if _rel.startswith("_work/"):
+                from saipen_engine.project_hygiene import registered_run
+
+                _dirnames[:] = [
+                    name
+                    for name in _dirnames
+                    if registered_run(Path(_dirpath) / name, home) is None
+                ]
+            if _rel == ".saipen":
+                _dirnames[:] = [name for name in _dirnames if name == "KNOWLEDGE"]
+            elif _rel.startswith(".saipen/") and not (
+                _rel == ".saipen/KNOWLEDGE"
+                or _rel.startswith(".saipen/KNOWLEDGE/")
+            ):
+                _dirnames[:] = []
+                continue
+            for _name in _filenames:
+                if not _name.endswith(".md"):
+                    continue
+                _path = f"{_rel}/{_name}" if _rel else _name
+                if (
+                    not _path.startswith(".saipen/")
+                    or _path.startswith(".saipen/KNOWLEDGE/")
+                ) and ".git/" not in _path:
+                    surface.append(_path)
+        surface.sort()
         patterns = [g for g, _ in COVERED] + [g for g, _ in EXEMPT]
         unclassified = [d for d in surface if not any(fnmatch.fnmatch(d, g) for g in patterns)]
         if unclassified:
@@ -9678,10 +10159,35 @@ else:
         _tag_list = set()
         _tag_problem = None
         try:
+            _git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+            _cwd_path = Path.cwd()
             _r = subprocess.run(
-                ["git", "tag", "-l", "v*"], capture_output=True, text=True,
-                    encoding="utf-8", check=False
+                ["git", "tag", "-l", "v*"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15.0,
+                check=False,
+                env=_git_env,
             )
+            if _r.returncode != 0 and "dubious ownership" in (_r.stderr or "").lower():
+                try:
+                    from saipen_engine.paths import _remember_safe_directory, _scoped_safe_directory
+
+                    _safe = _scoped_safe_directory(_cwd_path)
+                except Exception:
+                    _safe = None
+                if _safe:
+                    _remember_safe_directory(_cwd_path, _safe)
+                    _r = subprocess.run(
+                        ["git", "-c", f"safe.directory={_safe}", "tag", "-l", "v*"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        timeout=15.0,
+                        check=False,
+                        env=_git_env,
+                    )
             if _r.returncode == 0:
                 _tag_list = {
                     ln.strip()[1:] for ln in _r.stdout.splitlines() if ln.strip().startswith("v")
@@ -9892,6 +10398,7 @@ else:
                     ["git", "for-each-ref", "refs/remotes", "--format=%(refname)"],
                     capture_output=True,
                     text=True, encoding="utf-8",
+                    timeout=15.0,
                     check=False,
                 )
                 if _rb.returncode == 0:
@@ -9922,6 +10429,7 @@ else:
                         ],
                         capture_output=True,
                         text=True, encoding="utf-8",
+                        timeout=30.0,
                         check=False,
                     )
                     if _tp.returncode == 0:
@@ -9963,6 +10471,7 @@ else:
                         ["git", "rev-list", "--remotes"],
                         capture_output=True,
                         text=True, encoding="utf-8",
+                        timeout=30.0,
                         check=False,
                     )
                     if _rl.returncode == 0:
@@ -9987,12 +10496,17 @@ else:
                     # partially read.
                     for _tag in sorted(_tag_list):
                         _full = "v" + _tag
-                        _rc = subprocess.run(
-                            ["git", "rev-parse", f"{_full}^{{commit}}"],
-                            capture_output=True,
-                            text=True, encoding="utf-8",
-                            check=False,
-                        )
+                        try:
+                            _rc = subprocess.run(
+                                ["git", "rev-parse", f"{_full}^{{commit}}"],
+                                capture_output=True,
+                                text=True, encoding="utf-8",
+                                timeout=15.0,
+                                check=False,
+                            )
+                        except (OSError, subprocess.SubprocessError):
+                            _tag_unreadable += 1
+                            continue
                         if _rc.returncode != 0:
                             _tag_unreadable += 1
                             continue
@@ -10000,11 +10514,15 @@ else:
                         _sha = _rc.stdout.strip()
                         _on_branch = False
                         for _br in _remote_branches:
-                            _mb = subprocess.run(
-                                ["git", "merge-base", "--is-ancestor", _sha, _br],
-                                capture_output=True,
-                                check=False,
-                            )
+                            try:
+                                _mb = subprocess.run(
+                                    ["git", "merge-base", "--is-ancestor", _sha, _br],
+                                    capture_output=True,
+                                    timeout=15.0,
+                                    check=False,
+                                )
+                            except (OSError, subprocess.SubprocessError):
+                                continue
                             if _mb.returncode == 0:
                                 _on_branch = True
                                 break
@@ -10035,7 +10553,7 @@ else:
             _remote_names = []
             try:
                 _rn = subprocess.run(["git", "remote"], capture_output=True, text=True,
-                    encoding="utf-8", check=False)
+                    encoding="utf-8", timeout=15.0, check=False)
                 if _rn.returncode == 0:
                     _remote_names = [ln.strip() for ln in _rn.stdout.splitlines() if ln.strip()]
             except (OSError, subprocess.SubprocessError):
@@ -10046,6 +10564,7 @@ else:
                         ["git", "ls-remote", "--tags", _remote_names[0]],
                         capture_output=True,
                         text=True, encoding="utf-8",
+                        timeout=15.0,
                         check=False,
                     )
                 except (OSError, subprocess.SubprocessError):
@@ -10072,6 +10591,7 @@ else:
                             ["git", "ls-remote", "--heads", _remote_names[0]],
                             capture_output=True,
                             text=True, encoding="utf-8",
+                            timeout=15.0,
                             check=False,
                         )
                         if _lh.returncode == 0:
@@ -10084,12 +10604,16 @@ else:
                         _live_heads = []
                     _orphan_tags = []
                     for _tag in _candidates:
-                        _rc = subprocess.run(
-                            ["git", "rev-parse", f"{_tag}^{{commit}}"],
-                            capture_output=True,
-                            text=True, encoding="utf-8",
-                            check=False,
-                        )
+                        try:
+                            _rc = subprocess.run(
+                                ["git", "rev-parse", f"{_tag}^{{commit}}"],
+                                capture_output=True,
+                                text=True, encoding="utf-8",
+                                timeout=15.0,
+                                check=False,
+                            )
+                        except (OSError, subprocess.SubprocessError):
+                            continue
                         if _rc.returncode != 0:
                             continue
                         _sha = _rc.stdout.strip()
@@ -10097,11 +10621,15 @@ else:
                             continue
                         _landed = False
                         for _head in _live_heads:
-                            _mb = subprocess.run(
-                                ["git", "merge-base", "--is-ancestor", _sha, _head],
-                                capture_output=True,
-                                check=False,
-                            )
+                            try:
+                                _mb = subprocess.run(
+                                    ["git", "merge-base", "--is-ancestor", _sha, _head],
+                                    capture_output=True,
+                                    timeout=15.0,
+                                    check=False,
+                                )
+                            except (OSError, subprocess.SubprocessError):
+                                continue
                             if _mb.returncode == 0:
                                 _landed = True
                                 break
@@ -10647,7 +11175,17 @@ else:
 
     if _contract_docs["BOOT.md"].is_file():
         _bt = _contract_docs["BOOT.md"].read_text(encoding="utf-8-sig")
-        if "Read STYLE.md and EXECUTION.md before any chat" not in _bt:
+        # T-2310: the before-output contract may travel as the compiled
+        # `presentation` block beside the action instead of as two document
+        # reads. Either form must still resolve STYLE.md AND EXECUTION.md
+        # before the first output; only the transport changed.
+        _action_first = (
+            "Execute the returned action first" in _bt
+            and "presentation" in _bt
+            and "STYLE.md" in _bt
+            and "EXECUTION.md" in _bt
+        )
+        if "Read STYLE.md and EXECUTION.md before any chat" not in _bt and not _action_first:
             warn("cross-doc-drift",
                 "cross-doc drift [chat-voice] -- BOOT.md no longer mandates "
                 "STYLE.md (caveman-дед) before output. It governs every response "
@@ -10692,9 +11230,14 @@ else:
         # "the file in the same folder as this BOOT.md" needs nothing.
         _fp_start = _btn.find("## Cold route")
         _fp_end = _btn.find("## Routing failures")
-        _thin_boot = ("Read STYLE.md and EXECUTION.md before any chat" in _bt
-                      and "## Execute" in _bt
-                      and "1. Read STYLE.md and EXECUTION.md" in _bt)
+        _thin_boot = (
+            (
+                "Read STYLE.md and EXECUTION.md before any chat" in _bt
+                and "## Execute" in _bt
+                and "1. Read STYLE.md and EXECUTION.md" in _bt
+            )
+            or _action_first
+        )
         if not _thin_boot and (_fp_start == -1 or _fp_end == -1 or _fp_end <= _fp_start):
             warn("cross-doc-drift",
                 "cross-doc drift [chat-voice] -- BOOT.md lost its "
@@ -10724,12 +11267,16 @@ else:
                     "instead of passing vacuously (T-405)"
                 )
                 drift_ok = False
-            elif "STYLE.md" not in _fp_region or "before any chat" not in _fp_region:
+            elif "STYLE.md" not in _fp_region or not (
+                "before any chat" in _fp_region
+                or "first chat text" in _fp_region
+                or "first-output contract" in _fp_region
+            ):
                 warn("cross-doc-drift",
                     "cross-doc drift [chat-voice] -- BOOT.md's numbered fast "
-                    "path no longer orders reading STYLE.md before any "
-                    "output; a cold agent that walks the numbered steps and "
-                    "stops never opens the file (T-405)"
+                    "path no longer resolves STYLE.md before any output; a "
+                    "cold agent that walks the numbered steps and stops never "
+                    "opens the file (T-405/T-2310)"
                 )
                 drift_ok = False
             elif "EXECUTION.md" not in _fp_region:
@@ -11922,29 +12469,38 @@ except Exception as _xpatch_survival_exc:
 # ------------------------------------------------------------------- summary
 
 warn_total = sum(len(msgs) for msgs in warnings.values())
-_warn_detail_limit = (
-    None if os.environ.get("SAIPEN_VALIDATE_ALL_WARNINGS") == "1" else 2
-)
-for category, msgs in warnings.items():
-    for msg in msgs if _warn_detail_limit is None else msgs[:_warn_detail_limit]:
-        # The category is printed, not just carried. It used to appear only in
-        # the "... and N more" roll-up, so every individual warning was
-        # anonymous -- and matching on the invisible key is a trap
-        # KNOWLEDGE/traps.md has recorded since the warn-coverage audit scored
-        # 8 of 8 categories unreachable. It was recorded and then walked into
-        # five more times, including twice while writing checks in this
-        # session. A trap that keeps being hit after being written down is not
-        # a discipline problem; it is a missing affordance. Now the key is on
-        # screen, so grepping for it works and the trap has nothing to catch.
-        print(color("33", f"WARN [{category}]: {msg}"))
-    if _warn_detail_limit is not None and len(msgs) > _warn_detail_limit:
-        print(
-            color(
-                "33",
-                f"WARN [{category}]: ... and "
-                f"{len(msgs) - _warn_detail_limit} more like the above",
+_all_warnings = os.environ.get("SAIPEN_VALIDATE_ALL_WARNINGS") == "1"
+_rendered_summary = False
+try:
+    from saipen_engine.findings import (
+        format_validation_summary as _format_validation_summary,
+        partition_warnings as _partition_warnings,
+    )
+
+    for _ansi, _line in _format_validation_summary(
+        failures,
+        warnings,
+        strict=STRICT,
+        all_warnings=_all_warnings,
+    ):
+        print(color(_ansi, _line))
+    _rendered_summary = True
+except Exception:
+    _partition_warnings = None
+
+if not _rendered_summary:
+    _warn_detail_limit = None if _all_warnings else 2
+    for category, msgs in warnings.items():
+        for msg in msgs if _warn_detail_limit is None else msgs[:_warn_detail_limit]:
+            print(color("33", f"WARN [{category}]: {msg}"))
+        if _warn_detail_limit is not None and len(msgs) > _warn_detail_limit:
+            print(
+                color(
+                    "33",
+                    f"WARN [{category}]: ... and "
+                    f"{len(msgs) - _warn_detail_limit} more like the above",
+                )
             )
-        )
 
 if STRICT:
     for msgs in warnings.values():
@@ -11966,12 +12522,18 @@ try:
         for category, msgs in warnings.items()
         for msg in msgs
     ]
+    _actionable_w, _historical_w = _findings_mod.partition_warnings(warnings)
     _doc = {
         "schema_version": _findings_mod.RULESET_VERSION,
         "ruleset_fingerprint": _findings_mod.ruleset_fingerprint(),
         "gate": GATE,
         "problems": _problems,
         "warnings": _warnings,
+        "warnings_by_category": {cat: len(msgs) for cat, msgs in sorted(warnings.items())},
+        "warning_groups": {
+            "actionable": {cat: len(msgs) for cat, msgs in sorted(_actionable_w.items())},
+            "historical_advisory": {cat: len(msgs) for cat, msgs in sorted(_historical_w.items())},
+        },
     }
     _conformance_findings = {
         "status": "complete",

@@ -1573,29 +1573,40 @@ def consume_layer(root: Path | str, rel: str, agent: str, *, dry_run: bool = Fal
             "targets": [t["path"] for t in targets],
         }
     from . import fast_check
-    from .lock import project_writer_lock
+    from .lock import NOT_WRITABLE, project_writer_lock, writer_busy_payload
 
-    with project_writer_lock(root):
-        committed = run_mutation(
-            root,
-            op_id,
-            "audit_inbox.consume",
-            agent,
-            _project_identity(root),
-            semantic_payload_hash(
-                {
-                    "operation": "audit_inbox.consume",
-                    "path": rel,
-                    "file_sha256": record.get("file_sha256"),
-                    "receipt": gate["receipt"],
-                    "work": gate.get("linked_work"),
-                }
-            ),
-            targets,
-            preconditions=preconditions,
-            verify=fast_check.validate_project,
-            verification_policy="core_fast",
-        )
+    try:
+        with project_writer_lock(root):
+            committed = run_mutation(
+                root,
+                op_id,
+                "audit_inbox.consume",
+                agent,
+                _project_identity(root),
+                semantic_payload_hash(
+                    {
+                        "operation": "audit_inbox.consume",
+                        "path": rel,
+                        "file_sha256": record.get("file_sha256"),
+                        "receipt": gate["receipt"],
+                        "work": gate.get("linked_work"),
+                    }
+                ),
+                targets,
+                preconditions=preconditions,
+                verify=fast_check.validate_project,
+                verification_policy="core_fast",
+            )
+    except PermissionError as exc:
+        if "WRITER_BUSY" in str(exc):
+            return writer_busy_payload(exc)
+        if str(exc).startswith(NOT_WRITABLE):
+            return {
+                "ok": False,
+                "code": "CAPABILITY_READ_ONLY",
+                "detail": str(exc).split(": ", 1)[1],
+            }
+        raise
     if not committed.get("ok"):
         return {
             "ok": False,

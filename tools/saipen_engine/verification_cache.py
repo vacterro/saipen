@@ -129,7 +129,23 @@ def _tool_identity(name: str, path: str | None, memo: dict) -> dict | None:
     if not path:
         return None
     resolved = Path(path).resolve()
-    value = file_identity(resolved)
+    try:
+        value = file_identity(resolved)
+    except OSError as exc:
+        # T-2256: a Windows App Execution Alias is a PATH name, not a file --
+        # the Microsoft Store `pwsh` answers open() with Errno 22 (EINVAL) --
+        # and one unopenable tool aborted the WHOLE capture, so focused
+        # evidence and the SHIP identity check failed with "this verification
+        # environment cannot be captured". Identity answers "same environment?",
+        # not "is the tool good": the same entry and the same failure are a
+        # deterministic identity, a PATH change to a readable tool produces a
+        # different one, and the marker names the candidate.
+        value = {
+            "path": str(resolved),
+            "exists": True,
+            "unreadable": type(exc).__name__,
+            "errno": exc.errno,
+        }
     # An unrelated package.json in a user-home ancestor is not this executable's
     # runtime. Never turn an identity probe into a walk over the whole profile.
     package = next(
@@ -156,18 +172,31 @@ def _tool_identity(name: str, path: str | None, memo: dict) -> dict | None:
 #: not because its tree changed, but because the question changed. Naming the
 #: rule makes that difference legible instead of surfacing as the generic
 #: "missing or incompatible verification environment identity".
-IDENTITY_RULE = "canonical-child-2"
+#: canonical-child-3 = canonical-child-2 plus the host-instrumentation
+#: exclusions (per-call tracing prefix, per-session UUID): the digest no
+#: longer names HOW the harness started the process.
+#: canonical-child-4 = canonical-child-3 plus the host-APPLICATION exclusions
+#: (RE-1: ZAICODE parity/process/CUA carriers, unrelated app residue
+#: namespaces, and the launcher-shape `PATHEXT`/`PSMODULEPATH`): the digest no
+#: longer names WHICH application instance launched the agent or WHICH shell
+#: spelled its command. Older records honestly refuse with the rule sentence
+#: and ask for a fresh run, instead of surfacing as a phantom "host
+#: environment changed".
+IDENTITY_RULE = "canonical-child-4"
 
 
-def capture(root: Path, configuration: dict) -> dict:
-    """Observed compatibility, with no raw inherited environment values stored.
+def host_surface_paths(env: dict | None = None) -> list[Path]:
+    """The installed hook artifacts and host configs a verification reads.
 
-    Live external service/host acceptance remains at its owning fresh gate; a
-    generic unit result does not authorize that separate acceptance.
+    ONE list, shared by the full identity (:func:`capture`), which decides
+    environment compatibility, and the T-2243 generation lease, which decides
+    whether the installed surface moved during a run. A second hand-written
+    list would let those two questions disagree.
     """
-    from .test_runner import TestFamily, family_environment, identity_environment
+    if env is None:
+        from .test_runner import TestFamily, family_environment
 
-    env = family_environment(TestFamily("identity", (sys.executable,), 1))
+        env = family_environment(TestFamily("identity", (sys.executable,), 1))
     home = Path.home()
     codex_home = Path(env.get("CODEX_HOME") or home / ".codex")
     config_paths = [
@@ -187,6 +216,22 @@ def capture(root: Path, configuration: dict) -> dict:
                 Path(env["APPDATA"]) / "opencode/plugins/saipen-guard.js",
             ]
         )
+    for variable in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+        if env.get(variable):
+            config_paths.append(Path(env[variable]))
+    return config_paths
+
+
+def capture(root: Path, configuration: dict) -> dict:
+    """Observed compatibility, with no raw inherited environment values stored.
+
+    Live external service/host acceptance remains at its owning fresh gate; a
+    generic unit result does not authorize that separate acceptance.
+    """
+    from .test_runner import TestFamily, family_environment, identity_environment
+
+    env = family_environment(TestFamily("identity", (sys.executable,), 1))
+    config_paths = host_surface_paths(env)
     interpreter = Path(sys.executable)
     runtime = [interpreter]
     if os.name == "nt":
@@ -199,9 +244,6 @@ def capture(root: Path, configuration: dict) -> dict:
     if not isinstance(names, (list, tuple)) or any(not isinstance(name, str) for name in names):
         raise ValueError("verification environment tool scope must be a declared list")
     tools = {name: shutil.which(name, path=env.get("PATH")) for name in names}
-    for variable in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
-        if env.get(variable):
-            config_paths.append(Path(env[variable]))
     memo = {}
     return {
         "schema": 1,
@@ -533,7 +575,15 @@ def _observe(root: Path, path: Path, payload: dict):
         _write(root, path, payload)
 
 
-def _load_written(root: Path, reference: object, identity: dict) -> dict | None:
+def _load_written(
+    root: Path, reference: object, identity: dict, *, allow_infrastructure: bool = False
+) -> dict | None:
+    """Validate one written receipt against the requested immutable identity.
+
+    ``allow_infrastructure`` is for the LEADER's own publication only (T-2243):
+    an INV-INFRA record is a real execution receipt, but it is never a joinable
+    or reusable result, so every reuse/join path keeps the default False.
+    """
     if not isinstance(reference, dict):
         return None
     try:
@@ -546,11 +596,14 @@ def _load_written(root: Path, reference: object, identity: dict) -> dict | None:
         record = json.loads(raw)
         if not isinstance(record, dict):
             return None
+        verdicts = {"PASS", "FAIL"}
+        if allow_infrastructure:
+            verdicts.add("INFRA_INVALIDATED")
         if (
             record.get("fingerprint") != identity.get("fingerprint")
             or record.get("verification_identity") != identity.get("verification_identity")
             or record.get("family") != identity.get("family")
-            or record.get("verdict") not in {"PASS", "FAIL"}
+            or record.get("verdict") not in verdicts
         ):
             return None
         if record.get("verdict") == "PASS" and (
@@ -592,10 +645,20 @@ class Flight:
         self.joined = False
 
     def publish(self, written: dict):
-        valid = _load_written(self.root, written, self.identity)
+        valid = _load_written(self.root, written, self.identity, allow_infrastructure=True)
         if valid is None:
             raise ValueError("verification result does not match its requested immutable identity")
-        if not compatible(self.root, self.identity.get("verification_identity")):
+        if (
+            valid["record"].get("verdict") == "INFRA_INVALIDATED"
+            and isinstance(valid["record"].get("infrastructure"), dict)
+        ):
+            # T-2243: the installed generation moved during the run, so the
+            # environment that `compatible` would recompute is NOT the one the
+            # run was started against -- that mismatch is the typed finding,
+            # not a reason to discard the receipt. The record stays non-PASS
+            # and every reuse/join path refuses it.
+            pass
+        elif not compatible(self.root, self.identity.get("verification_identity")):
             raise ValueError("verification environment changed during execution")
         self.state.update(
             status="COMPLETE",
@@ -606,51 +669,276 @@ class Flight:
         self.written = valid
 
 
+def _current_account() -> str:
+    """Stable local OS account label for cross-account flight diagnostics."""
+    if os.name == "nt":
+        user = (os.environ.get("USERNAME") or "").strip().lower()
+        domain = (os.environ.get("USERDOMAIN") or "").strip().lower()
+        if user:
+            return f"{domain}\\{user}" if domain else user
+        return ""
+    try:
+        return f"uid:{os.getuid()}"
+    except AttributeError:
+        return (os.environ.get("USER") or "").strip().lower()
+
+
+def _is_timestamp(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _flight_start_s(state: dict) -> float | None:
+    started_ns = state.get("started_ns")
+    if _is_timestamp(started_ns) and started_ns > 0:
+        return float(started_ns) / 1_000_000_000.0
+    return None
+
+
+def _pid_identity_state(
+    pid: object,
+    expected_created: object,
+    *,
+    flight_start: float | None,
+    pid_alive_fn,
+    process_created_fn,
+) -> str:
+    """Classify one recorded PID against its creation time and flight start.
+
+    Never sends signals or terminates any process. Distinguishes a proven live
+    owned process (`ALIVE_MATCHED`) from a dead process (`DEAD`), a proven
+    reused PID (`REUSED`), an un-timestamped live PID (`UNPROVEN`), and a live
+    PID whose creation time the OS refused to expose (`INACCESSIBLE`, e.g.,
+    Windows ERROR_ACCESS_DENIED on a reused SYSTEM/foreign service PID).
+    """
+    if type(pid) is not int or pid <= 0:
+        return "DEAD"
+    if not pid_alive_fn(pid):
+        return "DEAD"
+    observed = process_created_fn(pid)
+    if _is_timestamp(observed):
+        if _is_timestamp(expected_created):
+            if abs(float(expected_created) - float(observed)) < 2.0:
+                return "ALIVE_MATCHED"
+            return "REUSED"
+        if flight_start is not None and float(observed) < flight_start - 2.0:
+            return "REUSED"
+        return "UNPROVEN"
+    # Process may have exited between pid_alive() and _process_created().
+    if not pid_alive_fn(pid):
+        return "DEAD"
+    return "INACCESSIBLE"
+
+
+def _owner_identity_state(
+    state: dict,
+    owner: dict | None,
+    *,
+    pid_alive_fn,
+    process_created_fn,
+) -> str:
+    """Classify the flight creator/owner process (never kills anything)."""
+    owner_pid = (
+        owner.get("pid")
+        if isinstance(owner, dict) and type(owner.get("pid")) is int
+        else state.get("pid")
+    )
+    owner_created = (
+        owner.get("pid_created")
+        if isinstance(owner, dict) and owner.get("pid_created") is not None
+        else state.get("pid_created")
+    )
+    return _pid_identity_state(
+        owner_pid,
+        owner_created,
+        flight_start=None,
+        pid_alive_fn=pid_alive_fn,
+        process_created_fn=process_created_fn,
+    )
+
+
 def register_sandbox(path: Path):
     """Attach existing owner-stamped sandboxes to an execution's recovery record."""
     current = _ACTIVE.get()
     if current is None:
         return
-    current.state.setdefault("sandboxes", []).append(str(path.resolve()))
+    resolved = path.resolve()
+    current.state.setdefault("sandboxes", []).append(str(resolved))
+    current.state.setdefault("temp_root", str(resolved.parent))
     from .core_unit import SANDBOX_OWNER
 
-    stamp_path = path / SANDBOX_OWNER
+    stamp_path = resolved / SANDBOX_OWNER
     stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
     stamp["verification_flight"] = current.state["execution"]
+    if current.state.get("pid_created") is not None:
+        stamp.setdefault("pid_created", current.state["pid_created"])
+    if current.state.get("account"):
+        stamp.setdefault("account", current.state["account"])
     stamp_path.write_text(json.dumps(stamp), encoding="utf-8")
     _write(current.root, current.path, current.state)
 
 
+def _is_cross_account_flight(state: dict, owner: dict | None) -> bool:
+    flight_account = (
+        (owner.get("account") if isinstance(owner, dict) else None)
+        or state.get("account")
+        or ""
+    )
+    current_account = _current_account()
+    return bool(flight_account and current_account and flight_account != current_account)
+
+
 def _readers_alive(state: dict) -> bool:
+    """Whether an interrupted verification flight still has a proven live reader.
+
+    T-2177: PID existence alone is not ownership. On Windows, a dead reader PID
+    reused by a SYSTEM/foreign service makes `pid_alive()` answer True
+    (ERROR_ACCESS_DENIED) while `_process_created()` returns None. Failing open
+    on `observed is None` locked fresh verifications forever. Equally, another
+    OS account on the same host can run with a different TEMP root; recovery
+    accepts a non-symlink `saipen-core-unit-*` sandbox in another temp root
+    ONLY when its `owner.json` (or recorded flight `temp_root`) proves binding
+    to the exact project and execution flight, and never deletes or kills
+    foreign resources.
+    """
     from .core_unit import SANDBOX_OWNER, pid_alive
     from .inflight import _process_created
 
     temp = Path(tempfile.gettempdir()).resolve()
+    flight_start = _flight_start_s(state)
+    recorded_temp_raw = state.get("temp_root")
+    recorded_temp: Path | None = None
+    if isinstance(recorded_temp_raw, str) and recorded_temp_raw.strip():
+        with contextlib.suppress(OSError, ValueError):
+            recorded_temp = Path(recorded_temp_raw).resolve()
+
     for raw in state.get("sandboxes") or []:
-        path = Path(raw).resolve()
-        if path.parent != temp or not path.name.startswith("saipen-core-unit-"):
+        if not isinstance(raw, str) or not raw.strip():
             raise ValueError(
                 "verification recovery names a sandbox outside its owned temp namespace"
             )
-        try:
-            owner = json.loads((path / SANDBOX_OWNER).read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError):
-            raise ValueError("verification recovery sandbox ownership is unreadable") from None
-        if owner.get("verification_flight") != state.get("execution"):
-            raise ValueError("verification recovery sandbox has a different execution owner")
+        raw_path = Path(raw)
+        if not raw_path.name.startswith("saipen-core-unit-") or raw_path.is_symlink():
+            raise ValueError(
+                "verification recovery names a sandbox outside its owned temp namespace"
+            )
+        path = raw_path.resolve()
+        if not path.name.startswith("saipen-core-unit-") or path.is_symlink():
+            raise ValueError(
+                "verification recovery names a sandbox outside its owned temp namespace"
+            )
+        same_temp = path.parent == temp
+        cross_temp_recorded = recorded_temp is not None and path.parent == recorded_temp
+        stamp_path = path / SANDBOX_OWNER
+        if stamp_path.is_symlink():
+            raise ValueError("verification recovery sandbox ownership is unreadable")
+        if not same_temp:
+            # Cross-account TEMP recovery (Campaign XXIII §7): only a genuine
+            # `saipen-core-unit-*` sandbox bound to THIS project and execution
+            # flight (or its recorded temp_root) is admitted for read-only
+            # liveness inspection. Arbitrary outside paths stay refused.
+            #
+            # T-2202: When TEMP migrates (e.g. C:\Temp -> V:\_TEMP_) after a
+            # legacy flight that did not record `temp_root`, a recorded
+            # `saipen-core-unit-*` sandbox directory that no longer exists on
+            # disk cannot host a live reader; admit recovery ONLY when the
+            # recorded flight owner PID is valid and proven DEAD or REUSED.
+            try:
+                owner = json.loads(stamp_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                if cross_temp_recorded:
+                    continue
+                if not raw_path.exists() and not path.exists():
+                    owner_pid = state.get("pid")
+                    if type(owner_pid) is int and owner_pid > 0:
+                        owner_state = _owner_identity_state(
+                            state,
+                            None,
+                            pid_alive_fn=pid_alive,
+                            process_created_fn=_process_created,
+                        )
+                        if owner_state in {"DEAD", "REUSED"}:
+                            continue
+                raise ValueError(
+                    "verification recovery names a sandbox outside its owned temp namespace"
+                ) from None
+            except PermissionError:
+                owner_state = _owner_identity_state(
+                    state, None, pid_alive_fn=pid_alive, process_created_fn=_process_created
+                )
+                if cross_temp_recorded and owner_state in {"DEAD", "REUSED"}:
+                    continue
+                raise ValueError(
+                    "verification recovery sandbox ownership is unreadable across accounts"
+                ) from None
+            except (OSError, ValueError):
+                raise ValueError("verification recovery sandbox ownership is unreadable") from None
+            if (
+                not isinstance(owner, dict)
+                or owner.get("verification_flight") != state.get("execution")
+                or owner.get("project") != state.get("project")
+            ):
+                raise ValueError(
+                    "verification recovery names a sandbox outside its owned temp namespace"
+                )
+        else:
+            try:
+                owner = json.loads(stamp_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                raise ValueError("verification recovery sandbox ownership is unreadable") from None
+            if not isinstance(owner, dict) or owner.get("verification_flight") != state.get(
+                "execution"
+            ):
+                raise ValueError("verification recovery sandbox has a different execution owner")
+
         pid = owner.get("reader")
-        if os.name != "nt" and owner.get("spawn_phase") == "STARTING" and pid is None:
-            if owner.get("spawn_guard") == "posix-pipe-v1":
-                continue  # The bootstrap cannot release a verifier before PID registration.
-            raise ValueError("interrupted spawn has no bound reader; platform recovery required")
-        if type(pid) is int and pid_alive(pid):
-            created = owner.get("reader_created")
-            observed = _process_created(pid)
-            if created is None or observed is None or abs(created - observed) < 2:
-                return True
-        elif type(pid) is int and os.name != "nt":
+        spawn_phase = owner.get("spawn_phase")
+        if pid is None:
+            if os.name != "nt" and spawn_phase == "STARTING":
+                if owner.get("spawn_guard") == "posix-pipe-v1":
+                    continue  # The bootstrap cannot release a verifier before PID registration.
+                raise ValueError("interrupted spawn has no bound reader; platform recovery required")
+            # COPYING or Windows Job-guarded STARTING with no bound reader PID.
+            continue
+
+        if type(pid) is not int:
+            continue
+
+        created = owner.get("reader_created")
+        reader_state = _pid_identity_state(
+            pid,
+            created,
+            flight_start=flight_start,
+            pid_alive_fn=pid_alive,
+            process_created_fn=_process_created,
+        )
+        if reader_state == "ALIVE_MATCHED":
+            return True
+        if reader_state == "REUSED":
+            # Proven different process (creation time mismatch): never check
+            # process group under the reused PID and never kill anything.
+            continue
+        if reader_state == "DEAD":
+            if os.name != "nt":
+                from .process_tree import ProcessTree
+
+                if ProcessTree.group_pids(pid):
+                    return True
+            continue
+
+        # `reader_state` is `INACCESSIBLE` (observed is None while pid_alive is
+        # True, e.g., Windows ERROR_ACCESS_DENIED on a reused SYSTEM service)
+        # or `UNPROVEN` (missing `reader_created` timestamp). Never fail open
+        # on `None` alone: require independent positive ownership proof.
+        owner_state = _owner_identity_state(
+            state, owner, pid_alive_fn=pid_alive, process_created_fn=_process_created
+        )
+        if owner_state == "ALIVE_MATCHED":
+            return True
+        if _is_cross_account_flight(state, owner) and owner_state not in {"DEAD", "REUSED"}:
+            return True
+        if os.name != "nt":
             from .process_tree import ProcessTree
 
             if ProcessTree.group_pids(pid):
@@ -710,10 +998,19 @@ def single_flight(
             replay = replay_supported(identity.get("verification_identity") or {})
             joined = (prior.get("finished_ns") or 0) >= (requested if replay else registered)
             if written is None:
-                raise ValueError(
-                    "shared verification result is stale, incomplete or digest-mismatched"
-                )
-            if replay and (joined or not fresh):
+                # Superseded stale flight (T-1604): the prior COMPLETE
+                # receipt no longer loads for THIS identity -- most often
+                # an INFRA_INVALIDATED record, which _load_written rejects
+                # by design on every reuse/join path. That is proof the
+                # machine moved during that run, not proof this request is
+                # invalid: fall through and re-execute instead of wedging
+                # every future verification of this identity (including
+                # --fresh, which previously could not bypass the raise).
+                # A digest-corrupt PASS/FAIL record still cannot be
+                # JOINED -- publish-time validation refuses it -- it just
+                # stops blocking replacement executions.
+                flight.state = {}
+            elif replay and (joined or not fresh):
                 flight.written, flight.reused, flight.joined = written, True, joined
         if (
             flight.written is None
@@ -721,11 +1018,16 @@ def single_flight(
             and not fresh
             and replay_supported(identity.get("verification_identity") or {})
         ):
+            from .inflight import _process_created
+
             flight.state = {
                 "schema": 1,
                 "project": str(root),
                 "identity": identity,
                 "pid": os.getpid(),
+                "pid_created": _process_created(os.getpid()),
+                "account": _current_account(),
+                "temp_root": str(Path(tempfile.gettempdir()).resolve()),
                 "execution": uuid.uuid4().hex,
                 "started_ns": time.time_ns(),
                 "sandboxes": [],
@@ -751,6 +1053,8 @@ def single_flight(
                 raise ValueError(
                     "interrupted verification still has a live owned reader; replacement refused"
                 )
+            from .inflight import _process_created
+
             flight.state = {
                 "schema": 1,
                 "project": str(root),
@@ -758,6 +1062,9 @@ def single_flight(
                 "status": "RUNNING",
                 "started_ns": time.time_ns(),
                 "pid": os.getpid(),
+                "pid_created": _process_created(os.getpid()),
+                "account": _current_account(),
+                "temp_root": str(Path(tempfile.gettempdir()).resolve()),
                 "execution": uuid.uuid4().hex,
                 "sandboxes": [],
             }

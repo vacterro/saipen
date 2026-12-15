@@ -262,6 +262,36 @@ class ReplenishmentRecovery(unittest.TestCase):
         self.assertEqual(rows(root)[ticket]["section"], "## BLOCKED")
         self.assertEqual((root / ".saipen/BOARD.md").read_bytes(), before_board)
 
+    def test_armed_project_budget_blocks_the_authority_only_restore(self):
+        """F04/T-2294: the recovery precondition reads THIS project's valve.
+
+        The historical 3/20 registry ceiling ships OFF. A recovery decision
+        that called `budget_exhausted(state)` without the project root could
+        never see a project's armed ceiling, so an authorized restore would
+        run straight through a checkpoint the operator set.
+        """
+        import re as _re
+        from saipen_engine import goal_authority, state as state_module
+
+        root, _goal, _candidate, _ticket, _receipt = self.fixture()
+        baseline = replenishment.replenish_from_goals(root, "fix", dry_run=True)
+        self.assertTrue(baseline.get("replenished"), baseline)
+        (root / ".saipen" / "policy.json").write_text(
+            json.dumps({"goal_budget": {"enforcement": "on", "tickets": 1, "waves": 1}}),
+            encoding="utf-8",
+        )
+        path = root / ".saipen" / "STATE.md"
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("goal_tickets:", text)
+        text = _re.sub(r"(?m)^goal_tickets:.*$", "goal_tickets: 20", text, count=1)
+        text = _re.sub(r"(?m)^goal_waves:.*$", "goal_waves: 1", text, count=1)
+        path.write_text(text, encoding="utf-8")
+        parsed, error = state_module.parse_state_or_error(text)
+        self.assertIsNone(error, parsed)
+        self.assertTrue(goal_authority.budget_exhausted(parsed, root), parsed)
+        refused = replenishment.replenish_from_goals(root, "fix", dry_run=True)
+        self.assertFalse(refused.get("replenished"), refused)
+
     def test_unchanged_interrupted_native_restore_recovers_once(self):
         root, _goal, _candidate, ticket, _receipt = self.fixture(native=True)
         plan = self.plan(root)

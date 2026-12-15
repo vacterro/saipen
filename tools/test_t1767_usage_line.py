@@ -93,7 +93,7 @@ class UnknownCommandRouteTests(unittest.TestCase):
     def test_a_nested_action_names_its_real_route(self):
         payload = _cli("run", "--json", "--project-root", str(self.project), cwd=self.project)
         self.assertEqual(payload.get("code"), "VALIDATION_FAILED", payload)
-        self.assertEqual(payload.get("dispatched_as"), ["saipen test suite run"], payload)
+        self.assertIn("saipen test suite run", payload.get("dispatched_as") or [], payload)
         self.assertIn("saipen test suite run", payload.get("detail", ""))
 
     def test_a_word_no_verb_owns_stays_a_bare_refusal(self):

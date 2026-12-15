@@ -21,12 +21,38 @@ import unittest
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+from saipen_engine import core_unit  # noqa: E402
+
 TARGET = TOOLS / "test_t2163_floor_timeout_remeasure.py"
 WALL_BUDGET_S = 90.0
 EXPECTED_TEST_COUNT = 9
 
 
+def _format_child_stderr(stderr: str, limit: int = 2000) -> str:
+    """Indent child unittest output so its ==== / FAIL: headers stay opaque to core_unit.parse_output."""
+    tail = (stderr or "")[-limit:]
+    if not tail:
+        return ""
+    return "\n".join(f"  | {line}" for line in tail.splitlines())
+
+
 class FloorTimeoutWallTests(unittest.TestCase):
+    def test_child_failure_diagnostic_cannot_forge_unittest_headers(self):
+        raw = (
+            "....F....\n"
+            + "=" * 70
+            + "\nFAIL: test_5 (__main__.FloorTimeoutRemeasureTests)\n"
+            + "-" * 70
+            + "\nAssertionError: synthetic\n"
+        )
+        self.assertEqual(core_unit.parse_output(raw)["headers"], 1)
+        formatted = _format_child_stderr(raw)
+        self.assertEqual(core_unit.parse_output(formatted)["headers"], 0)
+        self.assertIn("AssertionError: synthetic", formatted)
+
     def test_timeout_oracle_keeps_all_controls_inside_wall_budget(self):
         started = time.monotonic()
         result = subprocess.run(
@@ -38,7 +64,7 @@ class FloorTimeoutWallTests(unittest.TestCase):
             errors="replace",
         )
         wall = time.monotonic() - started
-        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertEqual(result.returncode, 0, _format_child_stderr(result.stderr))
         self.assertIn(f"Ran {EXPECTED_TEST_COUNT} tests", result.stderr)
         self.assertLess(
             wall,

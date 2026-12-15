@@ -1,0 +1,13 @@
+[package]
+name = "saipen-dep-check"
+version = "0.1.0"
+edition = "2021"
+description = "Cached dependency update decision for SAIPEN maintenance (T-2315)"
+license = "MIT"
+
+[features]
+# The deliberate inversion is compiled only for the parity negative control.
+wrong-port = []
+
+[dependencies]
+serde_json = "1"

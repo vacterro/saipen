@@ -342,6 +342,10 @@ function Sync-CliLauncherSurface([string]$dst) {
   }
 }
 
+$script:CheckedSourceTrees = @{}
+$script:CheckedSourceFiles = @{}
+$script:SourceGitHead = $null
+
 function Copy-Skill([string]$dst) {
   # MANIFEST.json owns every copied file/tree and replaced destination. Any
   # copy failure surfaces -- a claimed "copied" over a half-copy is exactly
@@ -393,13 +397,16 @@ function Copy-Skill([string]$dst) {
     foreach ($tree in $RuntimeManifest.copy_trees) {
       $source = Get-SourcePath ([string]$tree.src)
       $target = Join-Path $stage (Get-InstallRelativePath ([string]$tree.dst))
-      if (-not (Test-Path $source -PathType Container)) { throw "runtime manifest tree missing: $($tree.src)" }
-      if (((Get-Item -LiteralPath $source -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "runtime manifest tree is a reparse point: $($tree.src)"
+      if (-not $script:CheckedSourceTrees.ContainsKey($source)) {
+        if (-not (Test-Path $source -PathType Container)) { throw "runtime manifest tree missing: $($tree.src)" }
+        if (((Get-Item -LiteralPath $source -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+          throw "runtime manifest tree is a reparse point: $($tree.src)"
+        }
+        $reparse = Get-ChildItem -LiteralPath $source -Recurse -Force -ErrorAction Stop |
+          Where-Object { ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 }
+        if ($reparse) { throw "runtime manifest tree contains reparse point: $($reparse[0].FullName)" }
+        $script:CheckedSourceTrees[$source] = $true
       }
-      $reparse = Get-ChildItem -LiteralPath $source -Recurse -Force -ErrorAction Stop |
-        Where-Object { ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 }
-      if ($reparse) { throw "runtime manifest tree contains reparse point: $($reparse[0].FullName)" }
       New-Item -ItemType Directory -Force $target -ErrorAction Stop | Out-Null
       Get-ChildItem -LiteralPath $source -Force -ErrorAction Stop |
         Copy-Item -Destination $target -Recurse -Force -ErrorAction Stop
@@ -407,20 +414,27 @@ function Copy-Skill([string]$dst) {
     foreach ($entry in @($RuntimeManifest.files | Where-Object { $_.required -eq $true })) {
       $source = Get-SourcePath ([string]$entry.src)
       $target = Join-Path $stage (Get-InstallRelativePath ([string]$entry.src))
-      if (-not (Test-Path $source -PathType Leaf)) { throw "runtime manifest file missing: $($entry.src)" }
-      if (((Get-Item -LiteralPath $source -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "runtime manifest file is a reparse point: $($entry.src)"
+      if (-not $script:CheckedSourceFiles.ContainsKey($source)) {
+        if (-not (Test-Path $source -PathType Leaf)) { throw "runtime manifest file missing: $($entry.src)" }
+        if (((Get-Item -LiteralPath $source -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+          throw "runtime manifest file is a reparse point: $($entry.src)"
+        }
+        $script:CheckedSourceFiles[$source] = $true
       }
       $parent = Split-Path $target
       if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Force $parent -ErrorAction Stop | Out-Null }
       Copy-Item -LiteralPath $source -Destination $target -Force -ErrorAction Stop
     }
-    Get-ChildItem -LiteralPath $stage -Directory -Recurse -Force -ErrorAction Stop |
-      Where-Object Name -eq "__pycache__" |
-      Remove-Item -Recurse -Force -ErrorAction Stop
-    Get-ChildItem -LiteralPath $stage -File -Recurse -Force -ErrorAction Stop |
-      Where-Object Extension -in ".pyc", ".pyo" |
-      Remove-Item -Force -ErrorAction Stop
+    foreach ($pycacheDir in [System.IO.Directory]::EnumerateDirectories((Get-NativePath $stage), "__pycache__", [System.IO.SearchOption]::AllDirectories)) {
+      if (Test-Path -LiteralPath $pycacheDir) {
+        Remove-Item -LiteralPath $pycacheDir -Recurse -Force -ErrorAction Stop
+      }
+    }
+    foreach ($extPat in @("*.pyc", "*.pyo")) {
+      foreach ($pycFile in [System.IO.Directory]::EnumerateFiles((Get-NativePath $stage), $extPat, [System.IO.SearchOption]::AllDirectories)) {
+        Remove-Item -LiteralPath $pycFile -Force -ErrorAction Stop
+      }
+    }
     foreach ($entry in @($RuntimeManifest.files | Where-Object { $_.required -eq $true })) {
       $target = Join-Path $stage (Get-InstallRelativePath ([string]$entry.src))
       if (-not (Test-Path $target -PathType Leaf)) { throw "installed runtime file missing: $($entry.src)" }
@@ -516,7 +530,9 @@ function Copy-Hook($adapter) {
   try {
     if ((Has-Prop $adapter 'hook_installer') -and $adapter.hook_installer) {
       $installer = Get-SourcePath ([string]$adapter.hook_installer)
-      $result = & python $installer ([string]$adapter.id) --home $env:USERPROFILE 2>&1
+      $pythonBin = Get-PythonBin
+      if ([string]::IsNullOrWhiteSpace($pythonBin)) { throw "no Python runtime for hook installer" }
+      $result = & $pythonBin $installer ([string]$adapter.id) --home $env:USERPROFILE 2>&1
       if ($LASTEXITCODE -ne 0) { throw "native hook installer failed: $result" }
       return "guard hook and configuration installed; health unproven"
     }
@@ -642,11 +658,15 @@ function Write-RuntimeProvenance($adapter, [string]$skillDir) {
     if (Test-Path $versionFile -PathType Leaf) {
       $version = ([System.IO.File]::ReadAllText((Get-NativePath $versionFile))).Trim()
     }
-    $head = ""
-    try {
-      $headOut = & git -C $Root rev-parse HEAD 2>$null
-      if ($LASTEXITCODE -eq 0 -and $headOut) { $head = ([string]$headOut).Trim() }
-    } catch { $head = "" }
+    if ($null -eq $script:SourceGitHead) {
+      $head = ""
+      try {
+        $headOut = & git -C $Root rev-parse HEAD 2>$null
+        if ($LASTEXITCODE -eq 0 -and $headOut) { $head = ([string]$headOut).Trim() }
+      } catch { $head = "" }
+      $script:SourceGitHead = $head
+    }
+    $head = $script:SourceGitHead
     $expectedRoot = [System.IO.Path]::GetFullPath($Root)
     $sourceIdentity = Get-SourceRuntimeIdentity
     $expectedFp = [string]$sourceIdentity.runtime_fingerprint
@@ -802,6 +822,16 @@ foreach ($adapter in @($AdapterRegistry.adapters)) {
             }
           }
         }
+        # The plugin copy is not the hook surface. This branch `continue`s past
+        # the generic step, so the registry-declared hook
+        # (~/.gemini/hooks/antigravity-saipen-guard.py) was never written here:
+        # plugin skills read current while the guard artifact stayed at the
+        # previous generation and `saipen host doctor` read STALE_RUNTIME
+        # forever (reproduced 2026-11-28). inject.sh runs it at this point.
+        if ((Test-Path "$h\.gemini\config") -and (Has-Prop $install 'hook') -and $install.hook) {
+          [void]$report.Add(@("$label guard hook", (Copy-Hook $adapter)))
+          [void]$report.Add(@("$label legacy hook", (Remove-LegacyHook $adapter)))
+        }
       }
       default {
         [void]$report.Add(@($label, "unknown bespoke installer '$($install.bespoke)' - skip"))
@@ -815,6 +845,29 @@ foreach ($adapter in @($AdapterRegistry.adapters)) {
   # pwsh 7 during the T-1317 audit).
   $hostHome = Expand-Home ([string]$install.home)
   if ([string]::IsNullOrWhiteSpace($hostHome) -or -not (Test-Path $hostHome)) {
+    # Profile-level hooks (for example ZAICODE ~/.zcode/hooks/saipen-guard.py
+    # + ~/.zcode/cli/config.json) live in the operator profile even when an
+    # isolated $ZAICODE_HOME variable is unset (such as inside saipen-inject).
+    # Keep already-installed profile hooks converged without creating the
+    # absent isolated home.
+    $profileHookPresent = $false
+    if ((Has-Prop $install 'hook') -and $install.hook) {
+      $hookDst = Expand-Home ([string]$install.hook)
+      if (-not [string]::IsNullOrWhiteSpace($hookDst) -and (Test-Path $hookDst -PathType Leaf)) {
+        $profileHookPresent = $true
+      }
+      if (-not $profileHookPresent -and (Has-Prop $adapter 'hook_config_surface') -and $adapter.hook_config_surface) {
+        $cfgDst = Expand-Home ([string]$adapter.hook_config_surface)
+        if (-not [string]::IsNullOrWhiteSpace($cfgDst) -and (Test-Path $cfgDst -PathType Leaf)) {
+          $profileHookPresent = $true
+        }
+      }
+    }
+    if ($profileHookPresent) {
+      [void]$report.Add(@("$label guard hook", (Copy-Hook $adapter)))
+      [void]$report.Add(@("$label legacy hook", (Remove-LegacyHook $adapter)))
+      continue
+    }
     [void]$report.Add(@($label, "not installed - skip", [string]$adapter.id))
     continue
   }

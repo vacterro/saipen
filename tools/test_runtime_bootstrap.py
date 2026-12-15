@@ -468,6 +468,15 @@ def _disposable_env(home: Path) -> dict[str, str]:
     env = dict(os.environ)
     env["USERPROFILE"] = str(home)
     env["HOME"] = str(home)
+    local_app = home / "AppData" / "Local"
+    roaming_app = home / "AppData" / "Roaming"
+    local_app.mkdir(parents=True, exist_ok=True)
+    roaming_app.mkdir(parents=True, exist_ok=True)
+    env["LOCALAPPDATA"] = str(local_app)
+    env["APPDATA"] = str(roaming_app)
+    env["PSModuleAnalysisCachePath"] = str(
+        local_app / "Microsoft" / "Windows" / "PowerShell" / "ModuleAnalysisCache"
+    )
     env["SAIPEN_PYTHON"] = sys.executable
     for key in (
         "SAIPEN_PROJECT_ROOT",

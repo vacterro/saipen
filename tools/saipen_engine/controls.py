@@ -1243,17 +1243,6 @@ def confirm_cut(
             "STALE_PLAN",
             f"{cut_id} does not authenticate this exact impact plan and original snapshot",
         )
-    if dry_run:
-        return Result(
-            ok=True,
-            code="CUT_CONFIRM_PLAN",
-            data={
-                "dry_run": True,
-                "cut_id": cut_id,
-                "rollback_anchor_paths": affected,
-                "phase_after": "SCOUT",
-            },
-        )
     anchor_kind = f"pre-cut:{cut_id}"
     anchors = [
         manifest
@@ -1262,7 +1251,10 @@ def confirm_cut(
     ]
     if len(anchors) > 1:
         return _refuse("INVALID_MANIFEST", f"multiple rollback anchors claim {cut_id}")
-    board = parse_board((root / ".saipen" / "BOARD.md").read_text(encoding="utf-8-sig"))
+    try:
+        board = parse_board((root / ".saipen" / "BOARD.md").read_text(encoding="utf-8-sig"))
+    except OSError as exc:
+        return _refuse("VALIDATION_FAILED", f"BOARD.md unreadable: {exc}")
     admitted = [
         ticket
         for ticket in board.get("tickets", {}).values()
@@ -1275,14 +1267,17 @@ def confirm_cut(
                 f"cut Work {admitted[0]['id']} names {cut_id} but its rollback anchor is missing",
             )
         anchor_id = anchors[0]["id"]
+        data: dict[str, Any] = {
+            "cut_id": cut_id,
+            "rollback_anchor": anchor_id,
+            "ticket": admitted[0]["id"],
+        }
+        if dry_run:
+            data["dry_run"] = True
         return Result(
             ok=True,
             code="ALREADY_APPLIED",
-            data={
-                "cut_id": cut_id,
-                "rollback_anchor": anchor_id,
-                "ticket": admitted[0]["id"],
-            },
+            data=data,
         )
     if anchors:
         anchor_manifest = anchors[0]
@@ -1316,22 +1311,38 @@ def confirm_cut(
             affected,
             kind=anchor_kind,
             published=False,
+            dry_run=dry_run,
         )
         if not anchor.ok:
             return anchor
         anchor_id = anchor.data.get("milestone")
-        live = _source_binding(root)
-        source_keys = {"project_identity", "source_revision", "source_fingerprint"}
-        if any(live.get(key) != binding.get(key) for key in source_keys):
-            return _refuse(
-                "STALE_PLAN",
-                "source changed while the pre-cut rollback anchor was created",
-            )
+        if not dry_run:
+            live = _source_binding(root)
+            source_keys = {"project_identity", "source_revision", "source_fingerprint"}
+            if any(live.get(key) != binding.get(key) for key in source_keys):
+                return _refuse(
+                    "STALE_PLAN",
+                    "source changed while the pre-cut rollback anchor was created",
+                )
     directive = f"Remove {resolved}; preserve: {plan.get('preserve')}; approved plan {cut_id}"
-    result = directive_entry(root, agent, directive, kind="cut", evidence_id=cut_id, dry_run=False)
-    if result.ok:
-        result.data["rollback_anchor"] = anchor_id
-        result.data["cut_id"] = cut_id
+    result = directive_entry(root, agent, directive, kind="cut", evidence_id=cut_id, dry_run=dry_run)
+    if not result.ok:
+        return result
+    if dry_run:
+        return Result(
+            ok=True,
+            code="CUT_CONFIRM_PLAN",
+            data={
+                "dry_run": True,
+                "cut_id": cut_id,
+                "rollback_anchor": anchor_id,
+                "rollback_anchor_paths": affected,
+                "phase_after": result.data.get("phase") or "SCOUT",
+                "queued_behind": result.data.get("queued_behind"),
+            },
+        )
+    result.data["rollback_anchor"] = anchor_id
+    result.data["cut_id"] = cut_id
     return result
 
 
@@ -1721,23 +1732,29 @@ def undo_confirm(
             external_effects=preview.data["external_effects"],
         )
     if preview.data.get("published"):
-        if dry_run:
-            return Result(
-                ok=True,
-                code="FORWARD_REVERT_PLAN",
-                data={"dry_run": True, "target": target_id, "reason": safe_reason},
-            )
         directive = (
             f"Forward-revert published work to milestone {target_id}; reason: {safe_reason}. "
             "Do not rewrite commits, tags, or remote history"
         )
         result = directive_entry(
-            root, agent, directive, kind="undo", evidence_id=target_id, dry_run=False
+            root, agent, directive, kind="undo", evidence_id=target_id, dry_run=dry_run
         )
-        if result.ok:
-            result.code = "FORWARD_REVERT_WORK_STARTED"
-            result.data["target"] = target_id
-            result.data["reason"] = safe_reason
+        if not result.ok:
+            return result
+        if dry_run:
+            return Result(
+                ok=True,
+                code="FORWARD_REVERT_PLAN",
+                data={
+                    "dry_run": True,
+                    "target": target_id,
+                    "reason": safe_reason,
+                    "phase_after": result.data.get("phase") or "SCOUT",
+                },
+            )
+        result.code = "FORWARD_REVERT_WORK_STARTED"
+        result.data["target"] = target_id
+        result.data["reason"] = safe_reason
         return result
 
     if historical_receipt:

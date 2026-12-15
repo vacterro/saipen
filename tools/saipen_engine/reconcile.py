@@ -31,10 +31,7 @@ import re
 from pathlib import Path
 
 from .board import parse_board
-from .goal_authority import (
-    GOAL_WAVE_CAP as _GOAL_WAVES_CAP,
-    GOAL_TICKET_CAP as _GOAL_TICKETS_CAP,
-)
+from .goal_authority import effective_caps as _effective_caps
 
 #: T-1363: the structured discriminator of a RECONCILE_REAUTH_REQUIRED
 #: refusal. That one code is produced for a tripped safety valve AND for four
@@ -693,7 +690,10 @@ def _state_next_action_repairs(
 
 
 def _board_adoption_repairs(
-    board: dict | None, history, adopt_legacy: tuple | list
+    board: dict | None,
+    history,
+    adopt_legacy: tuple | list,
+    project_root: Path | None = None,
 ) -> list[dict]:
     """Target E: truthful legacy BOARD adoption, never a fabricated allocation.
 
@@ -725,6 +725,24 @@ def _board_adoption_repairs(
         return []
     known = detached_ticket_id_known_ids(history)
     requested = {str(t) for t in (adopt_legacy or ())}
+    # T-2280 / SAIHANDOFF V F02: an unattested record whose provenance fell
+    # inside an owner-ACCEPTED retired range is not a new ambiguity -- it is
+    # the direct consequence of the accepted loss, and the standing policy
+    # pre-authorizes its adoption. The proof is mechanical (claim predates the
+    # first surviving event; id within the surviving frontier), never prose.
+    try:
+        from .history_retention import retired_range_adoption_ids
+    except ImportError:  # pragma: no cover - same package under either import root
+        retired_range_adoption_ids = None  # type: ignore[assignment]
+
+    proven_retired: frozenset[str] = frozenset()
+    if project_root is not None and retired_range_adoption_ids is not None:
+        try:
+            proven_retired = retired_range_adoption_ids(
+                project_root, history, (board or {}).get("tickets") or {}
+            )
+        except Exception:  # a proof failure leaves every decision genuine
+            proven_retired = frozenset()
     repairs: list[dict] = []
     for tid, ticket in sorted((board or {}).get("tickets", {}).items()):
         if not isinstance(ticket, dict):
@@ -761,6 +779,7 @@ def _board_adoption_repairs(
                 }
             )
         else:
+            retired_range = tid in proven_retired
             repairs.append(
                 {
                     "field": "board",
@@ -769,12 +788,20 @@ def _board_adoption_repairs(
                     "surface": "log",
                     "refuse": True,
                     "operator_decision_available": True,
+                    "retired_range": retired_range,
                     "canonical_next_command": f"saipen recover --adopt-legacy {tid}",
                     "reason": (
                         f"{tid} sits in {section} with no [T-###] allocation event "
                         "in the complete history; adoption needs an explicit "
                         "operator decision -- run `saipen recover --adopt-legacy "
                         f"{tid}` (OPERATOR_DECISION_REQUIRED)"
+                        + (
+                            " -- the record's provenance fell inside the "
+                            "owner-accepted retired range, so the standing "
+                            "retention policy already covers this class"
+                            if retired_range
+                            else ""
+                        )
                     ),
                 }
             )
@@ -1604,10 +1631,10 @@ def _state_counter_repairs(
     if state.get("execution_intent") != "goal":
         return []
     rebuilt = _derived_goal_counters(events)
-    cap = {
-        "goal_waves": _GOAL_WAVES_CAP,
-        "goal_tickets": _GOAL_TICKETS_CAP,
-    }
+    # The valve can be switched off per project/session; when it is, an at-cap
+    # counter is an ordinary number and no repair may refuse on it.
+    caps = _effective_caps(project_root)
+    cap = {"goal_waves": caps[0], "goal_tickets": caps[1]} if caps else None
     repairs: list[dict] = []
     for field in _OWNED_COUNTERS:
         have = state.get(field)
@@ -1650,7 +1677,7 @@ def _state_counter_repairs(
                 }
             )
             continue
-        if have >= cap[field]:
+        if cap is not None and have >= cap[field]:
             repairs.append(
                 {
                     "field": field,
@@ -1713,13 +1740,42 @@ def _tripped_valve_repairs(
     if state.get("execution_intent") != "goal":
         return []
 
-    caps = {"goal_waves": _GOAL_WAVES_CAP, "goal_tickets": _GOAL_TICKETS_CAP}
+    caps = _effective_caps(project_root)
+    have = state.get("next_action")
+    if caps is None:
+        # T-2271: the valve is switched off, so a safety-valve WAIT line states
+        # a premise that no longer exists. It no longer brakes the project
+        # (`state.binding_brake` says so), and leaving the false line in STATE
+        # would keep every report telling the operator a budget is exhausted.
+        # Repair it to the neutral continuation the phase already implies.
+        if isinstance(have, str) and _SAFETY_VALVE_RE.match(
+            have.removeprefix("WAIT: ").strip()
+        ):
+            phase = str(state.get("phase") or "DONE")
+            task = state.get("task")
+            resumable = f"PHASE {phase} {task}" if task and task != "none" else "saipen continue"
+            return [
+                {
+                    "field": "next_action",
+                    "from": have,
+                    "to": resumable,
+                    "surface": "state",
+                    "reason": (
+                        "the goal safety valve is switched off for this project/session "
+                        "(REGISTRY goal_authority.enforcement / .saipen/policy.json "
+                        "goal_budget), so the persisted safety-valve WAIT states a budget "
+                        "boundary that no longer exists"
+                    ),
+                }
+            ]
+        return []
+    cap = {"goal_waves": caps[0], "goal_tickets": caps[1]}
     tripped = {
         field: value
-        for field, cap in caps.items()
+        for field, limit in cap.items()
         if isinstance((value := state.get(field)), int)
         and not isinstance(value, bool)
-        and value >= cap
+        and value >= limit
     }
     if not tripped:
         return []
@@ -2402,6 +2458,21 @@ def _blocked_recovery_fields(
     A refusal may either expose one exact operator command or terminate as a
     truthful read-only diagnosis. It may never advertise bare ``recover`` when
     that same invocation can only return the same refusal again.
+
+    T-2280 / SRC-461 SS5: the restriction is TARGET-AWARE, never tool-aware.
+    A blocked reconciliation restricts the PROTOCOL's protected surfaces and
+    its own mutating verbs; it never bans the session's general engineering
+    tools (Bash/Edit/Write), because protected_root's gate already answers
+    "is this target under a hold" as a function of the target path -- a
+    tool-name ban is advisory prose the next turn routed around with an
+    interpreter (protected_root's own measured defect). ``read_only`` and
+    ``read_only_diagnosis_only`` keep their scopes EXPLICIT (SAIHANDOFF V
+    F01): ``read_only: True`` says the RECONCILIATION mutates nothing (the
+    T-1324 meaning); ``read_only_diagnosis_only`` is False here and True
+    only on surfaces that are read-only diagnostics BY DESIGN (cold_truth's
+    orientation block, protected_root's READ_ONLY hold mode), so no launcher
+    or adapter can read a refusal as a global read-only session. The
+    ``diagnosis`` is the scoped administrative name, never a global stop.
     """
     repairs = list(repairs or ())
     terminals = {
@@ -2431,11 +2502,44 @@ def _blocked_recovery_fields(
     if terminal_disposition is not None:
         command = None
 
-    instruction = "READ_ONLY_DIAGNOSIS_ONLY -- do not probe mutating verbs"
+    from .protected_root import DEFAULT_PROTECTED as _DEFAULT_PROTECTED
+
+    protected_targets = list(_DEFAULT_PROTECTED)
+    # T-2280 / SAIHANDOFF V F01: this block is an ADMINISTRATIVE restriction
+    # scoped to the protocol's own surfaces -- never a global read-only mode
+    # for the session. The historical `READ_ONLY_DIAGNOSIS_ONLY` name and its
+    # `read_only_diagnosis_only: true` flag were read by agents (and could be
+    # read by hosts) as "the whole session may only diagnose", the exact
+    # measured stop this ticket retires. The scoped contract keeps:
+    #   * `read_only: True` -- the RECONCILIATION itself mutates nothing
+    #     (the T-1324 meaning, unchanged);
+    #   * `read_only_diagnosis_only: False` -- this flag is now true ONLY on
+    #     surfaces that are genuinely read-only diagnostics by design
+    #     (`cold_truth` orientation block, the protected-root READ_ONLY hold
+    #     mode); a reconciliation refusal never asserts it;
+    #   * `diagnosis: ADMINISTRATIVE_RECOVERY_REQUIRED` -- the unambiguous
+    #     scoped name: an administrative condition needs its named recovery,
+    #     independent engineering stays available.
+    instruction = (
+        "ADMINISTRATIVE_RECOVERY_REQUIRED -- the protocol's protected surfaces "
+        "(.saipen/LOG.md, .saipen/STATE.md, .saipen/BOARD.md, "
+        ".saipen/MANIFEST.json, .saipen/IDENTITY.md) must not be hand-mutated "
+        "while this condition holds"
+    )
     if command:
-        instruction += f"; the only sanctioned mutation is `{command}`"
+        instruction += f"; the only sanctioned protocol mutation is `{command}`"
     else:
-        instruction += "; no local mutation can reconstruct the missing truth"
+        instruction += (
+            "; no local protocol mutation can reconstruct the missing truth"
+        )
+    instruction += (
+        "; the restriction is target-aware and never bans Bash/Edit/Write on "
+        "non-protected targets: continue independently authorized engineering "
+        "(source, docs, tests, local runs) under the session's own "
+        "capability, and do not stop the project solely because historical "
+        "metadata is incomplete -- repair or reconcile the affected "
+        "administrative operation instead"
+    )
     if len(surfaces) == 1:
         blocking_surface = next(iter(surfaces))
     elif evidence_reference == ".saipen/LOG.md":
@@ -2454,18 +2558,23 @@ def _blocked_recovery_fields(
         "blocking_surface": blocking_surface,
         "blocking_field": next(iter(fields)) if len(fields) == 1 else None,
         "evidence_reference": evidence_reference,
-        "diagnosis": "READ_ONLY_DIAGNOSIS_ONLY",
-        "read_only_diagnosis_only": True,
+        "diagnosis": "ADMINISTRATIVE_RECOVERY_REQUIRED",
+        "read_only_diagnosis_only": False,
         "instruction": instruction,
         "forbidden_probes": [
             "saipen stop",
             "saipen transition",
             "saipen goal",
             "saipen ticket",
-            "Bash",
-            "Edit",
-            "Write",
+            "manual edit of .saipen/LOG.md",
+            "manual edit of .saipen/STATE.md",
+            "manual edit of .saipen/BOARD.md",
+            "manual edit of .saipen/MANIFEST.json",
+            "manual edit of .saipen/IDENTITY.md",
         ],
+        "restriction_scope": "protocol_surfaces",
+        "protected_targets": protected_targets,
+        "independent_engineering_available": True,
     }
     if reason_code:
         result["reason_code"] = reason_code
@@ -2683,16 +2792,81 @@ def _ensure_audit_contract(result: dict, project_root: Path) -> dict:
     return result
 
 
+def _history_acceptance_route(project_root: Path) -> str | None:
+    """The owner-authorized retention route, ONLY for a pure missing-parent gap.
+
+    SAIHANDOFF 30.11.26: a project whose ONLY ledger damage is a retired
+    parent edge is not forensically unrecoverable -- the operator can accept
+    the loss. Any other damage class (duplicate id, disorder, illegal line, a
+    changed parent) keeps the terminal disposition; advertising the acceptance
+    command for damage it cannot excuse would be a false route.
+    """
+    try:
+        from .history_retention import classify_errors
+
+        from .log import read_history_snapshot, snapshot_contract_errors
+
+        snapshot = read_history_snapshot(project_root)
+        edges, other = classify_errors(snapshot_contract_errors(snapshot))
+    except Exception:  # a diagnosis never fabricates a route
+        return None
+    if not edges or other:
+        return None
+    # T-2280: one owner for the advertised route -- history_retention. The
+    # router gates on this exact string and continuation matches its refusal
+    # against it to recognize the standing-authority class.
+    from .history_retention import ACCEPTANCE_ROUTE
+
+    return ACCEPTANCE_ROUTE
+
+
 def _history_ledger_refusal(project_root: Path, detail: str) -> dict:
-    """The same proven quarantine-or-terminal decision for every projection."""
+    """The same proven quarantine-or-terminal decision for every projection.
+
+    SAIHANDOFF 30.11.26: the refusal carries the SEPARATE history status in a
+    machine-readable block, so an agent never confuses "the project is
+    unusable" with "historical completeness is not claimed". A pure retired
+    parent gap reads PARTIAL_UNACCEPTED and names its recovery; damage the
+    acceptance cannot excuse reads CORRUPT.
+
+    T-2280 / SAIHANDOFF V F08: the current diagnostic FACTS decide the
+    verdict, never the presence of older acceptance records. This refusal
+    exists precisely because the strict read just found damage, so an older
+    accepted gap must never mask it: a project with accepted records AND a
+    newly detected gap reads PARTIAL_UNACCEPTED (the layers stay separately
+    visible), and structural damage reads CORRUPT even when records exist.
+    """
     quarantine = _foreign_tail_route(project_root)
+    acceptance = _history_acceptance_route(project_root)
+    route = quarantine or acceptance
+    current_errors: list[str] | None = None
+    try:
+        from .log import read_history_snapshot, snapshot_contract_errors
+
+        # None only when the tolerant read itself fails: then the current
+        # facts are UNOBSERVED (never COMPLETE/ACCEPTED over a refusal).
+        current_errors = snapshot_contract_errors(read_history_snapshot(project_root))
+    except Exception:  # a diagnosis never fails the refusal
+        current_errors = None
+    try:
+        from .history_retention import status as _retention_status
+
+        history = _retention_status(project_root, errors=current_errors)
+    except Exception:  # a diagnosis never fails the refusal
+        history = {
+            "history_status": "UNKNOWN",
+            "history_complete": None,
+            "accepted_records": [],
+        }
+    history["history_recovery"] = acceptance
     return {
         "ok": False,
         "code": "HISTORY_LEDGER_CORRUPT",
         "detail": detail,
+        "history": history,
         **_blocked_recovery_fields(
-            command=quarantine,
-            terminal_disposition=None if quarantine else "FORENSICALLY_UNRECOVERABLE",
+            command=route,
+            terminal_disposition=None if route else "FORENSICALLY_UNRECOVERABLE",
             evidence_reference=".saipen/LOG.md",
             reason_code="HISTORY_LEDGER_CORRUPT",
         ),
@@ -2715,8 +2889,125 @@ def checkpoint_ledger_diagnostic(project_root: Path | str, routed: dict) -> dict
         return None
     result = reconcile_protocol_state(project_root, "diagnostic", dry_run=True)
     if result.get("code") == "HISTORY_LEDGER_CORRUPT":
+        # T-2280 / SRC-461 SS7 (F06): a projection must not understate what
+        # the next mutable continuation will do. When the operator's standing
+        # policy already covers this retention class, `continue` executes
+        # the acceptance inline -- the refusal stays truthful (the gap is
+        # real until that acceptance), but it names the automatic successor
+        # action so no host invents an operator stop the policy already
+        # resolved. No standing policy -> the refusal is untouched: a
+        # genuine operator decision is still a decision (SS6).
+        from .history_retention import ACCEPTANCE_ROUTE, policy_permits, standing_policy
+
+        if result.get("canonical_next_command") == ACCEPTANCE_ROUTE:
+            try:
+                if policy_permits(standing_policy(project_root), "missing-parent-edge"):
+                    result = {
+                        **result,
+                        "automatic_recovery_command": "saipen continue",
+                        "automatic_recovery_note": (
+                            "the standing operator policy for this "
+                            "retention class is captured; a mutable "
+                            "`continue` executes the acceptance inline and "
+                            "resumes the objective"
+                        ),
+                    }
+            except Exception:  # noqa: BLE001 - a projection never invents authority
+                pass
         return result
     return None
+
+
+def recovery_conflict_guidance(root: Path | str, conflict_op_ids) -> dict:
+    """T-2294 R003: classify RECOVERY_CONFLICT ops into an actionable route.
+
+    A post-verify CONFLICT can be byte-clean -- every target applied, the live
+    bytes equal planned_after, no conflicting locations -- with its only
+    failure being an unaccepted missing-parent edge in the retired history.
+    When the standing retention policy covers that class, `continue` and
+    `recover` may spend the policy inline and settle the op; when they do not,
+    the refusal must still name the inspect/accept routes instead of a bare
+    `canonical_next_command: null` that leaves a closed deadlock
+    (SAIHANDOFF 03.12.26, _BZDECOMP).
+    """
+    root = Path(root)
+    guidance = {
+        "byte_clean": False,
+        "history_gap": False,
+        "accepted_history_gap": False,
+        "spend_standing_policy": False,
+        "policy": None,
+        "next_command": None,
+    }
+    op_ids = [str(op_id) for op_id in conflict_op_ids or ()]
+    if not op_ids:
+        return guidance
+    from .journal import inspect_op
+
+    byte_clean = True
+    for op_id in op_ids:
+        try:
+            inspected = inspect_op(root, op_id)
+        except Exception:  # noqa: BLE001 - no diagnostic ever invents authority
+            inspected = {"ok": False}
+        if not inspected.get("ok") or inspected.get("conflicting_locations"):
+            byte_clean = False
+            break
+        for target in inspected.get("targets", []):
+            if (
+                target.get("applied") is not True
+                or target.get("conflicts") is True
+                or target.get("current") != target.get("planned_after")
+            ):
+                byte_clean = False
+                break
+        if not byte_clean:
+            break
+    guidance["byte_clean"] = byte_clean
+    next_command = "saipen recover inspect " + op_ids[0]
+    if byte_clean:
+        # Is the op's failure exactly an unaccepted retired-history gap?
+        diagnostic = reconcile_protocol_state(root, "diagnostic", dry_run=True)
+        from .history_retention import ACCEPTANCE_ROUTE, policy_permits, standing_policy
+
+        history_gap = (
+            diagnostic.get("code") == "HISTORY_LEDGER_CORRUPT"
+            and diagnostic.get("canonical_next_command") == ACCEPTANCE_ROUTE
+        )
+        guidance["history_gap"] = history_gap
+        if history_gap:
+            next_command = str(ACCEPTANCE_ROUTE)
+            try:
+                policy = standing_policy(root)
+            except Exception:  # noqa: BLE001 - fail closed, never invent authority
+                policy = None
+            guidance["policy"] = policy
+            if policy_permits(policy, "missing-parent-edge"):
+                guidance["spend_standing_policy"] = True
+                guidance["next_command"] = "saipen continue"
+                return guidance
+        else:
+            # T-2294 R006 (F02): an acceptance can COMMIT and the process
+            # stop BEFORE settlement. The next invocation then observes a
+            # CLEAN ledger and a byte-clean CONFLICT -- the gap it was
+            # authorized to retire is gone, but the durable retention
+            # record is still the evidence of that authorization, so losing
+            # automatic eligibility here would re-open the deadlock from the
+            # other side. `continue` may therefore run exactly the same
+            # deterministic settlement `recover` runs; a still-failing
+            # verifier re-detects a real conflict and keeps refusing.
+            try:
+                from .history_retention import read_records
+
+                already_accepted = bool(read_records(root))
+            except Exception:  # noqa: BLE001 - no evidence never invents authority
+                already_accepted = False
+            if already_accepted:
+                guidance["accepted_history_gap"] = True
+                guidance["next_command"] = "saipen continue"
+                return guidance
+    guidance["next_command"] = next_command
+    return guidance
 
 
 def reconcile_protocol_state(
@@ -2851,7 +3142,9 @@ def reconcile_protocol_state(
         state_repairs = [
             repair for repair in state_repairs if repair.get("field") not in _owned_fields
         ] + authority["state"]
-    adoption_repairs = _board_adoption_repairs(_board, docs.get("_history"), adopt_legacy)
+    adoption_repairs = _board_adoption_repairs(
+        _board, docs.get("_history"), adopt_legacy, project_root
+    )
     lifecycle_all = _board_lifecycle_repairs(
         _board, events, state, docs.get("_history")
     )
@@ -2937,7 +3230,7 @@ def reconcile_protocol_state(
             # Approval authorizes the PLAN, so every legacy record the plan
             # named is adopted in the SAME bounded set -- no second round trip.
             adoption_repairs = _board_adoption_repairs(
-                _board, docs.get("_history"), tuple(attest_ids)
+                _board, docs.get("_history"), tuple(attest_ids), project_root
             )
     decision_command, decision_list = _combined_decisions(
         state_repairs,

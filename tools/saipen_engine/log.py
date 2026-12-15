@@ -45,7 +45,7 @@ def declared_event_id(line: str) -> int | None:
 
 def parse_log_line(line: str) -> dict | None:
     """Parse one LOG line into {date, event, parent, ticket, agent, op_id,
-    taxonomy, text} or None. The optional RFC § 1.2 date is captured (not
+    taxonomy, text} or None. The optional RFC Р’В§ 1.2 date is captured (not
     discarded) so consumers can report the event's own timestamp."""
     m = LOG_RE.match(line)
     if not m:
@@ -241,6 +241,21 @@ class HistorySnapshot:
     # Ticket IDs that exist ONLY in sealed history remain permanently
     # reserved, so allocation must never consult only the active LOG/BOARD.
     max_ticket_id: int = 0
+    # SAIHANDOFF 30.11.26: the exact child->missing-parent edges this project
+    # has owner-accepted as a retired historical boundary (history_retention).
+    # The contract check excuses ONLY these pairs; every other ledger damage
+    # class stays fully armed. Empty for a project with no acceptance record.
+    accepted_edges: frozenset = frozenset()
+
+
+def _accepted_retention_edges(project_root: Path | str) -> frozenset:
+    """The exact retired parent edges this project accepted, fail-closed."""
+    from .history_retention import accepted_edges
+
+    try:
+        return frozenset(accepted_edges(project_root))
+    except (OSError, ValueError):
+        return frozenset()
 
 
 #: How many events a routing summary keeps verbatim. Routing asks what the
@@ -368,13 +383,16 @@ def compact_detail_reference(
     text: str,
 ) -> tuple[str, ActiveTicketBlockStructure | None] | None:
     """Parse only canonical compact-detail messages, never arbitrary prose."""
-    structural = _STRUCTURAL_DETAIL_MESSAGE.fullmatch((text or "").strip())
+    if not text or "detail_ref:" not in text:
+        return None
+    text = text.strip()
+    structural = _STRUCTURAL_DETAIL_MESSAGE.fullmatch(text)
     if structural is not None:
         structure = active_ticket_block_structure(structural.group("dependency"))
         if structural.group("prefix") != structural_event_prefix(structure):
             return None
         return structural.group("reference"), structure
-    plain = _PLAIN_DETAIL_MESSAGE.fullmatch((text or "").strip())
+    plain = _PLAIN_DETAIL_MESSAGE.fullmatch(text)
     if plain is None:
         return None
     return plain.group("reference"), None
@@ -569,6 +587,7 @@ def read_history_snapshot(
     h = hashlib.sha256()
     chunks: list[str] = []
     events: list[dict] = []
+    tail = None
     event_lines: list[str] = []
     illegal: list[str] = []
     max_ticket_id = 0
@@ -614,6 +633,8 @@ def read_history_snapshot(
                 if restored is not None:
                     parsed["text"] = restored
                 events.append(parsed)
+                if tail is None or parsed["event"] > tail:
+                    tail = parsed["event"]
                 # Retain the ORIGINAL legal raw line in the same pass (T-1014)
                 # so context projections reuse it verbatim -- no second parse.
                 if not lean:
@@ -633,15 +654,11 @@ def read_history_snapshot(
             if not stripped or stripped.startswith("#"):
                 continue
             illegal.append(f"{p.name}:{idx + 1}: not a legal LOG event: {stripped[:80]!r}")
-    tail = None
-    for ev in events:
-        if tail is None or ev["event"] > tail:
-            tail = ev["event"]
     for problem in illegal:
         claimed = declared_event_id(problem)
         if claimed is not None and (tail is None or claimed > tail):
             tail = claimed
-    return HistorySnapshot(
+    snapshot = HistorySnapshot(
         hash=h.hexdigest()[:16],
         text="" if lean else "\n".join(chunks),
         tail=tail,
@@ -649,7 +666,9 @@ def read_history_snapshot(
         illegal_lines=tuple(illegal),
         event_lines=() if lean else tuple(event_lines),
         max_ticket_id=max_ticket_id,
+        accepted_edges=_accepted_retention_edges(root),
     )
+    return snapshot
 
 
 def read_history_routing_summary(project_root: Path | str) -> HistoryRoutingSummary:
@@ -804,6 +823,7 @@ def read_history_snapshot_and_logs_digest(
     h = hashlib.sha256()
     chunks: list[str] = []
     events: list[dict] = []
+    tail = None
     event_lines: list[str] = []
     illegal: list[str] = []
     max_ticket_id = 0
@@ -851,6 +871,8 @@ def read_history_snapshot_and_logs_digest(
                 if restored is not None:
                     parsed["text"] = restored
                 events.append(parsed)
+                if tail is None or parsed["event"] > tail:
+                    tail = parsed["event"]
                 for candidate in re.findall(r"\[T-(\d+)\]", line):
                     tid = int(candidate)
                     if tid > max_ticket_id:
@@ -864,10 +886,6 @@ def read_history_snapshot_and_logs_digest(
         if p.is_relative_to(logs_dir):
             sealed_cache[p] = raw
         del raw
-    tail = None
-    for ev in events:
-        if tail is None or ev["event"] > tail:
-            tail = ev["event"]
     for problem in illegal:
         claimed = declared_event_id(problem)
         if claimed is not None and (tail is None or claimed > tail):
@@ -880,6 +898,7 @@ def read_history_snapshot_and_logs_digest(
         illegal_lines=tuple(illegal),
         event_lines=tuple(event_lines),
         max_ticket_id=max_ticket_id,
+        accepted_edges=_accepted_retention_edges(root),
     )
     from .journal import hash_tree_dependency
 
@@ -917,13 +936,21 @@ def snapshot_contract_errors(snapshot: "HistorySnapshot") -> list[str]:
       * uniqueness -- each E-ID appears exactly once in the whole ledger;
       * order -- E-IDs strictly increase (a replayed event is caught);
       * parentage -- every parent E-ID exists and is strictly older.
+
+    SAIHANDOFF 30.11.26: an owner-accepted retention boundary excuses ONLY the
+    exact `(child, parent)` pairs named by a valid acceptance record. Those
+    pairs travel on the snapshot (`accepted_edges`) so the verdict is derived
+    from the same bytes as everything else; a tampered, malformed or
+    foreign-lineage record is ignored by the loader and the edge stays armed.
     """
+    accepted = getattr(snapshot, "accepted_edges", frozenset())
     errors: list[str] = list(snapshot.illegal_lines[:4])
-    seen: dict[int, int] = {}
-    for ev in snapshot.events:
-        seen[ev["event"]] = seen.get(ev["event"], 0) + 1
-    dupes = sorted(e for e, count in seen.items() if count > 1)
-    if dupes:
+    seen = {ev["event"] for ev in snapshot.events}
+    if len(seen) != len(snapshot.events):
+        from collections import Counter
+
+        counts = Counter(ev["event"] for ev in snapshot.events)
+        dupes = sorted(e for e, count in counts.items() if count > 1)
         errors.append(
             "duplicate E-ID(s) in complete history: " + ", ".join(f"E-{e}" for e in dupes[:10])
         )
@@ -946,7 +973,10 @@ def snapshot_contract_errors(snapshot: "HistorySnapshot") -> list[str]:
         parent = ev["parent"]
         if parent is not None:
             if parent not in seen and parent not in claimed:
-                errors.append(f"E-{eid} parent E-{parent} does not exist in the ledger")
+                # Acceptance excuses a REAL retired parent only: a missing
+                # parent that is not older than its child is structural.
+                if (eid, parent) not in accepted or parent >= eid:
+                    errors.append(f"E-{eid} parent E-{parent} does not exist in the ledger")
             elif parent >= eid:
                 errors.append(f"E-{eid} parent E-{parent} is not older than E-{eid}")
         if prev is not None and eid <= prev:

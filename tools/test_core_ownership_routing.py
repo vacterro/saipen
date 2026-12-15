@@ -41,6 +41,7 @@ ROOT = TOOLS.parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 from test_fixture_support import CURRENT_STYLE_CONTRACT  # noqa: E402
+from test_hermetic_env import force_rmtree  # noqa: E402
 
 from saipen_engine import fast_check, journal, operations, ownership  # noqa: E402
 from saipen_engine.board import parse_board  # noqa: E402
@@ -78,11 +79,18 @@ def _tree_digest(root: Path) -> str:
     return h.hexdigest()
 
 
+_CREATED_TMPDIRS: list[Path] = []
+
+
 class OwnershipFixture(unittest.TestCase):
     """A project whose ACTIVE ticket is genuinely owned by another agent."""
 
     owner = "opencode"
     intruder = "buffy"
+
+    def tearDown(self) -> None:
+        while _CREATED_TMPDIRS:
+            force_rmtree(_CREATED_TMPDIRS.pop())
 
     def make_project(
         self,
@@ -94,7 +102,8 @@ class OwnershipFixture(unittest.TestCase):
         phase: str = "BUILD",
     ) -> Path:
         base = Path(tempfile.mkdtemp(prefix="saipen-ownership-"))
-        self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+        _CREATED_TMPDIRS.append(base)
+        self.addCleanup(force_rmtree, base)
         project = base / "project"
         (project / ".saipen").mkdir(parents=True)
         agent = state_agent if state_agent is not None else (owner or "tester")

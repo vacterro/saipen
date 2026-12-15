@@ -582,13 +582,17 @@ def commit_survival(root: Path | str) -> dict:
     if not candidates:
         return {"available": True, "uncommitted": [], "problems": problems}
 
+    git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    safe_dir = root.as_posix()
+
     def git(*args: str, input_bytes: bytes | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(
-            ["git", "-C", str(root), *args],
+            ["git", "-c", f"safe.directory={safe_dir}", "-C", str(root), *args],
             input=input_bytes,
             capture_output=True,
             timeout=60,
             check=False,
+            env=git_env,
         )
 
     try:

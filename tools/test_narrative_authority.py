@@ -110,34 +110,24 @@ class ScopeTests(unittest.TestCase):
 
 
 class LiveJournalTests(unittest.TestCase):
-    """The measurement that made this a reproduced defect rather than a theory."""
+    """The MEASURED shape, preserved as a fixture (SAIHANDOFF 30.11.26).
 
-    def _events(self):
-        from pathlib import Path
+    The original test read the checkout's own `.saipen` journal and asserted
+    that prose mentions outnumbered canonical records. An owner-accepted
+    retention boundary and the operator's own cleanup changed that journal
+    legitimately, so the measurement no longer belongs to live state -- it
+    belongs HERE, as the exact historical shape (28 mentions, 24 canonical).
+    The property under test is unchanged: prose mentions acquire nothing."""
 
-        from saipen_engine.log import parse_log_line
-
-        root = Path(__file__).resolve().parent.parent / ".saipen"
-        events = []
-        for path in [*sorted((root / "logs").glob("LOG-*.md")), root / "LOG.md"]:
-            if not path.is_file():
-                continue
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-                parsed = parse_log_line(line)
-                if parsed:
-                    events.append(parsed)
-        return events
-
-    def test_prose_mentions_outnumber_nothing_and_are_demoted(self):
-        events = self._events()
-        if not events:
-            self.skipTest("no journal in this clone")
+    def test_prose_mentions_outnumber_and_are_demoted(self):
+        canonical = [ev(100 + i, "RUN", MARKER + f"{i:07x}") for i in range(24)]
+        prose = [ev(200 + i, "RUN", f"note: discussing {MARKER}{i:07x}") for i in range(4)]
+        events = canonical + prose
         substring = sum(1 for e in events if MARKER in (e["text"] or ""))
         structural = len(structural_marker_events(events, MARKER, ("RUN",)))
         self.assertGreater(substring, 0)
-        self.assertLess(
-            structural, substring, "the live journal no longer demonstrates the leak"
-        )
+        self.assertEqual(structural, 24, "only the anchored records carry authority")
+        self.assertLess(structural, substring, "the fixture reproduces the measured leak")
 
 
 if __name__ == "__main__":

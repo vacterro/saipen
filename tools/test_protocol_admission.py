@@ -729,11 +729,13 @@ class InvalidationTests(SimulatedOwnerCase):
         )
         self._assert_stale("project")
 
-    def test_a_removed_host_hook_refuses(self):
+    def test_a_removed_host_hook_degrades_never_blocks(self):
+        # SELF-HEAL-02: a missing/stale hook is a freshness defect; the prompt
+        # proceeds UNVERIFIED and the runtime repairs the hook itself.
         self._admit()
         (self.world.home / ".claude" / "hooks" / "saipen-guard.py").unlink()
         verdict = PA.evaluate(self.world.ctx())
-        self.assertEqual(verdict["state"], PA.STATE_REFUSED)
+        self.assertEqual(verdict["state"], PA.STATE_DEGRADED)
         self.assertTrue(any(p["component"] == "host" for p in verdict["problems"]))
 
     def test_a_new_session_does_not_inherit_the_record(self):
@@ -1427,7 +1429,11 @@ class DegradedRecoveryTests(WorldCase):
             {"CAPABILITY_FORGED", "CAPABILITY_REPLAYED", "BINDING_FOREIGN_PROJECT",
              "BINDING_CONFLICT"},
         )
-        self.assertTrue(all(row["strict"] == "BLOCK" for row in table["failures"]))
+        # SELF-HEAL-02: STRICT blocks every failure except pure staleness,
+        # which degrades and self-repairs instead of demanding an operator.
+        for row in table["failures"]:
+            expected = "ALLOW_DEGRADED" if row["family"] == "FRESHNESS" else "BLOCK"
+            self.assertEqual(row["strict"], expected, row["code"])
 
 
 class SameTurnInitTests(unittest.TestCase):

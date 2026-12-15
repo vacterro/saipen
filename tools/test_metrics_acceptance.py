@@ -9,6 +9,7 @@ measuring and started deciding.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -240,15 +241,41 @@ class EscapedDefectTaxonomyTests(unittest.TestCase):
         self.assertEqual(out["vocabulary"], list(saipen_metrics.ESCAPED_CLASSES))
 
 
+def _saipen_digest_map(saipen_dir: Path) -> dict[str, tuple[int, bytes]]:
+    """Streaming SHA-256 inventory of every file under `.saipen/`.
+
+    Proves identical byte-for-byte immutability to reading every file into RAM
+    without allocating multi-gigabyte in-memory dicts that trigger host commit-
+    limit exhaustion (0xC000012D) when full-family shards run concurrently.
+    Uses single-threaded `os.scandir` (avoiding redundant `stat()` syscalls and
+    NTFS thread-lock contention) with C-speed `hashlib.file_digest`.
+    """
+    digests: dict[str, tuple[int, bytes]] = {}
+    base = str(saipen_dir)
+    stack = [base]
+    while stack:
+        current = stack.pop()
+        subdirs: list[str] = []
+        with os.scandir(current) as it:
+            for entry in it:
+                if entry.is_dir(follow_symlinks=False):
+                    subdirs.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    rel = os.path.relpath(entry.path, base).replace("\\", "/")
+                    size = entry.stat(follow_symlinks=False).st_size
+                    with open(entry.path, "rb") as handle:
+                        digest = hashlib.file_digest(handle, "sha256").digest()
+                    digests[rel] = (size, digest)
+        stack.extend(subdirs)
+    return digests
+
+
 class ObservationalTests(unittest.TestCase):
     """AC-04: it measures. It does not decide, and it does not write."""
 
     def test_a_full_run_writes_nothing_under_saipen(self) -> None:
-        before = {
-            path: path.read_bytes()
-            for path in sorted((ROOT / ".saipen").rglob("*"))
-            if path.is_file()
-        }
+        saipen_dir = ROOT / ".saipen"
+        before = _saipen_digest_map(saipen_dir)
         result = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "saipen_metrics.py"), "--json"],
             capture_output=True,
@@ -257,11 +284,7 @@ class ObservationalTests(unittest.TestCase):
             env={**os.environ, "PYTHONIOENCODING": "utf-8"},
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        after = {
-            path: path.read_bytes()
-            for path in sorted((ROOT / ".saipen").rglob("*"))
-            if path.is_file()
-        }
+        after = _saipen_digest_map(saipen_dir)
         self.assertEqual(before, after, "the reporter mutated project state")
 
     def test_the_section_is_in_the_json_record(self) -> None:

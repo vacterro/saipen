@@ -278,9 +278,9 @@ class ExternalResolutionTests(unittest.TestCase):
         self.assertEqual(payload.get("code"), "EXTERNAL_CONTRACT_MISMATCH")
         self.assertEqual(self._receipts(), [])
 
-    # -- 6: dependency rollback is not silently green (shared resolver) ------
+    # -- 6: a generation move is reported, never treated as invalidation ------
 
-    def test_dependency_rollback_turns_a_closure_non_green(self):
+    def test_dependency_rollback_is_reported_as_drift_not_invalidation(self):
         rc, _, out = _run_cli(self.root, *_resolve_args("--run", RUN_OK))
         self.assertEqual(rc, 0, out)
         from saipen_engine import closure as closure_mod
@@ -289,12 +289,36 @@ class ExternalResolutionTests(unittest.TestCase):
         self.assertTrue(verdict.ok, verdict.detail)
         moved = dict(external_mod.engine_identity())
         moved["engine_digest"] = "sha256:" + "f" * 64
+        from saipen_engine import board as board_mod
+
+        board = board_mod.parse_board(
+            (self.root / ".saipen/BOARD.md").read_text(encoding="utf-8")
+        )
+        cited = board_mod.external_evidence(board["tickets"]["T-030"])
         with patch.object(external_mod, "engine_identity", return_value=moved):
-            stale = closure_mod.resolve_implementation_source(self.root, "T-030")
-        self.assertFalse(stale.ok)
-        self.assertIn("dependency moved", stale.detail)
+            still_green = closure_mod.resolve_implementation_source(self.root, "T-030")
+            drift = external_mod.engine_generation_drift(
+                self.root, external_mod.load_receipt(self.root, cited)
+            )
+        # T-2239: the receipt's subject is the external implementation, so the
+        # instrument moving cannot falsify it -- but the move is never silent.
+        self.assertTrue(still_green.ok, still_green.detail)
+        self.assertIsNotNone(drift)
+        self.assertEqual(drift["current"], moved["engine_digest"])
 
     # -- 7: duplicate external resolution is idempotent -----------------------
+
+    def test_missing_local_receipt_is_reverified_under_a_fresh_identity(self):
+        args = _resolve_args("--run", RUN_OK)
+        rc, _, out = _run_cli(self.root, *args)
+        self.assertEqual(rc, 0, out)
+        first, = self._receipts()
+        first.unlink()
+        rc, _, out = _run_cli(self.root, *args)
+        self.assertEqual(rc, 0, out)
+        second, = self._receipts()
+        self.assertNotEqual(first, second)
+        self.assertIn(f"external_evidence: {second.stem}", self._board_text())
 
     def test_duplicate_external_resolution_is_idempotent(self):
         rc, _, out = _run_cli(self.root, *_resolve_args("--run", RUN_OK))
@@ -360,9 +384,9 @@ class ExternalResolutionTests(unittest.TestCase):
         self.assertIn("closure provenance does not resolve", report)
         self.assertIn("integrity digest mismatch", report)
 
-    # -- re-resolution after the installed generation moved -------------------
+    # -- an engine generation move does NOT force re-resolution (T-2239) ------
 
-    def test_re_resolution_after_generation_move(self):
+    def test_generation_move_keeps_the_closure_and_adds_no_receipt(self):
         from saipen_engine import operations as ops_mod
 
         rc, _, out = _run_cli(self.root, *_resolve_args("--run", RUN_OK))
@@ -380,13 +404,14 @@ class ExternalResolutionTests(unittest.TestCase):
                 resolution_reason="UPSTREAM_FIX_VERIFIED",
                 runs=[RUN_OK],
             )
+        # The closure stands, so the canonical answer is ALREADY_APPLIED: a
+        # receipt is evidence, not a cached verdict to be re-minted per build.
         self.assertTrue(result.ok, result.message)
-        self.assertEqual(result.code, "EXTERNAL_RESOLVED")
-        self.assertEqual(len(external_mod.existing_receipts(self.root)), 2)
+        self.assertEqual(result.code, "ALREADY_APPLIED")
+        self.assertEqual(len(external_mod.existing_receipts(self.root)), 1)
         board = self._board_text()
         self.assertIn("- [x] T-030", board)
-        self.assertNotIn(first_receipt.removesuffix(".json"), board)
-        self.assertIn("RE-RESOLVED", (self.root / ".saipen/LOG.md").read_text(encoding="utf-8"))
+        self.assertIn(first_receipt.removesuffix(".json"), board)
 
 
 if __name__ == "__main__":

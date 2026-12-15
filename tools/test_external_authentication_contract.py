@@ -365,10 +365,11 @@ class ExternalAuthenticationContractTests(unittest.TestCase):
         with patch.object(ext_mod, "engine_identity", return_value=moved):
             outcome = ext_mod.revalidate_external_dependencies(loc_repo, "tester", dry_run=False)
         self.assertEqual(outcome["revalidated"], 0)
-        self.assertEqual(len(outcome["still_blocked"]), 1)
-        self.assertEqual(
-            outcome["still_blocked"][0]["code"], "EXTERNAL_VERIFICATION_UNAUTHENTICATED"
-        )
+        # T-2239: a moved generation no longer refuses the closure; the receipt
+        # simply cannot be upgraded because it carries no authenticated argv.
+        self.assertEqual(outcome["still_blocked"], [])
+        self.assertEqual(len(outcome["drifted"]), 1)
+        self.assertIn("no authenticated argv", outcome["drifted"][0]["detail"])
 
     # ── dry run predicts, it does not resolve ────────────────────────────────
 

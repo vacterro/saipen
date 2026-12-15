@@ -320,9 +320,13 @@ def _diagnosis(remediation: dict, classification: str) -> dict:
     When an ordinary consequential action is refused and no automatic repair
     exists, the ONLY sanctioned behavior is read-only diagnosis plus, at most,
     the one specific canonical/operator-decision command -- never speculative
-    `stop`/`transition`/`goal`/`ticket`/Bash/Edit/Write probes to discover what
-    happens to be admitted. The machine-readable token is fixed so a host can
-    branch on it without prose parsing.
+    `stop`/`transition`/`goal`/`ticket` probes to discover what
+    happens to be admitted. T-2280 / SRC-461 SS5: the restriction is
+    TARGET-AWARE, never a ban on the session's general tools -- a blocked
+    protocol condition restricts the protocol's protected surfaces, while
+    independent engineering (source, docs, tests, local runs) continues under
+    the session's own capability. The machine-readable token is fixed so a host
+    can branch on it without prose parsing.
     """
     read_only = bool(remediation.get("read_only"))
     if classification in (CLASS_NON_SAIPEN, CLASS_VALID):
@@ -337,29 +341,49 @@ def _diagnosis(remediation: dict, classification: str) -> dict:
     if not read_only:
         return {"diagnosis": "NONE", "forbidden_probes": []}
     command = remediation.get("canonical_next_command")
-    instruction = "READ_ONLY_DIAGNOSIS_ONLY -- do not probe mutating verbs"
+    # T-2280 / SAIHANDOFF V F01: the Fleet projection mirrors the engine's
+    # scoped administrative contract -- never a global read-only mode. The
+    # reconciliation behind this verdict is read-only; the session is not.
+    instruction = (
+        "ADMINISTRATIVE_RECOVERY_REQUIRED -- the protocol's protected surfaces "
+        "(.saipen/LOG.md, .saipen/STATE.md, .saipen/BOARD.md, "
+        ".saipen/MANIFEST.json, .saipen/IDENTITY.md) must not be hand-mutated "
+        "while this condition holds"
+    )
     if command:
         instruction += (
-            f"; the only sanctioned mutation is the operator decision `{command}`"
+            f"; the only sanctioned protocol mutation is the operator decision `{command}`"
         )
     elif remediation.get("terminal_disposition"):
         instruction += (
-            f"; {remediation['terminal_disposition']} -- no local mutation can "
-            "reconstruct the missing truth"
+            f"; {remediation['terminal_disposition']} -- no local protocol "
+            "mutation can reconstruct the missing truth"
         )
+    instruction += (
+        "; the restriction is target-aware and never bans Bash/Edit/Write on "
+        "non-protected targets: continue independently authorized engineering "
+        "(source, docs, tests, local runs) under the session's own capability, "
+        "and do not stop the project solely because historical metadata is "
+        "incomplete -- repair or reconcile the affected administrative "
+        "operation instead"
+    )
     return {
-        "diagnosis": "READ_ONLY_DIAGNOSIS_ONLY",
-        "read_only_diagnosis_only": True,
+        "diagnosis": "ADMINISTRATIVE_RECOVERY_REQUIRED",
+        "read_only_diagnosis_only": False,
         "instruction": instruction,
         "forbidden_probes": [
             "saipen stop",
             "saipen transition",
             "saipen goal",
             "saipen ticket",
-            "Bash",
-            "Edit",
-            "Write",
+            "manual edit of .saipen/LOG.md",
+            "manual edit of .saipen/STATE.md",
+            "manual edit of .saipen/BOARD.md",
+            "manual edit of .saipen/MANIFEST.json",
+            "manual edit of .saipen/IDENTITY.md",
         ],
+        "restriction_scope": "protocol_surfaces",
+        "independent_engineering_available": True,
     }
 
 

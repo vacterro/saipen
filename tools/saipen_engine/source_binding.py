@@ -94,18 +94,22 @@ def citation_map(
     return {tid: found.get(tid) for tid in done_ids}
 
 
-def advisory(root: Path | str, *, events: list[dict] | None = None) -> dict:
+def advisory(
+    root: Path | str,
+    *,
+    events: list[dict] | None = None,
+    done_ids: list[str] | None = None,
+) -> dict:
     """The read-only block, or {} when the project declares no family / no DONE.
 
     ``events``: the caller's already-parsed complete history (sealed + active)
-    from one ``ProjectSnapshot`` pass. Absent -> this advisory reads history
-    itself (direct callers keep working); unreadable -> the historical safe
-    fallback {}. Passing events never re-reads a byte.
+    from one ``ProjectSnapshot`` pass. ``done_ids``: optional pre-parsed DONE
+    ticket ids from the caller's BOARD parse so status never re-parses BOARD.md.
     """
     base = Path(root)
     if not core_unit.declared(base):
         return {}
-    done = _done_ids(base)
+    done = list(done_ids) if done_ids is not None else _done_ids(base)
     if not done:
         return {}
     if events is None:

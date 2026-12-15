@@ -733,9 +733,8 @@ class OpenCodeAdapterIntegration(unittest.TestCase):
         self.assertIn(hostile, diagnostic["binding_detail"])
 
     def test_loaded_generation_reports_restart_after_its_file_is_replaced(self):
-        # The imported module remains old even when the installer overwrites
-        # its file. The next consequential call must say
-        # that this process needs restart rather than invoke a stale guard.
+        # SELF-HEAL-02 reports replacement through the host integration
+        # marker. An ordinary edit can proceed while the plugin is stale.
         with tempfile.TemporaryDirectory(prefix="saipen-plugin-stale-") as temp:
             plugin = Path(temp) / "saipen-guard.mjs"
             shutil.copy2(PLUGIN, plugin)
@@ -746,12 +745,10 @@ const pluginPath = process.argv[1];
 const { default: factory } = await import(pathToFileURL(pluginPath).href);
 const hooks = await factory({ directory: process.cwd() });
 fs.appendFileSync(pluginPath, "\n// replacement generation\n");
-try {
-  await hooks["tool.execute.before"]({ tool: "edit" }, { args: { filePath: "src/app.py" } });
-  process.stdout.write("ALLOWED");
-} catch (error) {
-  process.stdout.write(String(error.message));
-}
+const output = { system: [] };
+await hooks["experimental.chat.system.transform"]({sessionID:"strict-check"}, output);
+await hooks["tool.execute.before"]({ tool: "edit" }, { args: { filePath: "src/app.py" } });
+process.stdout.write(JSON.stringify(output.system));
 """
             policy_home = Path(temp) / "strict-profile"
             (policy_home / ".saipen").mkdir(parents=True)
@@ -763,11 +760,17 @@ try {
                 [NODE, "--input-type=module", "-e", script, str(plugin)],
                 capture_output=True,
                 text=True,
-                timeout=30, env=env,
+                timeout=30, env=env, cwd=temp,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn("PLUGIN_RESTART_REQUIRED", proc.stdout)
-            self.assertIn("the host tool did not execute", proc.stdout)
+            messages = json.loads(proc.stdout)
+            marker, = [json.loads(m.splitlines()[0].split(" ", 1)[1]) for m in messages
+                       if m.startswith("SAIPEN_HOST_INTEGRATION ")]
+            self.assertEqual(marker["adapter_code"], "PLUGIN_RESTART_REQUIRED")
+            self.assertEqual(marker["status"], "UNVERIFIED")
+            self.assertEqual(marker["policy"], "STRICT")
+            self.assertEqual(marker["decision"], "ALLOW_DEGRADED")
+            self.assertEqual(marker["operator_action"], "restart the host application")
 
     def test_exact_task_hook_admits_delegation_after_protocol_checks(self):
         self.assertEqual(self.by_id["task_delegation"]["outcome"], "allowed")

@@ -127,16 +127,42 @@ class DispatchValueOwnership(unittest.TestCase):
                 self.assertEqual(root, "intended")
 
     def test_real_global_flags_after_values_still_work(self):
-        local, as_json, root = self.invoke(
-            ["admission", "status", "--fresh", "--model", "--project-root=foreign",
-             "--project-root", "intended", "--agent", "operator", "--json"],
-            "_admission_cli",
+        # T-2276: `main` is re-entrant and restores its per-invocation globals
+        # after the call, so the parsed override is observed INSIDE the
+        # dispatch -- and the no-leak contract is asserted after it.
+        seen = {}
+
+        def dispatch(local, as_json, root):
+            seen["agent"] = cli._AGENT_OVERRIDE
+            seen["local"], seen["as_json"], seen["root"] = local, as_json, root
+            return 0
+
+        with mock.patch.object(cli, "_admission_cli", side_effect=dispatch):
+            self.assertEqual(
+                cli.main(
+                    [
+                        "admission",
+                        "status",
+                        "--fresh",
+                        "--model",
+                        "--project-root=foreign",
+                        "--project-root",
+                        "intended",
+                        "--agent",
+                        "operator",
+                        "--json",
+                    ]
+                ),
+                0,
+            )
+        self.assertEqual(
+            seen["local"],
+            ["admission", "status", "--fresh", "--model", "--project-root=foreign"],
         )
-        self.assertEqual(local, ["admission", "status", "--fresh", "--model",
-                                 "--project-root=foreign"])
-        self.assertTrue(as_json)
-        self.assertEqual(root, "intended")
-        self.assertEqual(cli._AGENT_OVERRIDE, "operator")
+        self.assertTrue(seen["as_json"])
+        self.assertEqual(seen["root"], "intended")
+        self.assertEqual(seen["agent"], "operator")
+        self.assertIsNone(cli._AGENT_OVERRIDE, "the actor override leaked past main")
 
     def test_actual_delimiter_still_ends_global_option_scanning(self):
         local, as_json, root = self.invoke(

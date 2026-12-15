@@ -25,10 +25,14 @@ SHAPES = (
         "test_successful_reverify_clears_only_the_current_tree_defect",
     ),
     (
+        # T-2309: T-2239 renamed the living owner in the same class/section;
+        # the shape is unchanged (a dependency generation move is never
+        # silent), only its expected polarity was corrected from non-green to
+        # reported drift while the receipt stays valid.
         "ticket satisfied by dependency upgrade",
         "test_external_resolution.py",
         "ExternalResolutionTests",
-        "test_dependency_rollback_turns_a_closure_non_green",
+        "test_dependency_rollback_is_reported_as_drift_not_invalidation",
     ),
     (
         "external protocol-home implementation verified locally",

@@ -74,11 +74,17 @@ class RegistrationTests(unittest.TestCase):
 
 
 class PlacementTests(unittest.TestCase):
-    def test_boot_loads_style_and_execution_before_first_output(self):
+    def test_boot_carries_the_compiled_style_contract_with_the_action(self):
+        # T-2310: the first-output contract travels as the compiled
+        # `presentation` block beside the action. BOOT names that block and
+        # keeps the canonical rule reference; it no longer makes two document
+        # reads a prerequisite for engineering.
         boot = (PROTOCOL / "BOOT.md").read_text(encoding="utf-8-sig")
-        self.assertIn("STYLE.md", boot)
-        self.assertIn("EXECUTION.md", boot)
-        self.assertIn("before any", boot)
+        self.assertIn("presentation", boot)
+        self.assertIn("STYLE.md/EXECUTION.md", boot)
+        self.assertIn("Execute the returned action first", boot)
+        self.assertIn("saipen response style", boot)
+        self.assertNotIn("before any chat", boot)
         # The reference to the canonical rule, not a duplicate schema.
         self.assertIn("EXEC-RESPONSE-01", boot)
 

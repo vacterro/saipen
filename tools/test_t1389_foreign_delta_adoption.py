@@ -131,6 +131,40 @@ def _predelta_script(blob: str, suffix: str) -> Path | None:
     return out
 
 
+def _python3_shim() -> Path:
+    """A `python3` that actually runs, prepended to the child's PATH.
+
+    T-2309: the pinned pre-delta sh blob selects an interpreter by
+    `command -v python3` alone. On this host that name resolves first to the
+    Windows Store App Execution Alias, which exits with "Python was not
+    found" -- so the red control never reached the behaviour it pins. The
+    pinned bytes are evidence and must not be rewritten; the host, not the
+    subject, gets a deterministic interpreter through a PATH shim using the
+    same interpreter running this suite.
+    """
+    bindir = _mkdir_temp() / "python3-bin"
+    bindir.mkdir()
+    shim = bindir / "python3"
+    shim.write_text(
+        "#!/bin/sh\nexec \"" + Path(sys.executable).as_posix() + "\" \"$@\"\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    shim.chmod(0o755)
+    probe = subprocess.run(
+        [_BASH, "-c", 'command -v python3 && python3 -c "print(1)"'],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, "PATH": str(bindir) + os.pathsep + os.environ.get("PATH", "")},
+        timeout=60,
+    )
+    if probe.returncode != 0 or probe.stdout.strip().splitlines()[-1:] != ["1"]:
+        raise unittest.SkipTest(f"python3 shim did not execute: {probe.stdout}{probe.stderr}")
+    return bindir
+
+
 def setUpModule() -> None:
     isolate_host_session()
 
@@ -252,6 +286,7 @@ class AgentsSurfaceTests(unittest.TestCase):
         home = self._home()
         env = _disposable_env(home)
         env["HOME"] = home.as_posix()
+        env["PATH"] = str(_python3_shim()) + os.pathsep + env.get("PATH", "")
         proc = subprocess.run(
             [_BASH, str(source / "bootstrap" / "inject.sh"), "--adapter", "freebuff"],
             capture_output=True, text=True, env=env, timeout=600,

@@ -110,6 +110,117 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _pid_alive(pid: int) -> bool:
+    """Best-effort liveness: True unless the process is PROVEN gone.
+
+    A diagnostic never claims a live writer is dead: an unreadable process
+    handle (access denied) counts as alive, and only a definite process lookup
+    failure counts as gone.
+    """
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if handle:
+                kernel32.CloseHandle(handle)
+                return True
+            return kernel32.GetLastError() == 5  # ERROR_ACCESS_DENIED = alive
+        except Exception:  # noqa: BLE001 - diagnostic only
+            return True
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _process_started_epoch(pid: int) -> float | None:
+    """When the process behind ``pid`` started (epoch seconds), or None.
+
+    Used to distinguish a real holder from a PID reused after a crash. Every
+    failure is answered as unknown -- this is diagnostic, never authority.
+    """
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class FileTime(ctypes.Structure):
+                _fields_ = [("low", ctypes.c_ulong), ("high", ctypes.c_ulong)]
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return None
+            try:
+                created = FileTime()
+                exited = FileTime()
+                kernel = FileTime()
+                user = FileTime()
+                ok = kernel32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(created),
+                    ctypes.byref(exited),
+                    ctypes.byref(kernel),
+                    ctypes.byref(user),
+                )
+                if not ok:
+                    return None
+                ticks = (created.high << 32) | created.low
+            finally:
+                kernel32.CloseHandle(handle)
+            return (ticks - 116444736000000000) / 10_000_000
+        except Exception:  # noqa: BLE001 - diagnostic only
+            return None
+    try:
+        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
+        fields = raw.rsplit(")", 1)[-1].split()
+        start_ticks = float(fields[19])
+        stat = Path("/proc/stat").read_text(encoding="utf-8", errors="replace")
+        boot = next(
+            float(line.split()[1]) for line in stat.splitlines() if line.startswith("btime ")
+        )
+        return boot + start_ticks / float(os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError, IndexError, KeyError):
+        return None
+
+
+def _epoch_iso(value: float | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        return (
+            datetime.fromtimestamp(value, timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _age_seconds(record: dict | None) -> float | None:
+    stamp = str((record or {}).get("acquired_at") or "").strip()
+    if not stamp:
+        return None
+    try:
+        parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return round(max(0.0, (datetime.now(timezone.utc) - parsed).total_seconds()), 1)
+
+
 def _holder_command() -> str:
     argv = list(sys.argv or [])
     if argv:
@@ -140,7 +251,7 @@ def _is_lock_contention(exc: OSError) -> bool:
     )
 
 
-def _write_holder_record(path: Path) -> dict | None:
+def _write_holder_record(path: Path, root: Path | None = None) -> dict | None:
     """Best-effort: record who holds the lock, for the next refusal to name.
 
     A sidecar, not the lock file: the lock file stays the permanent zero-byte
@@ -148,15 +259,20 @@ def _write_holder_record(path: Path) -> dict | None:
     unreadable to a diagnostic reader anyway. A failure here never fails the
     acquisition: identity is diagnostic, not part of the mutex.
 
-    Returns the record written (so :meth:`WriterLock.release` can withdraw
-    exactly its own bytes) or None.
+    The record carries the owner's PROCESS START TIME as well as the pid:
+    after a crash and a reboot a PID can be reused, and a diagnostic that
+    read the new process as "the holder" would name an innocent writer.
     """
     record = {
-        "schema": 1,
+        "schema": 2,
         "pid": os.getpid(),
         "acquired_at": _utc_now(),
         "command": _holder_command(),
+        "mode": "write",
+        "project_root": str(root) if root is not None else None,
+        "process_started_at": _epoch_iso(_process_started_epoch(os.getpid())),
     }
+    record = {key: value for key, value in record.items() if value is not None}
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     flags |= getattr(os, "O_BINARY", 0)
     flags |= getattr(os, "O_NOINHERIT", 0)
@@ -302,37 +418,72 @@ def lock_status(project_root: Path | str) -> dict:
 
     Never acquires the canonical writer lock and never creates the lock file,
     so `saipen status`/`saipen lock status` stay usable during a hold.
+
+    The projection answers the questions a stalled writer actually has: the
+    holder's pid AND process start time (so a reused PID is not blamed), how
+    long the lock has been held, the in-process waiters (cross-process waiters
+    cannot be observed without their cooperation and are declared as such),
+    and whether a bounded retry is safe at all -- never whether the lock file
+    should be deleted, which releases nothing.
     """
     root = Path(project_root)
+    try:
+        resolved_root = str(root.resolve())
+    except (OSError, ValueError):
+        resolved_root = str(root)
     path = root / LOCK_DIR / "core.lock"
     payload = {
         "ok": True,
         "code": "LOCK_STATUS",
         "path": f"{LOCK_DIR}/core.lock",
+        "project_root": resolved_root,
+        "mode": "write",
         "held": False,
         "state": "free",
         "holder": None,
+        "waiting": [],
+        "waiting_scope": "in-process",
     }
+    try:
+        from .paths import project_identity, project_lineage_identity
+
+        payload["project_identity"] = project_identity(root)
+        payload["project_lineage"] = project_lineage_identity(root)
+    except (OSError, ValueError):
+        payload["project_identity"] = None
+        payload["project_lineage"] = None
     try:
         target = os.path.normcase(str(path))
     except OSError:
         target = ""
-    with _HOLDERS_GUARD:
-        in_process = next(
-            (
-                holder
+
+    def _in_process_matches() -> list[dict]:
+        with _HOLDERS_GUARD:
+            return [
+                {"pid": os.getpid()}
                 for holder in _WRITER_HOLDERS.values()
                 if os.path.normcase(str(getattr(holder, "path", ""))) == target
-            ),
-            None,
-        )
+            ]
+
+    in_process = _in_process_matches()
     record = _read_holder_record(_holder_record_path(path))
-    if in_process is not None:
+    if in_process:
+        holder_view = dict(record or {})
+        holder_view.setdefault("pid", os.getpid())
+        holder_view.setdefault("mode", "write")
+        holder_view["alive"] = True
+        holder_view.setdefault(
+            "process_started_at", _epoch_iso(_process_started_epoch(os.getpid()))
+        )
         payload.update(
             {
                 "held": True,
                 "state": "held",
-                "holder": record,
+                "holder": holder_view,
+                "held_for_seconds": _age_seconds(record),
+                "holder_alive": True,
+                "retry_safe": True,
+                "waiting": [row for row in in_process[1:]],
                 "detail": (
                     f"the project writer lock is held by this process (pid {os.getpid()})"
                 ),
@@ -344,6 +495,7 @@ def lock_status(project_root: Path | str) -> dict:
         payload.update(
             {
                 "state": "unknown",
+                "retry_safe": False,
                 "detail": (
                     "cannot probe the project writer lock without following or "
                     "mutating its path; report this path for inspection"
@@ -352,11 +504,25 @@ def lock_status(project_root: Path | str) -> dict:
         )
         return payload
     if locked:
+        alive = _pid_alive(int(record["pid"])) if record else None
+        holder_view = dict(record) if record else None
+        if holder_view is not None:
+            holder_view["alive"] = alive
+            recorded_start = holder_view.get("process_started_at")
+            live_start = _epoch_iso(_process_started_epoch(int(record["pid"])))
+            if recorded_start and live_start and recorded_start != live_start:
+                # Same PID, different process: a crash left the sidecar behind
+                # and the number now belongs to an innocent process.
+                holder_view["reused"] = True
+                alive = None
         payload.update(
             {
                 "held": True,
                 "state": "held",
-                "holder": record,
+                "holder": holder_view,
+                "held_for_seconds": _age_seconds(record),
+                "holder_alive": alive,
+                "retry_safe": True,
                 "detail": (
                     f"lock held by pid {record['pid']} since "
                     f"{record.get('acquired_at') or 'an unrecorded time'} running "
@@ -368,7 +534,10 @@ def lock_status(project_root: Path | str) -> dict:
             }
         )
         return payload
-    payload["last_holder"] = record
+    payload["last_holder"] = dict(record) if record else None
+    if record:
+        payload["last_holder"]["alive"] = _pid_alive(int(record["pid"]))
+    payload["retry_safe"] = True
     payload["detail"] = (
         "the project writer lock is free"
         + (
@@ -752,7 +921,9 @@ class WriterLock:
                 if not _is_lock_contention(exc):
                     raise
                 raise WriterBusy(_holder_detail(None)) from exc
-            self._holder_record = _write_holder_record(_holder_record_path(self.path))
+            self._holder_record = _write_holder_record(
+                _holder_record_path(self.path), root=self._root
+            )
         except BaseException as exc:
             if self._handle is not None:
                 self._handle.close()

@@ -11,6 +11,11 @@ from pathlib import Path
 
 from tools.saipen_engine import xpatch
 
+try:
+    from test_hermetic_env import force_rmtree
+except ImportError:
+    from tools.test_hermetic_env import force_rmtree
+
 
 T0 = "2026-09-01T10:00:00Z"
 T1 = "2026-09-01T11:00:00Z"
@@ -19,9 +24,9 @@ T2 = "2026-09-01T12:00:00Z"
 
 class XPatchCommitSurvivalTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="saipen-xpatch-survival-")
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self._base = Path(tempfile.mkdtemp(prefix="saipen-xpatch-survival-"))
+        self.addCleanup(force_rmtree, self._base)
+        self.root = self._base
         (self.root / ".saipen").mkdir()
         (self.root / ".saipen/IDENTITY.md").write_text(
             "---\nproject_lineage: lineage-" + "a" * 32 + "\n---\n", encoding="utf-8"
@@ -147,7 +152,7 @@ class XPatchCommitSurvivalTests(unittest.TestCase):
         for eol in ("crlf", "lf"):
             with self.subTest(core_eol=eol):
                 base = Path(tempfile.mkdtemp(prefix=f"saipen-eol-{eol}-"))
-                self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+                self.addCleanup(force_rmtree, base)
                 root = base / "project"
                 shutil.copytree(self.pristine, root)
                 self.root = root

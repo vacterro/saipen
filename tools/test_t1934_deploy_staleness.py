@@ -49,7 +49,7 @@ from test_hermetic_env import isolate_host_session  # noqa: E402
 #: Spelled here so a host the installer cannot act on never silently enters the
 #: matrix below; `test_the_matrix_covers_every_host_the_installer_accepts`
 #: pins this list against the installer itself.
-INSTALLER_HOSTS = ("claude", "codex", "gemini", "kiro", "zaicode")
+INSTALLER_HOSTS = ("antigravity", "claude", "codex", "gemini", "kiro", "zaicode")
 
 #: A source root that proves a generation needs the manifest-declared surface,
 #: not only the artifact under test (T-1342 compares generations, not paths).

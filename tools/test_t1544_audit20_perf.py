@@ -100,6 +100,9 @@ class ResolveCacheTests(unittest.TestCase):
         first = admission._resolve_cached(bare, None)
         self.assertFalse(first.ok, first)
         (bare / ".saipen").mkdir()
+        (bare / ".saipen" / "IDENTITY.md").write_text(
+            identity_file_content(new_project_lineage()), encoding="utf-8"
+        )
         second = admission._resolve_cached(bare, None)
         self.assertTrue(second.ok, f"a stale refusal outlived the project: {second}")
         self.assertEqual(Path(second.root).resolve(), bare.resolve())

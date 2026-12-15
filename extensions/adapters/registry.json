@@ -233,7 +233,7 @@
       "hook_install_surface": "~/.zcode/hooks/saipen-guard.py",
       "hook_artifact": "extensions/adapters/zaicode/saipen-guard.py",
       "hook_installer": "tools/install_host_guard.py",
-      "hook_surface_note": "ZAICODE loads this process hook from ~/.zcode/cli/config.json and runs it as argv with shell:false, which is why the installer writes it with HOOK_BOOTSTRAP and the broker's max_shells:0 policy. The SKILL and instruction surfaces stay inside ZAICODE_HOME (the isolated home); the hook config is the operator profile's ~/.zcode because that is the file the running host reads. Without this declaration the canonical injector skipped the hook step entirely and runtime_bootstrap.hook_problems answered [] at any drift, so a repaired artifact never reached the operator (T-1934/T-1935).",
+      "hook_surface_note": "ZAICODE loads this process hook from ~/.zcode/cli/config.json and runs it as argv with shell:false, which is why the installer writes it with HOOK_BOOTSTRAP and the broker's max_shells:0 policy. One artifact serves TWO events: UserPromptSubmit is the authenticated operator-ingress transport, Stop is the native iteration boundary (T-2232) where the host continues the same session on a `continue: true` answer. The SKILL and instruction surfaces stay inside ZAICODE_HOME (the isolated home); the hook config is the operator profile's ~/.zcode because that is the file the running host reads. Without this declaration the canonical injector skipped the hook step entirely and runtime_bootstrap.hook_problems answered [] at any drift, so a repaired artifact never reached the operator (T-1934/T-1935).",
       "freshness_surfaces": [
         "skill",
         "instruction",
@@ -242,7 +242,7 @@
       "declared_strength": "ADVISORY",
       "response_enforcement": "ADVISORY",
       "response_hook": null,
-      "response_enforcement_note": "No final-response hook surface is installed for this host.",
+      "response_enforcement_note": "No final-response gate is installed for this host. The Stop hook is the iteration controller (continue/stop), not a response-form gate: it cannot retract text the host already rendered.",
       "artifact_version": null,
       "install": {
         "home": "$ZAICODE_HOME/.zcode",
@@ -254,7 +254,7 @@
       "stop_output_interception": "NONE",
       "admission_enforcement": "ADVISORY",
       "style_enforcement": "ADVISORY",
-      "admission_enforcement_note": "No final-response or delivery hook surface is installed for this host: protocol admission and chat style reach the model as instructions only.",
+      "admission_enforcement_note": "No admission or style hook surface runs on this host: the installed Stop hook continues an iteration and never admits ingress or enforces chat form, so protocol admission and chat style still reach the model as instructions only.",
       "execution_capabilities": {
         "silent_tool_continuation": "ADVISORY",
         "intermediate_text_suppression": "ADVISORY",
@@ -283,7 +283,7 @@
         ],
         "executor_admission": "saipen_engine.iteration_verdict.admit_normalized + host_iteration.admit_candidates/admit_one -- STATE requires plus process_execution/patch_application, normalized per switch, never inferred from model identity",
         "goal_complete_gate": "saipen_engine.iteration_verdict.verdict_allows_goal_complete_ui -- true on known-schema VALID_TERMINAL with proven terminality only",
-        "enforcement": "ADVISORY -- no iteration gate is installed on this host; the native controller must query `saipen iteration` before printing goal-complete, and must reroute (never block the project) on EXECUTOR_CAPABILITY_MISMATCH. Reference wiring proven SAIPEN-side only (E2E-01..E2E-10); see .saipen/evidence/T-1619-zaicode-handoff.md"
+        "enforcement": "ADVISORY at the render boundary, INSTALLED at the turn boundary (T-2232) -- the Stop hook queries `saipen iteration --json` after every model turn and answers the host's `continue: true` on AUTO_KICK, so the next iteration runs in the same session without a manual cc. It is bounded by the host's Stop-hook continuation limit and refuses to kick a re-entry whose STATE last_event did not move; OPERATOR_WAIT and VALID_TERMINAL are never kicked, and an unreadable verdict allows the stop. Response text stays post-render ADVISORY (a Stop hook cannot retract rendered text). Reroute, never block the project, on EXECUTOR_CAPABILITY_MISMATCH; see .saipen/evidence/T-1619-zaicode-handoff.md"
       },
       "routine_launch": "native ZAICODE launch; no SAIPEN seat, wrapper or launcher is required",
       "auto_recovery": "NONE",
@@ -610,25 +610,32 @@
         "~/.gemini/config/plugins/*/skills/saipen"
       ],
       "blocking_capability": false,
-      "hook_install_surface": null,
-      "hook_artifact": null,
+      "hook_install_surface": "~/.gemini/hooks/antigravity-saipen-guard.py",
+      "hook_artifact": "extensions/adapters/antigravity/saipen-guard.py",
+      "hook_config_surface": "~/.gemini/config/hooks.json",
+      "hook_installer": "tools/install_host_guard.py",
+      "hook_surface_note": "Executable native Antigravity (agy.exe) transport for authenticated operator ingress via PreInvocation and PreToolUse (run_command). Antigravity spawns hooks from ~/.gemini/config/hooks.json via cmd /s /c on Windows (sh -c on POSIX) using HOOK_BOOTSTRAP; the separated host-authority broker verifies Google LLC Authenticode signing on agy.exe, a single strict cmd /c shell with zero metacharacters, and shipped hook bytes.",
       "freshness_surfaces": [
-        "skill"
+        "skill",
+        "hook"
       ],
       "declared_strength": "ADVISORY",
       "response_enforcement": "ADVISORY",
       "response_hook": null,
       "response_enforcement_note": "No final-response hook surface is installed for this host.",
-      "artifact_version": null,
+      "artifact_version": 1,
       "install": {
         "home": "~/.gemini/config/plugins",
-        "bespoke": "antigravity-plugins"
+        "bespoke": "antigravity-plugins",
+        "hook": "~/.gemini/hooks/antigravity-saipen-guard.py"
       },
-      "pre_output_interception": "NONE",
+      "pre_output_interception": "PROMPT_LEVEL",
       "stop_output_interception": "NONE",
       "admission_enforcement": "ADVISORY",
+      "admission_authority": "tools/saipen_engine/host_authority_broker.py",
+      "admission_recovery": "tools/saipen_engine/host_authority_client.py",
       "style_enforcement": "ADVISORY",
-      "admission_enforcement_note": "No final-response or delivery hook surface is installed for this host: protocol admission and chat style reach the model as instructions only.",
+      "admission_enforcement_note": "Authenticated operator-origin ingress via separated host-authority broker on PreInvocation and PreToolUse (Google-signed agy.exe -> single strict hook shell -> shipped guard artifact). Final-response and chat-style enforcement remain advisory.",
       "execution_capabilities": {
         "silent_tool_continuation": "ADVISORY",
         "intermediate_text_suppression": "ADVISORY",
@@ -640,15 +647,15 @@
       "operator_ingress_capability": {
         "exact_before_work_projection": "LAUNCH_CARRIER_ONLY",
         "witness_without_launch_carrier": "model_supplied",
-        "transport_obligation": "PAYLOAD_FIDELITY_NOT_OPERATOR_IDENTITY",
-        "local_candidate_policy": "P2_OR_LOWER_NO_PREEMPTION_OR_GOAL_RESET",
-        "host_prompt_available": false,
-        "prompt_to_work_binding": "NOT_INSTALLED",
+        "transport_obligation": "AUTHENTICATED_OPERATOR_ORIGIN",
+        "local_candidate_policy": "NATIVE_INGRESS_REQUIRED",
+        "host_prompt_available": true,
+        "prompt_to_work_binding": "INSTALLED",
         "response_depth_carrier": "LAUNCH_CARRIER_ONLY"
       },
       "visible_prevention": "ADVISORY_OR_UNAVAILABLE",
-      "routine_launch": "native Antigravity plugins launch; no SAIPEN seat, wrapper or launcher is required",
-      "auto_recovery": "NONE",
+      "routine_launch": "native Antigravity launch (agy.exe / IDE); no SAIPEN seat, wrapper or launcher is required",
+      "auto_recovery": "AUTHORITY_RESTART_THEN_DEGRADE",
       "degraded_mode": "NOT_APPLICABLE",
       "question_enforcement": "ADVISORY",
       "question_hook": null,

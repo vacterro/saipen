@@ -149,10 +149,18 @@ def system_correction_error(root: Path, ticket: dict, events, reason: str) -> st
 
     fields = ticket.get("fields") or {}
     receipts = [r.strip() for r in str(fields.get("source_receipts") or "").split(",") if r.strip()]
-    if not receipts:
-        return "system correction requires an integrity-checked source receipt"
+    # T-2234: a parsing artifact minted by an accidental CLI invocation has no
+    # Source to integrity-check. Its canonical non-work classification event IS
+    # the authority; requiring an invented receipt is what left T-1321/T-1195/
+    # T-1172/T-1155 with "no canonical route retires a Work row". A receipt,
+    # when present, is still validated below. Every other system correction
+    # keeps the receipt requirement.
     if reason == REASON_NON_WORK and non_work_event(ticket["id"], events) is None:
         return "INVALID_INVOCATION requires its canonical non-work classification event"
+    if not receipts:
+        if reason == REASON_NON_WORK:
+            return None
+        return "system correction requires an integrity-checked source receipt"
     if reason == REASON_FALSE_AUTHORITY and fields.get("user_explicit") != "true":
         return "false-authority correction requires the original user_explicit projection"
     if reason == REASON_FALSE_AUTHORITY and any(
@@ -1325,21 +1333,44 @@ def _history_errors_for(root: Path, records: dict) -> list[str]:
     except Exception as exc:  # any history fault fails the check closed
         return [f"retired ticket history unverifiable: {exc}"]
     events = {event["event"]: event for event in snapshot.events}
+    try:
+        from .history_retention import retired_before
+
+        boundary = retired_before(root)
+    except (OSError, ValueError):
+        boundary = None
     errors: list[str] = []
     for ticket_id, record in sorted(records.items()):
-        errors.extend(retirement_history_errors(ticket_id, record, events))
+        errors.extend(retirement_history_errors(ticket_id, record, events, retired_before=boundary))
     return errors
 
 
-def retirement_history_errors(ticket_id: str, record: dict, events: dict) -> list[str]:
+def retirement_history_errors(
+    ticket_id: str, record: dict, events: dict, retired_before: int | None = None
+) -> list[str]:
     """The events a record cites exist and say what the record says.
 
     The forensic record is a projection of the append-only LOG. A record whose
     retirement event is missing, names other Work, or tells another story was
     not written by the transaction it claims.
+
+    SAIHANDOFF 30.11.26: a citation to an event INSIDE an owner-accepted
+    retired range cannot be proven from surviving history -- and that absence
+    is the accepted retention boundary, not a current corruption. Those
+    citations are reported as accepted (the project's `history_status` says
+    PARTIAL_ACCEPTED); a citation ABOVE the boundary stays a hard error, so
+    current-ledger integrity is never excused.
     """
     label = f"retired ticket record {ticket_id}"
     errors: list[str] = []
+
+    def _retired(number: int | None) -> bool:
+        return (
+            retired_before is not None
+            and number is not None
+            and int(number) < int(retired_before)
+        )
+
     retired = _event_number(record.get("retirement_event"))
     bound = _event_number(record.get("evidence_bound_event"))
     evidence = record.get("evidence") or {}
@@ -1350,6 +1381,11 @@ def retirement_history_errors(ticket_id: str, record: dict, events: dict) -> lis
 
     retire_event = events.get(retired) if retired is not None else None
     if retire_event is None:
+        if _retired(retired):
+            # The retirement transaction itself predates the surviving
+            # history: nothing current can be verified from it, and the
+            # operator accepted exactly that loss. Report nothing.
+            return []
         errors.append(
             f"{label} cites retirement event {record.get('retirement_event')}, absent from LOG"
         )
@@ -1378,10 +1414,11 @@ def retirement_history_errors(ticket_id: str, record: dict, events: dict) -> lis
     if bound is not None and retired is not None and bound != retired:
         bind_event = events.get(bound)
         if bind_event is None:
-            errors.append(
-                f"{label} cites evidence binding {record.get('evidence_bound_event')}, "
-                "absent from LOG"
-            )
+            if not _retired(bound):
+                errors.append(
+                    f"{label} cites evidence binding {record.get('evidence_bound_event')}, "
+                    "absent from LOG"
+                )
         else:
             text = str(bind_event.get("text") or "")
             if (
@@ -1406,13 +1443,22 @@ def retirement_history_errors(ticket_id: str, record: dict, events: dict) -> lis
     for field in ("discovery_event",):
         number = _event_number(record.get(field))
         if record.get(field) is not None and (number is None or number not in events):
-            errors.append(f"{label} {field} {record.get(field)} is absent from LOG")
+            if not _retired(number):
+                errors.append(f"{label} {field} {record.get(field)} is absent from LOG")
     if evidence.get("kind") == "event":
         number = _event_number(evidence.get("ref"))
         if number is None or number not in events:
-            errors.append(f"{label} evidence event {evidence.get('ref')} is absent from LOG")
+            if not _retired(number):
+                errors.append(f"{label} evidence event {evidence.get('ref')} is absent from LOG")
     prior = [e for n, e in events.items() if retired is not None and n < retired]
-    if reason == REASON_NON_WORK and non_work_event(ticket_id, prior) is None:
+    # The prior slice is incomplete whenever the accepted boundary cuts inside
+    # it: a missing non-work classification may simply be retired history, so
+    # that specific finding is only provable above the boundary.
+    if (
+        reason == REASON_NON_WORK
+        and non_work_event(ticket_id, prior) is None
+        and (retired_before is None or (retired is not None and retired <= retired_before))
+    ):
         errors.append(f"{label} has no prior canonical non-work classification")
     if reason == REASON_FALSE_AUTHORITY and any(
         e.get("ticket") == ticket_id

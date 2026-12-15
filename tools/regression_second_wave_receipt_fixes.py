@@ -475,7 +475,9 @@ def test_resolved_collect_linkage() -> None:
         "resolution": "accept_live",
         "resolved_at": "2026-08-20T00:00:01Z",
         "resolver_agent": "test-agent",
-        "resolution_applied_targets": [_TARGET["path"]],
+        "resolution_applied_targets": [
+            _TARGET["path"], ".saipen/LOG.md", ".saipen/BOARD.md", ".saipen/STATE.md"
+        ],
         "resolution_skipped_targets": [],
         "resolution_evidence": "live accepted",
     }
@@ -483,11 +485,11 @@ def test_resolved_collect_linkage() -> None:
     root = Path(tempfile.mkdtemp())
     _write_receipt(
         root,
-        "collect-resolved",
+        "sub-collect-aaaa1111",
         "sub_collect",
         status="RESOLVED",
         ns="settled",
-        extra=resolution,
+        extra={**resolution, "targets": [dict(_TARGET), {"path": ".saipen/LOG.md", "role": "log", "before_hash": "", "after_hash": "x", "applied": True, "action": "write", "content": "{}"}, {"path": ".saipen/BOARD.md", "role": "board", "before_hash": "", "after_hash": "x", "applied": True, "action": "write", "content": "{}"}, {"path": ".saipen/STATE.md", "role": "state", "before_hash": "", "after_hash": "x", "applied": True, "action": "write", "content": "{}"}]},
     )
     collected, links = _collect_linkage(root)
     check(
@@ -502,11 +504,11 @@ def test_resolved_collect_linkage() -> None:
     partial["resolution_skipped_targets"] = [_TARGET["path"]]
     _write_receipt(
         root2,
-        "collect-partial",
+        "sub-collect-bbbb2222",
         "sub_collect",
         status="RESOLVED",
         ns="settled",
-        extra=partial,
+        extra={**partial, "targets": [dict(_TARGET), {"path": ".saipen/LOG.md", "role": "log", "before_hash": "", "after_hash": "x", "applied": True, "action": "write", "content": "{}"}, {"path": ".saipen/BOARD.md", "role": "board", "before_hash": "", "after_hash": "x", "applied": True, "action": "write", "content": "{}"}, {"path": ".saipen/STATE.md", "role": "state", "before_hash": "", "after_hash": "x", "applied": True, "action": "write", "content": "{}"}]},
     )
     collected2, links2 = _collect_linkage(root2)
     check(

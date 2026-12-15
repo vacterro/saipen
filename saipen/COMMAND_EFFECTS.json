@@ -142,6 +142,7 @@
         "renew-external": "EXECUTION",
         "reasoning": "EXECUTION",
         "repair-metadata": "RECOVERY",
+        "reblock": "RECOVERY",
         "detach-needs": "RECOVERY"
       }
     },
@@ -288,12 +289,33 @@
         "confirm": "EXECUTION"
       }
     },
+    "hygiene": {
+      "default": "DIAGNOSTIC",
+      "subcommands": {
+        "init": "EXECUTION",
+        "clean": "EXECUTION",
+        "migrate": "EXECUTION"
+      }
+    },
     "continue": "EXECUTION",
     "claim": "EXECUTION",
     "transition": "EXECUTION",
     "checkpoint": "EXECUTION",
     "attempt": "EXECUTION",
-    "goal": "EXECUTION",
+    "goal": {
+      "default": "EXECUTION",
+      "subcommands": {
+        "propose": "DIAGNOSTIC",
+        "status": "DIAGNOSTIC",
+        "list": "DIAGNOSTIC",
+        "eval": "DIAGNOSTIC",
+        "authorize": "EXECUTION",
+        "pause": "EXECUTION",
+        "resume": "EXECUTION",
+        "add": "EXECUTION",
+        "replenish": "EXECUTION"
+      }
+    },
     "build": "EXECUTION",
     "plan": "EXECUTION",
     "set": "EXECUTION",
@@ -322,6 +344,19 @@
       }
     },
     "gpu": "DIAGNOSTIC",
+    "gc": {
+      "default": "RECOVERY",
+      "subcommands": {
+        "status": "RECOVERY",
+        "audit": "RECOVERY",
+        "assess": "RECOVERY",
+        "inventory": "RECOVERY",
+        "plan": "RECOVERY",
+        "run": "EXECUTION",
+        "maintenance": "EXECUTION",
+        "repair": "EXECUTION"
+      }
+    },
     "lock": {
       "default": "DIAGNOSTIC",
       "subcommands": {

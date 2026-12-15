@@ -112,7 +112,8 @@ host. One owner each:
 Claude profile conflation (T-1635): doctor lists default, `CLAUDE_CONFIG_DIR`,
 registered launcher `env.CLAUDE_CONFIG_DIR` and sibling `.claude-*` directories
 separately. `saipen host repair --host claude --profile PATH` installs only the
-named profile; other profiles are observed only. Hook proof uses the host
+named profile; a bare repair also converges the home's live `.claude-*`
+profiles and starts the authority from a current copy. Hook proof uses the host
 process's observed profile, never the authority service's environment.
 Credentials are neither read nor copied.
 

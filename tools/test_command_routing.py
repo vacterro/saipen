@@ -41,6 +41,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 from saipen_engine import commands as CM  # noqa: E402
+from test_hermetic_env import arm_goal_budget  # noqa: E402
 
 PROTOCOL_DIR = TOOLS.parent / "saipen"
 SAIPEN_PY = TOOLS / "saipen.py"
@@ -102,6 +103,12 @@ RETIRED_TOKENS = ("ss",)
 def table():
     return CM.load_shortcut_table(PROTOCOL_DIR)
 
+
+
+def setUpModule() -> None:
+    # T-2271: this module's fixtures assert the ARMED goal-valve contract, while
+    # the shipped registry default is off; pin the session switch for the module.
+    arm_goal_budget()
 
 class CommandRoutingTests(unittest.TestCase):
     # ── 1. Bare shortcut ────────────────────────────────────────────────
@@ -1391,6 +1398,14 @@ class StorageArityRoutingTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.project = Path(self._tmp.name) / "proj"
         (self.project / ".saipen").mkdir(parents=True)
+        # T-2378: an empty `.saipen/` is a runtime namespace, not a project.
+        # The project-bound store verb needs a real top-level project file.
+        (self.project / ".saipen" / "STATE.md").write_text(
+            "---\nphase: DONE\ntask: none\nnext_action: none\nblocker: none\n"
+            "agent: test-agent\nsaipen_version: 7\nschema_version: 3\n"
+            "mode: full\nupdated: 2026-09-12T00:01:00Z\n---\n",
+            encoding="utf-8",
+        )
 
     def _invoke(self, *args: str):
         return self._invoke_at(self.project, *args)

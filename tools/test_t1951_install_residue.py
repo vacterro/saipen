@@ -191,7 +191,9 @@ class ARollbackKeepsTheBindingsOnTheGenerationItLeftBehindTests(unittest.TestCas
         self._broken = None
 
     def tearDown(self) -> None:
-        shutil.rmtree(self._base, ignore_errors=True)
+        from test_hermetic_env import force_rmtree
+
+        force_rmtree(self._base)
 
     def _hook(self) -> Path:
         return self.box.home / ".gemini" / "hooks" / "saipen-guard.py"

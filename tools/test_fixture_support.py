@@ -76,6 +76,25 @@ def current_style_contract(install_root: str | Path | None = None) -> str:
 CURRENT_STYLE_CONTRACT = current_style_contract()
 
 
+def checked_discovery_evidence(generation: str = "gen-current") -> dict:
+    """Explicit simulated discovery observations for disposable classifier tests.
+
+    T-2040: an empty queue certifies exhaustion only when every discovery source
+    was actually checked. This builds that explicit envelope; absence of the
+    envelope must stay INCOMPLETE_DISCOVERY, never quiescence.
+    """
+    from saipen_engine.work_exhaustion import ALL_WORK_SOURCES, CLEAN_VERIFIED
+
+    return {
+        name: {
+            "source_generation": generation,
+            "last_checked_generation": generation,
+            "eligibility_result": CLEAN_VERIFIED,
+        }
+        for name in ALL_WORK_SOURCES
+    }
+
+
 def operator_request_env(text: str) -> dict[str, str]:
     """Transport integrity only; these variables do not authenticate a human.
 

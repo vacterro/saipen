@@ -138,7 +138,18 @@ class PrematureHandbackRegressionTests(unittest.TestCase):
     def test_ac05_genuine_full_goal_terminal_verdict(self):
         """AC-05: genuine full-goal terminal verdict -> VALID_TERMINAL, completion UI once."""
         root = make_test_project(phase="DONE", task="none", next_action="IDLE", tickets_todo=[])
-        verdict = IV.project_iteration_verdict(root)
+        # The verdict mapping is this test's subject; the discovery census that
+        # certifies quiescence in production is owned by the T-2040 suites, and
+        # this synthetic non-git fixture cannot produce HUNT evidence.
+        from saipen_engine import continuation_assessment as CA
+        from unittest import mock
+
+        terminal = CA._make_assessment(
+            CA.QUIESCENT, action="saipen status", reason="maintain",
+            detail="fixture terminal state",
+        )
+        with mock.patch.object(CA, "assess_continuation", return_value=terminal):
+            verdict = IV.project_iteration_verdict(root)
         self.assertEqual(verdict["decision"], iteration.VALID_TERMINAL)
         self.assertTrue(verdict["goal_complete"])
         act1 = self.ctrl.on_model_turn_finished(verdict)

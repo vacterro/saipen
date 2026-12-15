@@ -161,6 +161,7 @@ def route_violation(
     *,
     state: dict | None = None,
     goal_counters: dict | None = None,
+    root=None,
 ) -> str | None:
     """Why the audit route was not followed, or None when it was.
 
@@ -178,15 +179,18 @@ def route_violation(
         empty_todo = tickets is not None and not any(
             ticket.get("section") == "## TODO" for ticket in tickets.values()
         )
-        brake = binding_brake(state, empty_todo=empty_todo)
+        brake = binding_brake(state, empty_todo=empty_todo, root=root)
+        wait_category = parse_wait(current)
         if brake is not None and (
             brake[0] != "wait"
-            or parse_wait(current) != "safety valve"
-            or goal_valve_wait_is_proven(state, goal_counters)
+            or (wait_category is not None and wait_category != "safety valve")
+            or goal_valve_wait_is_proven(state, goal_counters, root=root)
         ):
             # Same priority owner as route_next and mutation admission. A
             # safety-valve exception additionally needs canonical counter
-            # evidence; neither a WAIT string nor invented STATE counts earn it.
+            # evidence; neither a WAIT string nor invented STATE counts earn it,
+            # and an illegal WAIT category (parse_wait is None, e.g. scope
+            # selection) must never borrow an exhausted-budget brake.
             return None
     if current == routed or live_continuation(current, doing_ids):
         return None

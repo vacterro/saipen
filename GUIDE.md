@@ -41,7 +41,7 @@ Agent creates `.saipen/`. Start planning.
 | `saipen continue` | Wake up, read state, execute next action |
 | `saipen stop` | Checkpoint work, hand back control |
 | `saipen status` | Report current board state, no code touch |
-| `saipen goal <text>` | New objective. Agent plans, builds, tests, ships autonomously. Then HUNT→ADD loop until mature or capped (3 waves / 20 tickets) |
+| `saipen goal <text>` | New objective. Agent plans, builds, tests, ships autonomously. Then HUNT→ADD loop until mature. Optional goal budget (off by default): when explicitly armed, its checkpoint (shipped 3 waves / 20 tickets) pauses the run for `cc` |
 | `saipen plan [text]` | Generate task list. Bare = autonomous proposal |
 | `saipen clean` | Scrub repo: prune done tickets, delete orphans, fix paths |
 | `saipen translate` | Build 32-language bundle in isolated `.saipen/saitranslate/`. Safe. |
@@ -76,7 +76,7 @@ promoted only for verified, reusable lessons that can change a future decision.
 A cold agent uses the generated `KNOWLEDGE/INDEX.md` to load the smallest relevant
 active set; `saipen knowledge index` rebuilds that deletable projection.
 
-Kitchen (`.saipen/kitchen/`) = scratchpad. Half-finished files. Agent dies? Next one picks up from kitchen.
+Kitchen (`.saipen/kitchen/`) = protocol scratchpad. Half-finished files. Agent dies? Next one picks up from kitchen. Ordinary project scratch does not belong there: use the registered `_work/<class>/run-<id>/` workspace with its `RUN.json` owner marker.
 
 ## Messy folder? Normal
 

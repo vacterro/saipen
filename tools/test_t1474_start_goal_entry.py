@@ -16,7 +16,9 @@ the LOG (CORE 1.5) and repairs a hand-set STATE value back to it.
 
 from __future__ import annotations
 
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -26,7 +28,7 @@ if str(TOOLS) not in sys.path:
 
 from saipen_engine import codec  # noqa: E402
 from saipen_engine.state import parse_state  # noqa: E402
-from test_hermetic_env import isolate_host_session  # noqa: E402
+from test_hermetic_env import force_rmtree, isolate_host_session  # noqa: E402
 from test_t1363_zero_manual_entry import cli as transport_cli, project, valve_project  # noqa: E402
 
 TASK = "add a one-line docstring to the top of src/app.py"
@@ -150,18 +152,57 @@ class NotAnEntryTests(unittest.TestCase):
 class ContinuationIsNotAnEntryTests(unittest.TestCase):
     """T-1566: a target-free continuation cannot preempt unfinished goal Work."""
 
-    def active(self):
-        root = spent_project(self, "goal", 1, 5)
+    _active_template: Path | None = None
+    _active_ticket: str | None = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        # Build the active BUILD-phase goal project ONCE via the exact same five
+        # real CLI calls (`start`, `transition BUILD`, `checkpoint DEC` x2,
+        # `status`), then give each subtest its own isolated filesystem copy.
+        # Avoids repeating 70 identical CLI subprocesses across 14 subtests
+        # while every subtest still executes real CLI commands against a fresh
+        # copy of the real canonical state.
+        root = project(
+            None,
+            log=spent_log(1, 5),
+            execution_intent="goal",
+            goal_waves=1,
+            goal_tickets=5,
+        )
         code, first, text = cli(root, "start", TASK, "--json")
-        self.assertEqual(code, 0, text)
+        if code != 0:
+            force_rmtree(root)
+            raise AssertionError(text)
         code, _payload, text = cli(root, "transition", "BUILD", "--json")
-        self.assertEqual(code, 0, text)
+        if code != 0:
+            force_rmtree(root)
+            raise AssertionError(text)
         for step in ("goal_waves 0->1", "goal_tickets 0->1"):
             code, _payload, text = cli(root, "checkpoint", "DEC", step, "--json")
-            self.assertEqual(code, 0, text)
+            if code != 0:
+                force_rmtree(root)
+                raise AssertionError(text)
         code, _payload, text = cli(root, "status", "--json")
-        self.assertEqual(code, 0, text)
-        return root, first["ticket"]
+        if code != 0:
+            force_rmtree(root)
+            raise AssertionError(text)
+        cls._active_template = root
+        cls._active_ticket = first["ticket"]
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._active_template is not None:
+            force_rmtree(cls._active_template)
+            cls._active_template = None
+            cls._active_ticket = None
+
+    def active(self):
+        assert self._active_template is not None and self._active_ticket is not None
+        dst = Path(tempfile.mkdtemp(prefix="t1474-active-"))
+        self.addCleanup(force_rmtree, dst)
+        shutil.copytree(self._active_template, dst, dirs_exist_ok=True)
+        return dst, self._active_ticket
 
     def test_target_free_continuations_preserve_work_phase_and_budget(self):
         from saipen_engine.board import parse_board
@@ -173,6 +214,10 @@ class ContinuationIsNotAnEntryTests(unittest.TestCase):
             "Please continue improving the protocol logic and closing holes to the end.",
             "Хорошо, продолжи пожалуйста дальше улучшать логику протокола "
             "и закрывать мерзкие дыры до конца, Опус :)",
+            # SRC-474 R003: the same target-free resume in Estonian.
+            "jätka",
+            "Jätka tööd.",
+            "jätka parandamist ja sulge augud lõpuni",
         )
         for phrase in phrases:
             with self.subTest(phrase=phrase):
@@ -199,6 +244,9 @@ class ContinuationIsNotAnEntryTests(unittest.TestCase):
             "keep improving the admission signer",
             "go further: repair src/app.py",
             "continue improving the protocol; add retries",
+            # the Estonian resume with a concrete target is still new work.
+            "jätka, lisa OAuth login",
+            "jatka ja paranda src/app.py",
         ):
             with self.subTest(phrase=phrase):
                 root, work = self.active()
@@ -253,11 +301,50 @@ class ContinuationIsNotAnEntryTests(unittest.TestCase):
         state = {"execution_intent": "goal", "task": "T-1", "phase": "BUILD"}
         tickets = {"T-1": {"section": "## DOING"}}
         self.assertEqual(continuation_work(state, tickets, "continue"), "T-1")
-        for change in ({"execution_intent": "converge"}, {"phase": "BLOCKED"}, {"task": None}):
+        # T-2309: the project's own converge intent resumes the same Work; a
+        # non-executable or unrelated intent still does not.
+        self.assertEqual(
+            continuation_work({**state, "execution_intent": "converge"}, tickets, "continue"),
+            "T-1",
+        )
+        for change in ({"execution_intent": "normal"}, {"phase": "BLOCKED"}, {"task": None}):
             self.assertIsNone(continuation_work({**state, **change}, tickets, "continue"))
         self.assertIsNone(continuation_work(state, {"T-1": {"section": "## TODO"}}, "continue"))
         for metadata in ({"needs": ["T-2"]}, {"supersedes": "SRC-001"}, {"verify": "new proof"}):
             self.assertIsNone(continuation_work(state, tickets, "continue", **metadata))
+
+    def test_ordinary_continuation_forms_are_language_independent(self):
+        from saipen_engine.entry import continuation_work
+
+        tickets = {"T-1": {"section": "## DOING"}}
+        for intent in ("goal", "converge"):
+            state = {"execution_intent": intent, "task": "T-1", "phase": "BUILD"}
+            for text in (
+                "Продолжи пожалуйста дальше.",
+                "Доделай начатое.",
+                "Агент остановился, продолжи.",
+                "Continue.",
+                "Resume.",
+                "Finish the previous task.",
+                "Jätka tööd.",
+                "Tee lõpuni.",
+            ):
+                with self.subTest(intent=intent, text=text):
+                    self.assertEqual(continuation_work(state, tickets, text), "T-1")
+
+    def test_a_continuation_carrying_a_handoff_is_not_swallowed(self):
+        from saipen_engine.entry import continuation_work
+
+        state = {"execution_intent": "converge", "task": "T-1", "phase": "BUILD"}
+        tickets = {"T-1": {"section": "## DOING"}}
+        for text in (
+            "Continue. New handoff: rebuild the exporter.",
+            "Продолжи и заодно перепиши экспортёр.",
+            "Доделай начатое, но сначала прочитай SAIHANDOFF XVIII.",
+            "Jätka tööd, uus ülesanne: eksportida XML.",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(continuation_work(state, tickets, text))
 
     def test_user_request_door_binds_continuation_without_forking_work(self):
         root, work = self.active()

@@ -139,15 +139,63 @@ TRANSITION_RE = re.compile(r"transition to ([A-Z]+)")
 PHASE_ORDER = {"SCOUT": 0, "BUILD": 1, "VERIFY": 2, "REVIEW": 3, "SHIP": 4, "DONE": 5}
 
 
+_GIT_TIMEOUT_S = 60.0
+_NUMSTAT_CACHE: dict[tuple[str, str, str], tuple[int, int, int, int]] = {}
+
+
 def git(*args: str) -> str:
-    out = subprocess.run(
-        ["git", "-C", str(REPO), *args],
-        capture_output=True,
-        text=True, encoding="utf-8",
-    )
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(REPO), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_GIT_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
     if out.returncode != 0:
         return ""
     return out.stdout
+
+
+def _numstat_totals(since: str, head_full: str) -> tuple[int, int, int, int]:
+    """`(total_paths, external_paths, lines_total, lines_external)` for `(REPO, HEAD, since)`.
+
+    Memoized in memory by `(REPO, full_40_char_head_sha, since)`: `git log HEAD`
+    depends exclusively on immutable committed history, never on working-tree
+    edits, and nothing is written to disk.
+    """
+    cache_key = (str(REPO), head_full, since) if len(head_full) == 40 else None
+    if cache_key is not None and cache_key in _NUMSTAT_CACHE:
+        return _NUMSTAT_CACHE[cache_key]
+    external_paths: set[str] = set()
+    total_paths: set[str] = set()
+    lines_total = 0
+    lines_external = 0
+    numstat = git("log", "--since=" + git_since(since), "--numstat", "--pretty=", "HEAD")
+    for raw in numstat.splitlines():
+        parts = raw.rstrip("\n").split("\t")
+        if len(parts) != 3:
+            continue
+        added, removed, path = parts
+        path = path.strip()
+        if not path:
+            continue
+        # A binary file reports "-" for both counts; count the path, not lines.
+        churn = sum(int(n) for n in (added, removed) if n.isdigit())
+        total_paths.add(path)
+        lines_total += churn
+        if not is_self_surface(path):
+            external_paths.add(path)
+            lines_external += churn
+    result = (len(total_paths), len(external_paths), lines_total, lines_external)
+    if cache_key is not None:
+        if len(_NUMSTAT_CACHE) > 64:
+            _NUMSTAT_CACHE.clear()
+        _NUMSTAT_CACHE[cache_key] = result
+    return result
 
 
 def is_self_surface(path: str) -> bool:
@@ -550,7 +598,8 @@ def board_human_blocks(path: Path) -> int:
 
 def collect(since: str, transcripts: Path | None = None) -> dict:
     start_rev = rev_at(since)
-    head = git("rev-parse", "--short", "HEAD").strip()
+    head_full = git("rev-parse", "HEAD").strip()
+    head = head_full[:7] if len(head_full) >= 7 else git("rev-parse", "--short", "HEAD").strip()
 
     commits = window_commits(since)
     releases = [c for c in commits if c[1].startswith(("ship v", "release:"))]
@@ -563,27 +612,12 @@ def collect(since: str, transcripts: Path | None = None) -> dict:
 
     # One `git log --numstat` rather than 439 `git show` calls: it is both
     # cheaper and carries the changed-line counts for free, so the same pass
-    # yields the path signal and the line signal.
-    external_paths = set()
-    total_paths = set()
-    lines_total = 0
-    lines_external = 0
-    numstat = git("log", "--since=" + git_since(since), "--numstat", "--pretty=", "HEAD")
-    for raw in numstat.splitlines():
-        parts = raw.rstrip("\n").split("\t")
-        if len(parts) != 3:
-            continue
-        added, removed, path = parts
-        path = path.strip()
-        if not path:
-            continue
-        # A binary file reports "-" for both counts; count the path, not lines.
-        churn = sum(int(n) for n in (added, removed) if n.isdigit())
-        total_paths.add(path)
-        lines_total += churn
-        if not is_self_surface(path):
-            external_paths.add(path)
-            lines_external += churn
+    # yields the path signal and the line signal. Memoized in-memory per
+    # immutable `(REPO, head_full, since)` so repeated in-process queries do
+    # not re-walk full git history.
+    total_paths_n, external_paths_n, lines_total, lines_external = _numstat_totals(
+        since, head_full
+    )
 
     start_dt = datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     days = max((datetime.now(timezone.utc) - start_dt).total_seconds() / 86400.0, 1.0)
@@ -678,10 +712,10 @@ def collect(since: str, transcripts: Path | None = None) -> dict:
             "undated_events": signals["undated_events"],
         },
         "self_directed": {
-            "paths_touched": len(total_paths),
-            "paths_outside_self_surface": len(external_paths),
-            "external_share": round(len(external_paths) / len(total_paths), 3)
-            if total_paths
+            "paths_touched": total_paths_n,
+            "paths_outside_self_surface": external_paths_n,
+            "external_share": round(external_paths_n / total_paths_n, 3)
+            if total_paths_n
             else None,
             "lines_changed": lines_total,
             "lines_outside_self_surface": lines_external,

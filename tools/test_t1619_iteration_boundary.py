@@ -29,6 +29,7 @@ if str(TOOLS) not in sys.path:
 from saipen_engine import host_iteration as HI  # noqa: E402
 from saipen_engine import iteration  # noqa: E402
 from saipen_engine import iteration_verdict as IV  # noqa: E402
+from test_hermetic_env import arm_goal_budget  # noqa: E402
 
 REAL_STATE = (Path(__file__).resolve().parent.parent / ".saipen" / "STATE.md").read_text(
     encoding="utf-8-sig"
@@ -129,6 +130,12 @@ def terminal_state():
     )
 
 
+
+def setUpModule() -> None:
+    # T-2271: this module's fixtures assert the ARMED goal-valve contract, while
+    # the shipped registry default is off; pin the session switch for the module.
+    arm_goal_budget()
+
 class E2E01PrematureHandback(unittest.TestCase):
     """Controller receives a provider final while BUILD work is executable."""
 
@@ -150,7 +157,19 @@ class E2E02TrueTerminal(unittest.TestCase):
 
     def test_terminal_once_then_stop(self):
         root = make_project(terminal_state(), TERMINAL_BOARD)
-        verdict = IV.project_iteration_verdict(root)
+        # The verdict's terminal mapping is what this boundary proves; the
+        # discovery census that certifies quiescence in production is owned and
+        # exercised by the T-2040 suites. This synthetic non-git fixture cannot
+        # produce HUNT evidence, so supply the certified quiescent assessment.
+        from saipen_engine import continuation_assessment as CA
+        from unittest import mock
+
+        terminal = CA._make_assessment(
+            CA.QUIESCENT, action="saipen status", reason="maintain",
+            detail="fixture terminal state",
+        )
+        with mock.patch.object(CA, "assess_continuation", return_value=terminal):
+            verdict = IV.project_iteration_verdict(root)
         self.assertEqual(verdict["decision"], iteration.VALID_TERMINAL)
         self.assertTrue(verdict["goal_complete"])
         ctrl = HI.HostIterationController(IV.required_for_state(["filesystem", "git", "python"]))

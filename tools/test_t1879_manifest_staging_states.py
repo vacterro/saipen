@@ -466,8 +466,14 @@ class InjectionStillShipsTheDiskTests(unittest.TestCase):
     """E-17768's measurement, pinned so nobody re-tries the WARN idea."""
 
     def test_the_shell_injector_copies_the_whole_tree(self) -> None:
+        # REC-006: the shell staging now runs in ONE interpreter instead of
+        # forking cp/dirname/mkdir per manifest file (a forking installer
+        # could outlive its parent on Git for Windows and time out installs).
+        # The invariant this pins is unchanged -- the WHOLE manifest tree is
+        # copied from disk, bytecode excluded -- only the mechanism moved.
         text = (ROOT / "bootstrap" / "inject.sh").read_text(encoding="utf-8-sig")
-        self.assertIn('cp -R "$ROOT/$src" "$target"', text)
+        self.assertIn("shutil.copytree(source, stage / relative(dest)", text)
+        self.assertIn("skip_bytecode", text)
 
     def test_the_powershell_injector_copies_the_whole_tree(self) -> None:
         text = (ROOT / "bootstrap" / "inject.ps1").read_text(encoding="utf-8-sig")

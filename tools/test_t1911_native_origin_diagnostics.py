@@ -45,7 +45,8 @@ class ContinuationContractTests(unittest.TestCase):
     """SRC-324 Gap C: one typed contract for the native continuation action."""
 
     def test_shortcut_spellings_remain_continuations(self):
-        for text in ("cc", "cc all", "saipen continue"):
+        for text in ("cc", "cc all", "saipen continue", "continue",
+                     "saipen continue all"):
             with self.subTest(text=text):
                 self.assertTrue(is_continuation_command(text), text)
 
@@ -57,6 +58,8 @@ class ContinuationContractTests(unittest.TestCase):
             "recover and restore cc",
             "please cc me on the report",
             "/goal summarize cc usage",
+            "continue working on the fix",
+            "continue all of the failing tests please",
             "/goal",
             "cc all the things, then tell me why",
         ):

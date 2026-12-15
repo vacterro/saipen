@@ -37,10 +37,34 @@ FOREIGN_REF = (
 )
 
 
-def _git(*args: str) -> subprocess.CompletedProcess:
+def _git(*args: str, input_text: str | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["git", *args], cwd=ROOT, capture_output=True, text=True,
+        ["git", *args],
+        cwd=ROOT,
+        input=input_text,
+        capture_output=True,
+        text=True,
     )
+
+
+def _batch_check(names: list[str]) -> list[str]:
+    """Resolve every object/ref in one `git cat-file --batch-check` call."""
+    if not names:
+        return []
+    checked = _git("cat-file", "--batch-check", input_text="\n".join(names) + "\n")
+    if checked.returncode != 0:
+        raise AssertionError(f"git cat-file --batch-check failed: {checked.stderr}")
+    lines = checked.stdout.splitlines()
+    if len(lines) != len(names):
+        raise AssertionError(
+            f"git cat-file --batch-check returned {len(lines)} lines for {len(names)} names"
+        )
+    unreadable: list[str] = []
+    for name, line in zip(names, lines):
+        parts = line.split()
+        if len(parts) < 3 or parts[-1] in ("missing", "ambiguous"):
+            unreadable.append(name)
+    return unreadable
 
 
 def _has_git_store() -> bool:
@@ -50,8 +74,16 @@ def _has_git_store() -> bool:
     source copy shipped without `.git` (an installed tree, a release tarball).
     Skipping is honest there; asserting would either fail a healthy copy or,
     worse, pass vacuously on `rev-list` of an empty repo.
+
+    T-2244: a host with NO git executable at all is the same answer, not a
+    crash. Letting the probe raise made unittest discovery report
+    `unittest.loader._FailedTest`, and the family's cheap admission then refused
+    the WHOLE suite before one test ran (measured 2026-11-28).
     """
-    probe = _git("rev-parse", "--git-dir")
+    try:
+        probe = _git("rev-parse", "--git-dir")
+    except OSError:
+        return False
     return probe.returncode == 0 and (ROOT / ".git").exists()
 
 
@@ -70,10 +102,7 @@ class HeadReachabilityTests(unittest.TestCase):
         commits = [line for line in listed.stdout.split() if line]
         self.assertGreater(len(commits), 0, "HEAD has no commits to check")
 
-        missing = []
-        for commit in commits:
-            if _git("cat-file", "-e", commit).returncode != 0:
-                missing.append(commit)
+        missing = _batch_check(commits)
         self.assertEqual(
             missing, [],
             f"{len(missing)} of {len(commits)} HEAD-reachable commits are "
@@ -86,16 +115,14 @@ class HeadReachabilityTests(unittest.TestCase):
         tags = [line for line in listed.stdout.splitlines() if line.strip()]
         self.assertGreater(len(tags), 0, "the store has no tags to check")
 
-        unreadable = [
-            tag for tag in tags if _git("rev-parse", "--verify", tag).returncode != 0
-        ]
+        unreadable = _batch_check(tags)
         self.assertEqual(
             unreadable, [],
             f"{len(unreadable)} of {len(tags)} tags are unreadable: {unreadable[:5]}",
         )
 
     def test_history_search_still_works(self) -> None:
-        found = _git("log", "-S", "finding_invalidated", "--oneline")
+        found = _git("log", "-n", "1", "-S", "finding_invalidated", "--oneline")
         self.assertEqual(found.returncode, 0, found.stderr)
         self.assertTrue(
             [line for line in found.stdout.splitlines() if line.strip()],

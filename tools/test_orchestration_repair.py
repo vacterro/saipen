@@ -39,6 +39,7 @@ from saipen_engine.operations import (  # noqa: E402
 from saipen_engine.router import route_next  # noqa: E402
 from saipen_engine.state import parse_state  # noqa: E402
 from test_fixture_support import witnessed_operator  # noqa: E402
+from test_hermetic_env import force_rmtree  # noqa: E402
 
 
 def user_request(project, actor, text, **kwargs):
@@ -50,7 +51,7 @@ def user_request(project, actor, text, **kwargs):
 class OrchestrationFixture(unittest.TestCase):
     def make_project(self, *, active: bool = False, phase: str | None = None) -> Path:
         base = Path(tempfile.mkdtemp(prefix="saipen-orchestration-"))
-        self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+        self.addCleanup(force_rmtree, base)
         project = base / "project"
         (project / ".saipen").mkdir(parents=True)
         now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

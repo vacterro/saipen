@@ -44,6 +44,10 @@ _FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.DOTALL)
 class InitRefused(RuntimeError):
     """INIT was asked to run where the protocol says it must not."""
 
+    def __init__(self, detail: str, *, payload: dict | None = None):
+        super().__init__(detail)
+        self.payload = payload or {}
+
 
 def _template(name: str) -> str:
     path = running_home() / "extensions" / "templates" / name
@@ -101,6 +105,18 @@ def bootstrap_project(
     target = root / ".saipen"
     if target.exists():
         raise InitRefused(f"{target} already exists; INIT does not overwrite a project")
+    # T-2227: prove the identity can own a usable project BEFORE writing
+    # anything. A token that cannot write its own root (or a sandboxed token
+    # below the object's integrity level) will produce a half-usable project;
+    # refuse here and name the fact instead.
+    from . import project_access
+
+    preflight = project_access.preflight(root)
+    if not preflight["ok"]:
+        raise InitRefused(
+            "project access preflight failed: " + "; ".join(preflight["problems"]),
+            payload={"code": preflight["code"], "access": preflight},
+        )
 
     version = running_protocol_major()
     schema = running_schema_version()
@@ -140,11 +156,25 @@ def bootstrap_project(
         if target.exists():
             raise InitRefused(f"{target} appeared during INIT; existing memory is preserved")
         staged.rename(target)
+    # T-2227: the project's memory must be as accessible as the project itself.
+    # Mirroring is idempotent and only ever ADDS a grant for a principal that
+    # can already write the root; the diagnosis is reported either way.
+    access = {"ensure": None, "diagnosis": None}
+    try:
+        access["ensure"] = project_access.ensure(root)
+        access["diagnosis"] = project_access.diagnose(root)
+    except Exception as exc:  # an access probe never destroys a created project
+        access["error"] = f"{type(exc).__name__}: {exc}"
+    from . import project_hygiene
+
+    hygiene = project_hygiene.initialize(root)
     return {
         "project_root": str(root),
+        "hygiene": hygiene,
         "identity": str(target / "IDENTITY.md"),
         "state": str(target / "STATE.md"),
         "board": str(target / "BOARD.md"),
         "log": str(target / "LOG.md"),
         "saipen_home": str(running_home()),
+        "access": access,
     }

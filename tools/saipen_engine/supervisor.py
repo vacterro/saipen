@@ -57,6 +57,10 @@ AWAIT_WORKER = "AWAIT_WORKER"
 OPERATOR_ACTION_DUE = "OPERATOR_ACTION_DUE"
 NO_PROGRESS_LOOP = "NO_PROGRESS_LOOP"
 AMBIGUOUS_AUTHORITY = "AMBIGUOUS_AUTHORITY"
+#: T-2040: an evidence gap is a discovery state, not an idle verdict -- an
+#: unobserved worker or an unchecked analysis may neither run work nor claim
+#: quiescence.
+INCOMPLETE_DISCOVERY = "INCOMPLETE_DISCOVERY"
 IDLE = "IDLE"
 
 VERDICTS = (
@@ -67,6 +71,8 @@ VERDICTS = (
     OPERATOR_ACTION_DUE,
     NO_PROGRESS_LOOP,
     AMBIGUOUS_AUTHORITY,
+    INCOMPLETE_DISCOVERY,
+    WAIT_EXTERNAL,
     IDLE,
 )
 
@@ -84,6 +90,8 @@ NEXT_COMMAND = {
     OPERATOR_ACTION_DUE: "saipen status --json",
     NO_PROGRESS_LOOP: "saipen status --json",
     AMBIGUOUS_AUTHORITY: "saipen recover --json",
+    INCOMPLETE_DISCOVERY: "saipen status --json",
+    WAIT_EXTERNAL: "saipen status --json",
     IDLE: "saipen status --json",
 }
 
@@ -260,6 +268,37 @@ def observe(
     classification = assessment["classification"]
     actionable = assessment["actionable"]
     executable_item = assessment["executable_work"]
+    project_human_stop = (
+        classification in (WAIT_AUTHORITY, SAFETY_STOP, CONFORMANCE_STOP)
+        or (
+            classification == WAIT_OPERATOR
+            and assessment.get("reason")
+            in ("wait", "reconcile-decision", "reconcile-refused", "improve-gate")
+        )
+    )
+    blocked_wait = classification in (WAIT_EXTERNAL, WAIT_OPERATOR) and not actionable
+    executable_work = (
+        None
+        if project_human_stop or blocked_wait
+        else (workable[0] if workable else (executable_item if actionable else None))
+    )
+    if (
+        executable_work is None
+        and classification == INCOMPLETE_DISCOVERY
+        and assessment.get("continuous_maintenance_proven")
+    ):
+        # The bounded discovery successor is the ONE executable step a proven
+        # maintenance grant permits; validate it against the OWNER certificate
+        # (never the assessment's convenience copy), so a stale, unbounded or
+        # foreign action cannot become a worker command.
+        from .work_exhaustion import discovery_dispatch_for
+
+        certificate = assessment.get("work_exhaustion") or (
+            assessment.get("raw_route") or {}
+        ).get("work_exhaustion")
+        hint = discovery_dispatch_for(certificate) if isinstance(certificate, dict) else None
+        if isinstance(hint, dict) and isinstance(hint.get("action"), str):
+            executable_work = hint["action"]
 
     return {
         "autonomy_run_id": run_id,
@@ -277,7 +316,7 @@ def observe(
         "heartbeat_at": lease.heartbeat_at,
         "heartbeat_age_seconds": lease.age_seconds,
         "workable_work": workable,
-        "executable_work": workable[0] if workable else (executable_item if actionable else None),
+        "executable_work": executable_work,
         "continuation_classification": classification,
         "continuation_actionable": actionable,
         "continuation_reason": assessment["reason"],
@@ -368,19 +407,33 @@ def decide(
             "is recovered through canonical authority",
         )
 
+    classification = picture.get("continuation_classification")
+    reason = picture.get("continuation_reason")
+    project_human_stop = (
+        classification in (WAIT_AUTHORITY, SAFETY_STOP, CONFORMANCE_STOP)
+        or (
+            classification == WAIT_OPERATOR
+            and reason in ("wait", "reconcile-decision", "reconcile-refused", "improve-gate")
+        )
+    )
+    if project_human_stop:
+        default_owner = (
+            ["CONFORMANCE_REMEDIATION"]
+            if classification == CONFORMANCE_STOP
+            else ["OPERATOR_AUTHORITY"]
+        )
+        return answer(
+            OPERATOR_ACTION_DUE,
+            picture.get("continuation_detail") or "operator authorization required",
+            operator_work=picture.get("operator_work") or default_owner,
+        )
+
     if picture["due_operator_actions"] and not executable:
         return answer(
             OPERATOR_ACTION_DUE,
             "a human owns the next move: "
             + ", ".join(picture["due_operator_actions"]),
             operator_work=picture["due_operator_actions"],
-        )
-
-    if picture.get("continuation_classification") in (WAIT_AUTHORITY, SAFETY_STOP) and not executable:
-        return answer(
-            OPERATOR_ACTION_DUE,
-            picture.get("continuation_detail") or "operator authorization required",
-            operator_work=picture.get("operator_work") or ["OPERATOR_AUTHORITY"],
         )
 
     if picture["progress_verdict"] == "NO_PROGRESS_LOOP":
@@ -410,6 +463,12 @@ def decide(
                     AMBIGUOUS_AUTHORITY,
                     picture.get("continuation_detail") or "runtime state is unreadable or malformed",
                 )
+            if picture.get("continuation_classification") == WAIT_EXTERNAL:
+                return answer(
+                    WAIT_EXTERNAL,
+                    picture.get("continuation_detail")
+                    or "an external dependency owns the next move",
+                )
             stop_reason = picture.get("continuation_detail") or "no executable Work and no claimed Work to recover"
             return answer(IDLE, stop_reason)
         return answer(
@@ -422,6 +481,29 @@ def decide(
         )
 
     # UNKNOWN with no lease file at all: nothing has ever run here.
+    continuation = picture.get("continuation_assessment") or {}
+    discovery_gap = bool(
+        continuation.get("discovery_dispatch") is not None
+        or str(continuation.get("action") or "").startswith(("saipen hunt", "saipen improve"))
+    )
+    if classification == INCOMPLETE_DISCOVERY and not executable and discovery_gap:
+        # An unverified evidence gap that names a bounded analysis successor is
+        # its own verdict: neither idle (which would claim completion) nor a
+        # worker command (which would invent authority). A parked hold with no
+        # discovery intent keeps the ordinary IDLE answer.
+        return answer(
+            INCOMPLETE_DISCOVERY,
+            picture.get("continuation_detail") or "discovery evidence is incomplete",
+        )
+    if classification == WAIT_EXTERNAL and not executable:
+        # A scoped external dependency is a WAIT, not an idle project: the
+        # supervisor must not report IDLE over a blocker whose owner is
+        # outside this run (SRC-470 T-2040 external-wait controls). A live or
+        # ambiguous lease was decided above and keeps its own verdict.
+        return answer(
+            WAIT_EXTERNAL,
+            picture.get("continuation_detail") or "an external dependency owns the next move",
+        )
     if executable or picture["active_work"]:
         return answer(
             RUN_WORK,

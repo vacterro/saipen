@@ -25,6 +25,7 @@ if str(TOOLS) not in sys.path:
 
 from saipen_engine import codec, goal_authority, operations, state  # noqa: E402
 from saipen_engine.operator_task import ENV_TASK_FILE, ENV_TASK_SHA256  # noqa: E402
+from test_hermetic_env import arm_goal_budget  # noqa: E402
 
 HOME_LINEAGE = "lineage-0123456789abcdef0123456789abcdef"
 OTHER_LINEAGE = "lineage-fedcba9876543210fedcba9876543210"
@@ -37,6 +38,12 @@ def _identity(root: Path, lineage: str) -> None:
         f"---\nproject_lineage: {lineage}\n---\n", encoding="utf-8"
     )
 
+
+
+def setUpModule() -> None:
+    # T-2271: this module's fixtures assert the ARMED goal-valve contract, while
+    # the shipped registry default is off; pin the session switch for the module.
+    arm_goal_budget()
 
 class ProtocolHomeValveTests(unittest.TestCase):
     def setUp(self):

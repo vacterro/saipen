@@ -177,13 +177,19 @@ class RealValidatorBoundaryTests(fixtures.T1412Base):
                     self.assertEqual(blocking["status"], "complete")
                     self.assertGreater(blocking["problem_count"], 0)
                     self.assertEqual(blocking["problem_count"], len(blocking["problems"]))
-                    # T-2056: the boundary still refuses, but it now hands back
-                    # an EXECUTABLE repair for the blocking finding instead of
-                    # `action: null` (an obstacle the agent could not act on).
+                    # T-2056/T-2222: the boundary still refuses. The fixture's
+                    # blocking finding is UNCLASSIFIED and no live Work owns
+                    # its subject, so the projection names the debt and
+                    # fabricates no command -- an established owner would be a
+                    # `saipen claim`, and a classified unowned rule still
+                    # becomes `saipen ticket add`.
                     action = payload["canonical_next_command"]
-                    self.assertTrue(action and action.startswith("saipen "), action)
-                    self.assertNotIn("saipen start", action)
+                    self.assertIsNone(action)
+                    self.assertNotIn("saipen start", json.dumps(payload))
                     self.assertEqual(payload["diagnostic"]["kind"], "ENGINEERING_REQUIRED")
+                    for item in payload["diagnostic"]["actions"]:
+                        self.assertEqual(item["owner_class"], "UNKNOWN")
+                        self.assertIsNone(item["command"])
                     receipt_paths = set((root / C.RECEIPT_DIRNAME).glob("*.json"))
                     for command in ("next", "continue", "status", "explain-next"):
                         _, current, output = self.run_cli(root, command)
@@ -194,13 +200,12 @@ class RealValidatorBoundaryTests(fixtures.T1412Base):
                                 current["automation"]["remediation_command"], action
                             )
                         elif command == "explain-next":
-                            # T-2056: the route is no longer a dead end -- it
-                            # hands back a permitted repair the current agent may
-                            # execute itself, which disposition law classifies as
-                            # EXECUTE_SELF. The old expectation pinned the
-                            # obligation-as-blockage this ticket removed.
-                            self.assertEqual(current["disposition"], "EXECUTE_SELF")
+                            # T-2222: no executable repair is established, so
+                            # the route is BLOCKED, not EXECUTE_SELF -- and no
+                            # human obligation is manufactured either.
+                            self.assertEqual(current["disposition"], "BLOCKED")
                             self.assertFalse(current["human_required"])
+                            self.assertIsNone(current.get("action"))
                         else:
                             self.assertEqual(current.get("canonical_next_command"), action)
                             self.assertEqual(current["action"], action)

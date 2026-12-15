@@ -25,7 +25,20 @@ ROOT = TOOLS.parent
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
-SOURCE = ROOT / ".saipen" / "intake" / "active" / "SRC-276.md"
+def _historic_source(name: str) -> Path:
+    """The receipt under `intake/active`, else the canonical retired copy.
+
+    A Source that reached a terminal disposition is archived out of
+    `intake/active` (SOURCES.md), so a test that reads a HISTORICAL receipt
+    must follow it there instead of depending on when the retire ran.
+    """
+    active = ROOT / ".saipen" / "intake" / "active" / name
+    if active.is_file():
+        return active
+    return ROOT / ".saipen" / "archive" / "source" / name
+
+
+SOURCE = _historic_source("SRC-276.md")
 DIAGNOSIS = ROOT / ".saipen" / "evidence" / "T-1817-diagnosis-delivery.md"
 HANDOFF = ROOT / ".saipen" / "evidence" / "T-1817-zaicode-host-handoff.md"
 

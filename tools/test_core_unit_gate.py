@@ -55,7 +55,7 @@ from saipen_engine import core_unit  # noqa: E402
 from saipen_engine.journal import ensure_project_lineage  # noqa: E402
 from saipen_engine.operations import checkpoint, transition_phase  # noqa: E402
 from saipen_engine.test_runner import TestFamily  # noqa: E402
-from test_hermetic_env import isolate_host_session  # noqa: E402
+from test_hermetic_env import force_rmtree, isolate_host_session  # noqa: E402
 
 
 def setUpModule() -> None:
@@ -129,7 +129,7 @@ class CoreUnitFixture(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         base = Path(tempfile.mkdtemp(prefix="saipen-core-unit-gate-"))
-        self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+        self.addCleanup(force_rmtree, base)
         self.project = base / "project"
         (self.project / ".saipen").mkdir(parents=True)
         (self.project / ".saipen" / "STATE.md").write_text(
@@ -478,7 +478,7 @@ class RealRunRedControlTests(unittest.TestCase):
 
     def setUp(self) -> None:
         base = Path(tempfile.mkdtemp(prefix="saipen-core-unit-run-"))
-        self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+        self.addCleanup(force_rmtree, base)
         self.project = base / "project"
         (self.project / "tools").mkdir(parents=True)
         (self.project / "tools" / "test_green.py").write_text(

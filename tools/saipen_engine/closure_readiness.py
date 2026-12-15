@@ -63,70 +63,88 @@ def closure_readiness(root: Path | str, ticket_id: str) -> dict:
     performs it, so the router never emits a finish the gate would refuse and
     never suppresses a finish that would in fact succeed.
     """
-    from .intake import is_request_clause, work_closure_gate
+    from .intake import plan_request_clause_closure, work_closure_gate
 
     root = Path(root)
     gate = work_closure_gate(root, ticket_id)
     if gate.get("ok"):
         return _ready(ticket_id, gate.get("code", "SOURCE_COVERAGE_COMPLETE"), gate.get("receipt"))
+    if gate.get("code") == "SOURCE_UNRESOLVED":
+        from .log import verification_evidence
+
+        proven, reason = verification_evidence(ticket_id, _events(root))
+        if proven:
+            proposed = plan_request_clause_closure(
+                root, ticket_id,
+                evidence=f"{ticket_id} closed with verification evidence in LOG: {reason[:400]}",
+                verification=(
+                    "the Work this request created reached its own verification gate; "
+                    f"see the {ticket_id} VERIFY cycle in .saipen/LOG.md"
+                ),
+            )
+            gate = proposed["gate"] if proposed.get("ok") else proposed
+            if gate.get("ok"):
+                return _ready(ticket_id, "SOURCE_UNRESOLVED_SETTLED_BY_EVIDENCE", gate.get("receipt"))
+        else:
+            from .operations import _only_request_clauses_await
+
+            receipt = gate.get("receipt")
+            unresolved = list(
+                (gate.get("coverage") or {}).get("unresolved")
+                or gate.get("unresolved")
+                or []
+            )
+            if not _foreign_owners(root, ticket_id, receipt, unresolved) and _only_request_clauses_await(root, gate):
+                return _not_ready(ticket_id, receipt, unresolved, "INCOMPLETE_TICKET", _evidence_route(ticket_id))
     code = str(gate.get("code") or "SOURCE_UNRESOLVED")
     receipt = gate.get("receipt")
-    unresolved = list((gate.get("coverage") or {}).get("unresolved") or [])
-    # Mirror the finish operation's own discharge: a SOURCE_UNRESOLVED whose
-    # only unresolved clauses are the request's own (or an empty contract) is
-    # settled by the Work's verification evidence, which finish writes. If that
-    # evidence already exists, the finish WILL succeed -- so this decision is
-    # ready and the router must emit it.
-    if code == "SOURCE_UNRESOLVED" and receipt:
-        non_request = [
-            rid for rid in unresolved if not is_request_clause(root, receipt, rid)
-        ]
-        request_only = not non_request
-        if request_only:
-            from .log import verification_evidence
+    unresolved = list(
+        (gate.get("coverage") or {}).get("unresolved") or gate.get("unresolved") or []
+    )
+    if code == "SOURCE_UNRESOLVED" and receipt and unresolved:
+        from .intake import _read_meta, is_request_clause
 
-            proven, _reason = verification_evidence(ticket_id, _events(root))
-            if proven:
-                return _ready(ticket_id, "SOURCE_UNRESOLVED_SETTLED_BY_EVIDENCE", receipt)
-            return _not_ready(
-                ticket_id,
-                receipt,
-                unresolved,
-                "INCOMPLETE_TICKET",
-                _evidence_route(ticket_id),
+        # The request's OWN clause is settled by the Work that owns the
+        # receipt, so it is not a foreign obligation and never inflates the
+        # ownership count another Work sees. A request clause owned by an
+        # UNRELATED Work is still that owner's to settle and must be counted.
+        meta = _read_meta(root, receipt) or {}
+        receipt_owner = str(meta.get("linked_work") or "")
+        clause_owners = _clause_owners(root, receipt, unresolved)
+        non_request = [
+            rid for rid in unresolved
+            if not (
+                is_request_clause(root, receipt, rid)
+                and clause_owners.get(rid) in (None, "", ticket_id, receipt_owner)
             )
-        # T-1789: a clause another Work owns is not this Work's to dispense.
-        # Routing a child to `source disp` on its parent's open clause invited
-        # a fabricated disposition; the agent handed the seat back instead, the
-        # child returned to TODO and the router picked it again (T-1762,
-        # T-1770). When every open clause belongs elsewhere the child waits on
-        # that owner; otherwise name the first clause this Work owns.
-        owners = _foreign_owners(root, ticket_id, receipt, non_request)
-        if owners:
-            count = len(non_request)
-            clauses = " ".join(non_request[:3])
-            if count > 3:
-                clauses += f" +{count - 3} more"
-            owner = owners[0]
-            if len(owners) > 1:
-                owner += f" (+{len(owners) - 1} other owners)"
+        ]
+        if non_request:
+            owners = _foreign_owners(root, ticket_id, receipt, non_request)
+            if owners:
+                count = len(non_request)
+                clauses = " ".join(non_request[:3])
+                if count > 3:
+                    clauses += f" +{count - 3} more"
+                owner = owners[0]
+                if len(owners) > 1:
+                    owner += f" (+{len(owners) - 1} other owners)"
+                return _not_ready(
+                    ticket_id,
+                    receipt,
+                    unresolved,
+                    code,
+                    f'saipen ticket block {ticket_id} "ACTIVE_DEPENDENCY:{owners[0]} -- '
+                    f'{receipt}: {count} open clause{"s" if count != 1 else ""} '
+                    f'({clauses}) owner: {owner}"',
+                )
+            own = _own_clauses(root, ticket_id, receipt, non_request)
             return _not_ready(
                 ticket_id,
                 receipt,
                 unresolved,
                 code,
-                f'saipen ticket block {ticket_id} "ACTIVE_DEPENDENCY:{owners[0]} -- '
-                f'{receipt}: {count} open clause{"s" if count != 1 else ""} '
-                f'({clauses}) owner: {owner}"',
+                f"saipen source disp {receipt} {own[0]} <STATUS> --evidence <REF>",
             )
-        own = _own_clauses(root, ticket_id, receipt, non_request)
-        return _not_ready(
-            ticket_id,
-            receipt,
-            unresolved,
-            code,
-            f"saipen source disp {receipt} {own[0]} <STATUS> --evidence <REF>",
-        )
     return _not_ready(
         ticket_id, receipt, unresolved, code, _remediation(root, ticket_id, gate, unresolved)
     )
@@ -194,7 +212,7 @@ def _not_ready(ticket_id: str, receipt, unresolved: list, code: str, route: str)
 
 def _remediation(root: Path, ticket_id: str, gate: dict, unresolved: list) -> str:
     """The ONE finite executable route out of this exact not-ready state."""
-    from .intake import ensure_request_clause, is_request_clause
+    from .operations import _only_request_clauses_await
 
     receipt = gate.get("receipt")
     code = str(gate.get("code") or "")
@@ -210,16 +228,16 @@ def _remediation(root: Path, ticket_id: str, gate: dict, unresolved: list) -> st
         if recover_reports(root, receipt):
             return "saipen source recover"
         return _block_route(ticket_id, code)
+    if code == "EVIDENCE_MULTIPART_UNPROVEN":
+        # The clause names separate work the proof never named, so the generic
+        # LOG citation cannot settle it. The one finite route is the dispense
+        # that proves each named reference, or an explicit block.
+        return str(gate.get("canonical_next_command") or _block_route(ticket_id, code))
     if code == "SOURCE_UNRESOLVED" and receipt:
-        # The request's own clause (or an empty contract) is discharged by the
-        # Work's own verification evidence -- the same reconcile T-1379 landed.
-        only_request = not unresolved or all(
-            is_request_clause(root, receipt, rid) for rid in unresolved
-        )
-        if only_request and ensure_request_clause(root, receipt).get("ok"):
-            from .operations import _evidence_route
-
-            return _evidence_route(ticket_id, "", None) or _block_route(ticket_id)
+        if _only_request_clauses_await(root, gate) and not _foreign_owners(root, ticket_id, receipt, unresolved):
+            return _evidence_route(ticket_id) or _block_route(ticket_id)
+        if not unresolved:
+            return str(gate.get("canonical_next_command") or _block_route(ticket_id, code))
         if unresolved:
             # A derived actionable clause is settled by its own receipt's
             # dispense command, naming the exact receipt and clause. The

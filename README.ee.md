@@ -27,7 +27,7 @@ Claude Code’i esimene päring käivitab kohaliku abiprotsessi, mis sulgub, kui
 [![Release](https://img.shields.io/github/v/release/vacterro/saipen?sort=semver&label=release)](https://github.com/vacterro/saipen/releases)
 [![License: MIT](https://img.shields.io/github/license/vacterro/saipen?color=blue)](LICENSE)
 
-**v8.1.1** | [Spetsifikatsioon](SPEC.md) | [Juhend](GUIDE.md) | [Tuumik](saipen/CORE.md) | [Hooldus](saipen/MAINTENANCE.md) | [Stiil](saipen/STYLE.md) | [Kasutajaliides](saipen/UI.md) | [Kohasus](saipen/CONFORMANCE.md) |MIT
+**v8.1.3** | [Spetsifikatsioon](SPEC.md) | [Juhend](GUIDE.md) | [Tuumik](saipen/CORE.md) | [Hooldus](saipen/MAINTENANCE.md) | [Stiil](saipen/STYLE.md) | [Kasutajaliides](saipen/UI.md) | [Kohasus](saipen/CONFORMANCE.md) |MIT
 
 **Kiirklahvid:** `cc` viib projekti konvergentsini (jätkab käimasolevat eesmärki, kui see on seatud), `sss` näitab olekut koodi puudutamata ja `st` salvestab kontrollpunkti ning peatub. [Vaata täielikku 19 kiirklahvi kaarti](saipen/RFC.md#110-command-surface). Kirillitsa kaksikud töötavad ka: `сс`, `ссс`, `аа`, `ее`, `еее`, `рр`. `ff` → `focus`; `xx` → `cut`; `vv` → `build`; `zz` → `undo`.
 
@@ -173,8 +173,9 @@ midagi`## DOING`)ja mitte`BLOCKED`? Auto-transitsioonid`HUNT` (skänni vigadeid)
   ([Hooldus § 2.1](saipen/MAINTENANCE.md#21-autonomous-transitions)).
 - **Sihtmoodus** — `/saipen goal <objective>`keeratab taeva ja juhivad
 eesmärki edasi kaudu VERIFY/REVIEW, jäädes sõltumatu hoolduse alla
-kuni lõpetamise reegel põleb või käigu jõuab oma kappe(3 laine / 20 piletit,
-seejärel kontrollpunktid ja aruanded) ([Hooldus § 2.4](saipen/MAINTENANCE.md#24-goal-mode-autonomous-execution)).
+kuni lõpetamise reegel põleb. Täitmise piir on vaikimisi VÄLJAS:
+ projekt võib selle selgesõnaliselt sisse lülitada ja määrata oma piirid ajaloolise 3 laine / 20 pileti asemel
+ ([Hooldus § 2.4](saipen/MAINTENANCE.md#24-goal-mode-autonomous-execution)).
 - **Tugevdamine**— pakkumise sisend parsitakse kirurgiliselt ükshaaval piletiteks
   (TUGI § 1.8); kõvakestuse jätkamine säilitab tehtud, kuid veel kinnitamata tööd(TUGI § 1.5);
 salajastega sarnased väärtused on logidest eemaldatud(`sk-***`) (TUGI § 1.2).

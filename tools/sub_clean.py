@@ -285,17 +285,41 @@ def _unpreserved_recovery(instance: Path, preserved_root: Path | None) -> list[s
 
 
 def sub_clean_blockers(
-    instance_root: Path | str, preserved_root: Path | str | None = None
+    instance_root: Path | str,
+    preserved_root: Path | str | None = None,
+    archive_all: bool = False,
 ) -> tuple[str, ...]:
-    """Return deterministic reasons why an instance cannot be removed."""
+    """Return deterministic reasons why an instance cannot be removed.
+
+    archive_all (T-1004, unregistered orphan instances only): the caller
+    snapshots EVERY file byte-exact into the recovery archive before any
+    delete, so the evidence-preservation purpose of the artifact/outbox
+    blockers is already satisfied by construction. Only malformed-evidence
+    blockers (bad BOARD grammar, unparseable OUTBOX, unsafe links) and
+    live-work blockers (DOING/TODO rows) still refuse. Registered cleans
+    never pass archive_all: their contract stays collect-or-refuse.
+    """
     instance = Path(instance_root)
     if not instance.is_dir():
         return (f"instance does not exist: {instance}",)
     preserved = Path(preserved_root) if preserved_root is not None else None
     blockers = []
     blockers.extend(_open_board_items(instance / "BOARD.md"))
-    blockers.extend(_outbox_blockers(instance / "kitchen" / "OUTBOX.md"))
-    blockers.extend(_package_artifacts(instance / "kitchen"))
+    outbox_blockers = _outbox_blockers(instance / "kitchen" / "OUTBOX.md")
+    if archive_all:
+        outbox_blockers = [
+            b
+            for b in outbox_blockers
+            if b.startswith("malformed")
+            or "expected 1" in b
+            or "unknown status" in b
+            or b.startswith("missing lifecycle")
+            or b.startswith("non-regular")
+            or b.startswith("nonempty OUTBOX")
+        ]
+    blockers.extend(outbox_blockers)
+    if not archive_all:
+        blockers.extend(_package_artifacts(instance / "kitchen"))
     blockers.extend(_unpreserved_recovery(instance, preserved))
     return tuple(blockers)
 

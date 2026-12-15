@@ -96,7 +96,9 @@ HEADLINES = {
 SCHEMA_VERSION = 1
 
 
-def _board_dimension(tickets: dict, top_workable: str | None) -> dict:
+def _board_dimension(
+    tickets: dict, top_workable: str | None, runnable_work: int | None = None
+) -> dict:
     """Section counts, plus the three states that must never be conflated.
 
     `open` deliberately INCLUDES `## BLOCKED`. The first version of this
@@ -108,6 +110,12 @@ def _board_dimension(tickets: dict, top_workable: str | None) -> dict:
     `claimed` is separate from `blocked` for the same reason in the other
     direction: a claimed DOING ticket is being executed, so its presence must
     not be reported as "somebody is blocking us".
+
+    `runnable` is DERIVED from the same workability authority the router and
+    the status projection use -- never the raw TODO count (the audited defect:
+    seven dependency-blocked TODOs read as `runnable: 7` while
+    `work_available` was false). A caller that already computed the eligible
+    set hands its count in; otherwise the neutral board authority decides.
     """
     counts = {"doing": 0, "todo": 0, "done": 0, "blocked": 0}
     external = 0
@@ -124,10 +132,26 @@ def _board_dimension(tickets: dict, top_workable: str | None) -> dict:
             blocker = str((ticket.get("fields") or {}).get("blocker") or "")
             if blocker.strip().split(" -- ", 1)[0].strip().upper() == "BLOCKED_EXTERNAL":
                 external += 1
+    if runnable_work is None:
+        try:
+            from .board import ticket_is_workable
+
+            runnable = sum(
+                1
+                for candidate in (tickets or {}).values()
+                if str(candidate.get("section") or "") == "## TODO"
+                and ticket_is_workable(candidate, tickets)
+            )
+        except Exception:
+            # An authority that cannot be read proves no eligibility; the raw
+            # count is a named approximation, never a claim of runnability.
+            runnable = counts["todo"]
+    else:
+        runnable = max(0, int(runnable_work))
     return {
         "counts": counts,
         "open": counts["doing"] + counts["todo"] + counts["blocked"],
-        "runnable": counts["todo"],
+        "runnable": runnable,
         "claimed": counts["doing"],
         "work_available": bool(top_workable),
         "top_workable": top_workable,
@@ -233,6 +257,7 @@ def derive(
     state: dict,
     tickets: dict,
     top_workable: str | None = None,
+    runnable_work: int | None = None,
     inbox: dict | None = None,
     receipts: list[dict] | None = None,
     tombstones: dict | None = None,
@@ -265,7 +290,7 @@ def derive(
        mid-flight, so completion is not claimed.
     """
     phase = str(state.get("phase") or "").upper()
-    work = _board_dimension(tickets, top_workable)
+    work = _board_dimension(tickets, top_workable, runnable_work)
     audit = _audit_dimension(inbox)
     source = _source_dimension(receipts, tombstones or {})
     integrity = _integrity_dimension(orphans)

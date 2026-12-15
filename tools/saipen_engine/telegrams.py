@@ -49,7 +49,7 @@ def turn_entry(project_root: Path | str, state: dict, *, seat: str | None = None
     """Unread telegram counts for the acting seat's workspace, as data."""
     from .mailbox import bound_workspace
 
-    binding = bound_workspace()
+    binding = bound_workspace(project_root=project_root)
     if binding is None:
         return {
             "state": STATE_NOT_CONFIGURED,

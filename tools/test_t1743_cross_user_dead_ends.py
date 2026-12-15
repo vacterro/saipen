@@ -289,6 +289,22 @@ class ProjectedHomeIsServedTests(_Scratch):
         registration_path.write_text(json.dumps(registration, indent=2), encoding="utf-8")
         deny_this_account(self.injected)
         deny_this_account(source)
+        # T-2292 / SAIHANDOFF IX Wave D: the scenarios in this class stand on
+        # the injected home being unreadable from here. An elevated agent
+        # process reads through the ACL (the measured evening-family class:
+        # 17 baseline reds that were green in the morning run), the launcher
+        # child inherits that token, and every assertion below would
+        # misreport the engine -- so the premise is checked and skips
+        # honestly when the staging cannot take effect.
+        try:
+            (self.injected / "BOOT.md").read_bytes()
+        except PermissionError:
+            pass
+        else:
+            raise unittest.SkipTest(
+                "this host's agent process reads through ACL denies "
+                "(elevated); the projected-home premise cannot be staged here"
+            )
         self.project, self.tid = self.project_recording(self.injected)
         self.launcher = [str(self.root / "bin" / "saipen.cmd")]
 

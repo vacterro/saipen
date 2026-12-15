@@ -94,9 +94,10 @@ def _git_ignored(root: Path, relative: Path) -> bool:
             ["git", "-C", str(root), "check-ignore", "-q", "--", str(relative)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=15.0,
             check=False,
         )
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0
 
@@ -122,13 +123,14 @@ def source_authority_paths(root: Path) -> list[Path]:
              ".saipen/intake", ".saipen/archive/source"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            timeout=30.0,
             check=False,
         )
         if result.returncode == 0:
             for raw in result.stdout.split(b"\0"):
                 if raw:
                     paths.add(Path(raw.decode("utf-8")))
-    except (OSError, UnicodeDecodeError):
+    except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
         # No-Git projects still get their current canonical surface.  A Git
         # release cannot silently claim deletion coverage without this query;
         # the ship gate's tracked-path check will refuse that case.

@@ -25,7 +25,7 @@ import unittest
 from pathlib import Path
 
 import test_t1572_ticket_scoped_recovery as t1572
-from test_hermetic_env import isolate_host_session
+from test_hermetic_env import force_rmtree, isolate_host_session
 
 SAIPEN_CLI = t1572.SAIPEN_CLI
 
@@ -67,7 +67,7 @@ def _project(state_agent: str, board_text: str | None = None) -> Path:
 class RestoreTheExistingOwner(unittest.TestCase):
     def setUp(self) -> None:
         self.root = _project("recovery-seat")
-        self.addCleanup(lambda: shutil.rmtree(self.root.parent, ignore_errors=True))
+        self.addCleanup(force_rmtree, self.root.parent)
 
     def cli(self, *args) -> dict:
         from saipen_engine.paths import unbound_environment
@@ -138,7 +138,7 @@ class RestoreTheExistingOwner(unittest.TestCase):
     def test_matrix_B_an_already_coherent_seat_is_untouched(self):
         self.setUp()
         self.root = _project("auda")
-        self.addCleanup(lambda: shutil.rmtree(self.root.parent, ignore_errors=True))
+        self.addCleanup(force_rmtree, self.root.parent)
         route = self.route()
         self.assertTrue(self.cli(*route).get("ok"))
         state, board = self.committed()
@@ -149,7 +149,7 @@ class RestoreTheExistingOwner(unittest.TestCase):
     def test_matrix_C_a_live_foreign_doing_is_never_displaced(self):
         before = self.committed()
         self.root = _project("recovery-seat", _FOREIGN_DOING_BOARD)
-        self.addCleanup(lambda: shutil.rmtree(self.root.parent, ignore_errors=True))
+        self.addCleanup(force_rmtree, self.root.parent)
         before = self.committed()
         answer = self.cli("recover")
         self.assertFalse(answer.get("ok"), answer)
@@ -159,7 +159,7 @@ class RestoreTheExistingOwner(unittest.TestCase):
     # -- D ------------------------------------------------------------------
     def test_matrix_D_the_journal_keeps_the_real_actor(self):
         self.root = _project("operator-x")
-        self.addCleanup(lambda: shutil.rmtree(self.root.parent, ignore_errors=True))
+        self.addCleanup(force_rmtree, self.root.parent)
         applied = self.cli(*self.route())
         self.assertTrue(applied.get("ok"), applied)
         state, board = self.committed()

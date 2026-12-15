@@ -50,12 +50,24 @@ MANIFEST="$SKILL_HOME/MANIFEST.json"
 [ -f "$MANIFEST" ] || { echo "FATAL: saipen/MANIFEST.json not found"; exit 1; }
 REGISTRY="$ROOT/extensions/adapters/registry.json"
 [ -f "$REGISTRY" ] || { echo "FATAL: extensions/adapters/registry.json not found"; exit 1; }
-if command -v python3 >/dev/null 2>&1; then
+# `command -v` is not proof that a candidate can run Python. On Windows the
+# Microsoft Store App Execution Alias answers for `python3` (and often
+# `python`) with a stub that prints "Python was not found..." and exits, so a
+# path-only check selected an interpreter that cannot start: every later call
+# died and the whole injection failed (reproduced 2026-11-28 on the operator's
+# profile). One probe costs an interpreter start and is the only evidence that
+# a candidate is usable; the next candidate is tried when it is not.
+python_runs() {
+  "$1" -c 'import sys' >/dev/null 2>&1
+}
+if [ -n "${SAIPEN_PYTHON:-}" ] && [ -f "$SAIPEN_PYTHON" ] && python_runs "$SAIPEN_PYTHON"; then
+  PYTHON_BIN="$SAIPEN_PYTHON"
+elif command -v python3 >/dev/null 2>&1 && python_runs python3; then
   PYTHON_BIN=python3
-elif command -v python >/dev/null 2>&1; then
+elif command -v python >/dev/null 2>&1 && python_runs python; then
   PYTHON_BIN=python
 else
-  echo "FATAL: Python is required to parse saipen/MANIFEST.json safely"
+  echo "FATAL: a working Python is required to parse saipen/MANIFEST.json safely (no usable python3 or python on PATH)"
   exit 1
 fi
 # The activation template path comes FROM the registry (one authority); this
@@ -189,13 +201,6 @@ if [ -n "$ADAPTER_FILTER" ]; then
     || { echo "FATAL: unknown adapter id '$ADAPTER_FILTER'"; exit 1; }
 fi
 
-install_rel() {
-  case "$1" in
-    saipen/*) printf '%s\n' "${1#saipen/}" ;;
-    *) printf '%s\n' "$1" ;;
-  esac
-}
-
 backup_file() {
   if [ -f "$1" ] && [ ! -f "$1.bak" ]; then
     cp "$1" "$1.bak" || { echo "backup FAILED ($1)"; return 1; }
@@ -288,55 +293,57 @@ write_cli_launchers() { # $1=stage dir, $2=final skill dir
 
 build_skill_stage() { # $1=empty stage, $2=final skill dir
   local stage="$1" final_dst="$2"
-  local kind src rel target symlink
-  while IFS='|' read -r kind src rel; do
-    case "$kind" in
-      M|P) ;;
-      T)
-        [ -d "$ROOT/$src" ] \
-          || { echo "runtime manifest tree missing: $src"; return 1; }
-        symlink=$(find "$ROOT/$src" -type l -print -quit) \
-          || { echo "runtime manifest tree scan failed: $src"; return 1; }
-        [ -z "$symlink" ] \
-          || { echo "runtime manifest tree contains symlink: $symlink"; return 1; }
-        target="$stage/$rel"
-        mkdir -p "$(dirname "$target")" \
-          && cp -R "$ROOT/$src" "$target" \
-          || { echo "tree copy failed: $src"; return 1; }
-        ;;
-      F)
-        rel="$(install_rel "$src")"
-        [ -f "$ROOT/$src" ] \
-          || { echo "runtime manifest file missing: $src"; return 1; }
-        [ ! -L "$ROOT/$src" ] \
-          || { echo "runtime manifest file is a symlink: $src"; return 1; }
-        target="$stage/$rel"
-        mkdir -p "$(dirname "$target")" \
-          && cp "$ROOT/$src" "$target" \
-          || { echo "file copy failed: $src"; return 1; }
-        ;;
-      *) echo "runtime manifest cache contains unknown row: $kind"; return 1 ;;
-    esac
-  done <<< "$MANIFEST_ROWS"
+  # Use one interpreter for the manifest. Forking cp, dirname and mkdir
+  # for every required file can outlive the installer on Git for Windows.
+  "$PYTHON_BIN" -I -B -c '
+import shutil, stat, sys
+from pathlib import Path, PureWindowsPath
 
-  find "$stage" -type d -name __pycache__ -prune -exec rm -rf {} + \
-    && find "$stage" -type f \( -name '*.pyc' -o -name '*.pyo' \) -exec rm -f {} + \
-    || { echo "bytecode cleanup failed"; return 1; }
+root, stage = map(Path, sys.argv[1:])
+def relative(name):
+    if (not name or PureWindowsPath(name).anchor or ".." in Path(name).parts
+            or name == "." or "\\" in name):
+        raise ValueError(f"unsafe runtime manifest path: {name!r}")
+    return name
 
-  while IFS='|' read -r kind src rel; do
-    case "$kind" in
-      F)
-        rel="$(install_rel "$src")"
-        [ -f "$stage/$rel" ] \
-          || { echo "staged runtime file missing: $src"; return 1; }
-        ;;
-      P)
-        [ -f "$stage/phases/$src" ] \
-          || { echo "staged phase document missing: $src"; return 1; }
-        ;;
-    esac
-  done <<< "$MANIFEST_ROWS"
+def plain(path):
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError(f"runtime manifest contains symlink or reparse point: {path}")
+    if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+        raise ValueError(f"unexpected runtime node: {path}")
 
+def skip_bytecode(directory, names):
+    for name in names:
+        plain(Path(directory) / name)
+    return [n for n in names if (n == "__pycache__" and (Path(directory) / n).is_dir())
+            or (n.endswith((".pyc", ".pyo")) and (Path(directory) / n).is_file())]
+
+required = []
+sys.stdin.reconfigure(encoding="utf-8")
+for row in sys.stdin:
+    kind, src, dest = row.rstrip("\r\n").split("|")
+    if kind == "M":
+        continue
+    if kind == "P":
+        required.append(stage / "phases" / relative(src))
+        continue
+    source = root / relative(src)
+    plain(source)
+    if kind == "T":
+        shutil.copytree(source, stage / relative(dest), ignore=skip_bytecode,
+                        copy_function=shutil.copy)
+    elif kind == "F":
+        target = stage / relative(src.removeprefix("saipen/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source, target)
+        required.append(target)
+    else:
+        raise ValueError(f"unknown manifest row: {kind}")
+for target in required:
+    if not target.is_file():
+        raise ValueError(f"staged runtime file missing: {target}")
+' "$ROOT" "$stage" <<< "$MANIFEST_ROWS" || return 1
   # SAIPEN-CLI-LAUNCHER-OWNERSHIP:BEGIN
   local _launcher_out
   _launcher_out="$(write_cli_launchers "$stage" "$final_dst" 2>&1)" \
@@ -663,6 +670,9 @@ while IFS='|' read -r id name home skill instruction hook artifact bespoke legac
             fi
           done
         fi
+        if [ -d "$HOME/.gemini/config" ] && [ -n "$installer" ]; then
+          report "Antigravity guard hook" "$PYTHON_BIN" "$ROOT/$installer" "$id" --home "$HOME"
+        fi
         ;;
       *)
         printf '%-28s %s\n' "$name" "unknown bespoke installer '$bespoke' - skip"
@@ -674,6 +684,23 @@ while IFS='|' read -r id name home skill instruction hook artifact bespoke legac
   _home=""
   [ -n "$home" ] && _home="$(expand_home "$home")"
   if [ -z "$_home" ] || [ ! -d "$_home" ]; then
+    _hook_dst=""
+    [ -n "$hook" ] && _hook_dst="$(expand_home "$hook")"
+    if [ -n "$_hook_dst" ] && [ -f "$_hook_dst" ]; then
+      if [ -n "$installer" ]; then
+        report "$name guard hook" "$PYTHON_BIN" "$ROOT/$installer" "$id" --home "$HOME"
+      else
+        report "$name guard hook" copy_hook "$ROOT/$artifact" "$_hook_dst" "$id"
+      fi
+      if [ -n "$legacy" ]; then
+        IFS=',' read -r -a _legacy_surfaces <<< "$legacy"
+        for _legacy_surface in "${_legacy_surfaces[@]}"; do
+          [ -n "$_legacy_surface" ] || continue
+          report "$name legacy hook" remove_legacy_hook "$(expand_home "$_legacy_surface")"
+        done
+      fi
+      continue
+    fi
     printf '%-28s %s\n' "$name" "not installed - skip"
     continue
   fi

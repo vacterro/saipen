@@ -68,6 +68,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HOME = Path(__file__).resolve().parent.parent
@@ -78,7 +79,7 @@ from test_fixture_support import CURRENT_STYLE_CONTRACT  # noqa: E402
 
 from saipen_engine.paths import identity_file_content, new_project_lineage  # noqa: E402
 
-from test_hermetic_env import isolate_host_session  # noqa: E402
+from test_hermetic_env import force_rmtree, isolate_host_session  # noqa: E402
 
 
 def setUpModule() -> None:
@@ -186,6 +187,80 @@ def _ignore_runtime_state(source_root: Path):
     return ignore
 
 
+def _family_sandbox(root: Path) -> bool:
+    """True when `root` is already core_unit's frozen, fingerprinted subject.
+
+    `core_unit.run_family` copies the project ONCE per shard, fingerprints that
+    copy and runs the discovery inside it. Copying it a second time buys
+    nothing and, under six concurrent shards, a second 2 GB copy is most of
+    this oracle's wall time. The owner stamp beside the project is the
+    provenance of the runner's copy; outside a family run it is absent and the
+    oracle keeps its own copy.
+    """
+    try:
+        from saipen_engine.core_unit import SANDBOX_OWNER
+    except Exception:
+        return False
+    return (root.parent / SANDBOX_OWNER).is_file() and (root / ".saipen").is_dir()
+
+
+def _copy_frozen_project(source_root: Path, destination: Path) -> None:
+    """Copy `source_root` into `destination` preserving ALL T-2137 memory trees.
+
+    Uses the exact same runtime-state exclusions as `_ignore_runtime_state`
+    (`.git`, `__pycache__`, `node_modules`, `*.pyc`, `.saipen/cache`,
+    `.saipen/locks`, `.saipen/kitchen`) while keeping `.saipen/evidence`,
+    `.saipen/archive`, and `.saipen/worktrees` intact per T-2137. On Windows,
+    multi-threaded `robocopy /E /SL /MT:8` copies the 120k-file tree ~4.5x
+    faster than single-threaded Python `shutil.copytree`, falling back to
+    `shutil.copytree` if `robocopy` is absent or returns `rc >= 8`.
+    """
+    src = source_root.resolve()
+    if os.name == "nt":
+        robo = shutil.which("robocopy")
+        if robo:
+            try:
+                proc = subprocess.run(
+                    [
+                        robo,
+                        str(src),
+                        str(destination),
+                        "/E",
+                        "/SL",
+                        "/MT:8",
+                        "/XD",
+                        ".git",
+                        "__pycache__",
+                        "node_modules",
+                        str(src / ".saipen" / "cache"),
+                        str(src / ".saipen" / "locks"),
+                        str(src / ".saipen" / "kitchen"),
+                        "/XF",
+                        "*.pyc",
+                        "/NFL",
+                        "/NDL",
+                        "/NJH",
+                        "/NJS",
+                        "/NC",
+                        "/NS",
+                        "/NP",
+                        "/R:2",
+                        "/W:1",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=600,
+                    check=False,
+                )
+                if 0 <= proc.returncode < 8 and destination.is_dir():
+                    return
+            except (OSError, subprocess.SubprocessError):
+                pass
+            if destination.exists():
+                force_rmtree(destination)
+    shutil.copytree(src, destination, ignore=_ignore_runtime_state(src))
+
+
 def _neutral_project(destination: Path) -> Path:
     """A minimal valid project whose root carries nothing but `.saipen/`."""
     memory = destination / ".saipen"
@@ -269,8 +344,14 @@ class InstalledValidatorLayoutParityTests(unittest.TestCase):
         source, flat = self._homes(tmp)
         source_out = tmp / f"{label}-source.json"
         flat_out = tmp / f"{label}-flat.json"
-        source_run = _capture_findings(source, project, source_out)
-        flat_run = _capture_findings(flat, project, flat_out)
+        # Both validators read the immutable project with `--no-receipt` and
+        # write disjoint output files, so capturing both layouts concurrently
+        # halves wall time without changing either input or verdict.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_source = pool.submit(_capture_findings, source, project, source_out)
+            f_flat = pool.submit(_capture_findings, flat, project, flat_out)
+            source_run = f_source.result()
+            flat_run = f_flat.result()
 
         self.assertTrue(
             source_out.is_file(),
@@ -319,13 +400,22 @@ class InstalledValidatorLayoutParityTests(unittest.TestCase):
         proving nothing about layout parity. A frozen copy is the only input
         whose immutability the comparison can rely on.
         """
-        with tempfile.TemporaryDirectory(prefix="saipen-layout-live-") as raw:
-            tmp = Path(raw)
+        tmp = Path(tempfile.mkdtemp(prefix="saipen-layout-live-"))
+        try:
+            if _family_sandbox(HOME):
+                # Inside the declared family the tree under test IS the
+                # runner's frozen, fingerprinted copy: no external writer can
+                # move it, so the second copy is pure cost. T-2137's input is
+                # unchanged -- the runner copies the same unpruned memory trees.
+                self._assert_parity(tmp, HOME, "live")
+                return
             frozen = tmp / "live-project"
-            shutil.copytree(HOME, frozen, ignore=_ignore_runtime_state(HOME))
+            _copy_frozen_project(HOME, frozen)
             # T-2137: prune attempts for the memory trees are refuted;
             # the frozen copy keeps them (see module docstring).
             self._assert_parity(tmp, frozen, "live")
+        finally:
+            force_rmtree(tmp)
 
     def test_packaging_metadata_at_the_home_root_cannot_reach_the_oracle(self):
         """The hermetic seal, proven rather than assumed.

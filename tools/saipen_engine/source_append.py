@@ -349,6 +349,8 @@ def append(
     supersedes: tuple[str, ...] | list[str] = (),
     label: str = "",
     actor: str | None = None,
+    task_file: str | None = None,
+    message_id: str | None = None,
 ) -> dict:
     """Make one operational append durable. Never interprets beyond its inputs."""
     root = Path(root)
@@ -396,9 +398,19 @@ def append(
         }
     from .operator_task import authority_for_receipt, witness
 
-    provenance = witness(body, root=root)
+    provenance = witness(body, root=root, message_id=message_id, task_file=task_file)
     if provenance.get("code"):
         return {"ok": False, **provenance}
+    if provenance.get("witness") == "runtime_generated":
+        return {
+            "ok": False,
+            "code": "RUNTIME_CONTINUATION_IGNORED",
+            "detail": (
+                "runtime-generated goal continuation reminders are never "
+                "operator-authored appends and cannot create receipts or tickets"
+            ),
+            **provenance,
+        }
     captured = intake.capture(
         root, body, source_kind=APPEND_KIND, amends=source, request_provenance=provenance
     )

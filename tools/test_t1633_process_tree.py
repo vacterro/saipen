@@ -110,7 +110,13 @@ class ProcessOwnership(unittest.TestCase):
         with mock.patch.object(core_unit, "family", return_value=family):
             run = core_unit.run_family(subject)
         self.assert_host_gone()
-        self.assertIn(self.host_pid, run.get("processes_leaked", []), run)
+        # T-2243: the report carries two separate facts. The OBSERVATION names
+        # the lingering host; the SURVIVOR list is measured after the cleanup
+        # and must be empty. Asserting the old single field would prove only
+        # that the pid was seen, not that it was reaped.
+        self.assertIn(self.host_pid, run.get("processes_observed_at_close", []), run)
+        self.assertEqual(run.get("processes_leaked"), [], run)
+        self.assertTrue(run.get("process_cleanup_verified"))
         self.assertEqual(run["ran"], 1)
         self.assertEqual(run["status"], "PASS")
 

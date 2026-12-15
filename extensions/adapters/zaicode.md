@@ -111,8 +111,9 @@ Read-only, from the project root:
     saipen host repair --host zaicode --dry-run   # what a scoped repair would do
 
 `continuation_authority: operator_required` with `safety_valve_mode: hard_wait`
-is the bounded state: work proceeds until the 20-ticket checkpoint and then a
-human decides. `operator_persistent` with `authority_until:
+is the bounded state: work proceeds until the configured checkpoint of an
+explicitly armed goal budget (off by default; the shipped ceilings are 3 waves /
+20 tickets) and then a human decides. `operator_persistent` with `authority_until:
 continuous_maintenance` is only legal when `goal_authority.prove` walks the
 goal pivot journal, the committed entry record and the separated broker. A
 hand-edited STATE claiming persistence is refused, not believed.

@@ -420,7 +420,7 @@ class ReauthDeadlockRegressionTests(unittest.TestCase):
             next_action=VALVE_WAIT,
             goal_tickets=20,
         )
-        for host_id in ("antigravity", "gemini", "freebuff"):
+        for host_id in ("gemini", "freebuff"):
             with self.subTest(host_id=host_id):
                 res = goal_authority.reset_authority(
                     root,
@@ -438,12 +438,29 @@ class ReauthDeadlockRegressionTests(unittest.TestCase):
                 self.assertIn("agent", res["operator_action"])
                 self.assertNotIn("Restore the host ingress bridge", res["operator_action"])
 
+        # Antigravity now ships native prompt-hook ingress, yet spoofing
+        # SAIPEN_HOST=antigravity MUST STILL NEVER grant continuation authority.
+        ag_res = goal_authority.reset_authority(
+            root,
+            {"execution_intent": "goal", "goal_waves": 0, "goal_tickets": 20},
+            host="antigravity",
+        )
+        self.assertEqual(ag_res["mode"], "wait")
+        self.assertIsNone(ag_res["canonical_next_command"])
+        self.assertTrue((ag_res.get("host_capability") or {}).get("host_prompt_available"))
+
         # Spoofing host env vars MUST NEVER grant continuation authority.
         rc, cc = _cli(root, "cc", "--json", env_extra={"SAIPEN_HOST": "antigravity"})
         self.assertNotEqual(rc, 0)
         self.assertEqual(cc.get("code"), "RECONCILE_REAUTH_REQUIRED")
         self.assertIsNone(cc.get("canonical_next_command"))
-        self.assertFalse((cc.get("host_capability") or {}).get("host_prompt_available"))
+        self.assertTrue((cc.get("host_capability") or {}).get("host_prompt_available"))
+
+        rc_fb, cc_fb = _cli(root, "cc", "--json", env_extra={"SAIPEN_HOST": "freebuff"})
+        self.assertNotEqual(rc_fb, 0)
+        self.assertEqual(cc_fb.get("code"), "RECONCILE_REAUTH_REQUIRED")
+        self.assertIsNone(cc_fb.get("canonical_next_command"))
+        self.assertFalse((cc_fb.get("host_capability") or {}).get("host_prompt_available"))
 
     def test_zaicode_host_policy_registered_under_protocol_admission(self):
         settings = host_authority_broker.settings()

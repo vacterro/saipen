@@ -27,7 +27,7 @@
 [![Release](https://img.shields.io/github/v/release/vacterro/saipen?sort=semver&label=release)](https://github.com/vacterro/saipen/releases)
 [![License: MIT](https://img.shields.io/github/license/vacterro/saipen?color=blue)](LICENSE)
 
-**v8.1.1** | [Спецификация](SPEC.md) | [Руководство](GUIDE.md) | [Ядро](saipen/CORE.md) | [Обслуживание](saipen/MAINTENANCE.md) | [Стиль](saipen/STYLE.md) | [Интерфейс](saipen/UI.md) | [Соответствие](saipen/CONFORMANCE.md) | MIT
+**v8.1.3** | [Спецификация](SPEC.md) | [Руководство](GUIDE.md) | [Ядро](saipen/CORE.md) | [Обслуживание](saipen/MAINTENANCE.md) | [Стиль](saipen/STYLE.md) | [Интерфейс](saipen/UI.md) | [Соответствие](saipen/CONFORMANCE.md) | MIT
 
 **Короткие кнопки, чтоб пальцы не отсохли:** `cc` ведёт проект к схождению (продолжает активную цель, если она задана), `sss` докладывает статус и код не лапает, `st` ставит чекпоинт и жмёт тормоз. [Вся карта из 19 шорткатов](saipen/RFC.md#110-command-surface); на русской раскладке работают `сс`, `ссс`, `аа`, `ее`, `еее`, `рр`. `ff` → `focus`; `xx` → `cut`; `vv` → `build`; `zz` → `undo`.
 
@@ -144,8 +144,9 @@ CORE            continuation / state / checkpoint / validation       required
   ([Maintenance § 2.1](saipen/MAINTENANCE.md#21-autonomous-transitions)).
 - **Режим цели** — `/saipen goal <objective>` поворачивает доску и запускает
   цель вперёд через VERIFY/REVIEW, падая в автономное обслуживание
-  до тех пор, пока не сработает правило завершения или выполнение не достигнет своего предела (3 волны / 20 тикетов,
-  затем контрольные точки и отчёты) ([Maintenance § 2.4](saipen/MAINTENANCE.md#24-goal-mode-autonomous-execution)).
+  до тех пор, пока не сработает правило завершения. Ограничение выполнения по умолчанию ВЫКЛЮЧЕНО:
+  отдельные проекты могут явно включить его и задать свои пределы вместо исторических 3 волн / 20 тикетов
+  ([Maintenance § 2.4](saipen/MAINTENANCE.md#24-goal-mode-autonomous-execution)).
 - **Укрепление** — пакетный ввод разбирается на хирургические тикеты
   (CORE § 1.8); продолжение грязного дерева сохраняет незавершённую работу (CORE § 1.5);
   секретоподобные значения удаляются из журналов (`sk-***`) (CORE § 1.2).

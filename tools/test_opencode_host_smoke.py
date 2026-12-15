@@ -180,6 +180,25 @@ class OpenCodeHostSmoke(unittest.TestCase):
             cls.cache.mkdir()
             cls.workdir.mkdir()
             (cls.home / ".config" / "opencode").mkdir(parents=True)
+            # OpenCode 1.19+ runs a live npm install of @opencode-ai/plugin in
+            # a fresh fake HOME when plugins/ is non-empty and lock/metadata
+            # files are absent, which can hang on Windows under cold cache.
+            # Seed the host's already-installed plugin package metadata when
+            # present so the smoke tests the real installed plugin loader
+            # without depending on a live registry download.
+            real_home = os.environ.get("USERPROFILE") or os.environ.get("HOME")
+            if real_home:
+                real_oc = Path(real_home) / ".config" / "opencode"
+                seed_files = (
+                    Path("package.json"),
+                    Path("package-lock.json"),
+                    Path("node_modules") / "@opencode-ai" / "plugin" / "package.json",
+                )
+                if all((real_oc / rel).is_file() for rel in seed_files):
+                    for rel in seed_files:
+                        dst = cls.home / ".config" / "opencode" / rel
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(real_oc / rel, dst)
             # The runtime also discovers the legacy singular surface.
             legacy = cls.home / LEGACY_RELATIVE
             legacy.parent.mkdir(parents=True)
@@ -671,7 +690,13 @@ class OpenCodeWindowsInjector(unittest.TestCase):
             proc = run_host(
                 [POWERSHELL, "-NoProfile", "-File", str(REPO / "bootstrap" / "inject.ps1")],
                 capture_output=True, text=True, timeout=600,
-                env={**os.environ, "USERPROFILE": str(home), "HOME": str(home)},
+                env={
+                    **os.environ,
+                    "USERPROFILE": str(home),
+                    "HOME": str(home),
+                    "LOCALAPPDATA": str(home / "AppData" / "Local"),
+                    "APPDATA": str(home / "AppData" / "Roaming"),
+                },
             )
             output = proc.stdout + proc.stderr
             self.assertEqual(proc.returncode, 0, output)

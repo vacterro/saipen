@@ -1928,6 +1928,65 @@ def resolve_root_blocker(
     return _root_blockers(ticket_id, tickets, seen)[0]
 
 
+def classify_wake_events(
+    blocker_class: str,
+    raw_cause: str = "",
+    *,
+    has_needs: bool = False,
+    has_retry_not_before: bool = False,
+    staging: bool = False,
+) -> list[str]:
+    """Machine-readable wake event classes for a blocker group (SAIHANDOFF VIII §10).
+
+    Enables event-driven resumption without periodic model polling of unchanged
+    external blockers. Read-only projection; never grants unblock authority.
+    """
+    klass = str(blocker_class or "").strip().upper()
+    text = f"{klass} {raw_cause or ''}".lower()
+    events: list[str] = []
+
+    def _add(ev: str) -> None:
+        if ev not in events:
+            events.append(ev)
+
+    if has_needs or klass in ("ACTIVE_DEPENDENCY", "DEPENDENCY"):
+        _add("dependency_completion")
+    if staging or any(
+        tok in text
+        for tok in ("publish", "saipen-inject", "installed runtime", "machine_runtime", "generation")
+    ):
+        _add("runtime_publication")
+    if klass in (
+        "WAIT_USER_DECISION",
+        "WAIT_USER_CONFIRMATION",
+        "PRIORITY_STEERING",
+        "DEFERRED_BY_OPERATOR",
+        "PAUSED",
+        "OPERATOR_REQUIRED",
+        "EXTERNAL_OPERATOR_PHYSICAL_ACTION",
+    ):
+        _add("operator_ingress")
+        _add("authorization_arrival")
+    if klass == "HOST_EXECUTION_UNAVAILABLE" or any(
+        tok in text for tok in ("host", "offline", "latency", "daemon", "service unavailable")
+    ):
+        _add("host_recovery")
+    if any(
+        tok in text
+        for tok in ("disk", "memory", "ram", "commit", "quota", "rate limit", "resource pressure")
+    ):
+        _add("resource_pressure_relief")
+    if klass in ("BLOCKED_EXTERNAL", "MARKHUNT_TRIAGE_REQUIRED") or any(
+        tok in text for tok in ("evidence", "witness", "verification", "receipt", "triage")
+    ):
+        _add("new_evidence")
+    if has_retry_not_before:
+        _add("time_gate_due")
+    if not events:
+        _add("new_evidence")
+    return events
+
+
 def project_blockers(tickets: dict) -> dict:
     """Read-only BOARD diagnostics. Recorded prose never grants recovery authority.
 
@@ -1953,6 +2012,16 @@ def project_blockers(tickets: dict) -> dict:
                     f"saipen ticket resolve-external {root}"
                     if klass == "BLOCKED_EXTERNAL" else None
                 )
+                root_ticket = tickets.get(root) if isinstance(tickets, dict) else None
+                has_needs = bool(root_ticket and (root_ticket.get("needs") or ()))
+                has_retry = bool(root_ticket and retry_not_before(root_ticket))
+                wake_events = classify_wake_events(
+                    klass,
+                    raw,
+                    has_needs=has_needs,
+                    has_retry_not_before=has_retry,
+                    staging=staging,
+                )
                 groups[identity] = {
                     "shared_blocker_id": identity,
                     "blocker_class": klass,
@@ -1975,6 +2044,7 @@ def project_blockers(tickets: dict) -> dict:
                             if staging else "Supply the root owner's missing evidence or decision."
                         ),
                     },
+                    "wake_events": wake_events,
                     "resumption_preconditions": (
                         ["Foreign staging ownership is resolved or canonical isolation is verified",
                          "Live index and foreign staged entries remain protected",
@@ -2006,12 +2076,54 @@ def project_blockers(tickets: dict) -> dict:
     return {"schema_version": 1, "groups": list(groups.values()), "items": items}
 
 
+def _audit_count(value) -> int:
+    """A finding count, or ValueError: a malformed count is never a zero."""
+    if isinstance(value, (list, tuple)):
+        return len(value)
+    if type(value) is int and value >= 0:
+        return value
+    raise ValueError("a nonnegative finding count or list is required")
+
+
+def _declared_goals_satisfied(persistent_goals) -> bool:
+    """Every declared goal must be SATISFIED for a completion claim.
+
+    `persistent_goals` is owner evidence, never free-form: a malformed report,
+    an incomplete inventory, an active/paused goal or an unknown status all
+    withhold completion. No goals supplied proves nothing about the inventory
+    (the caller decides); an explicit empty inventory is satisfied.
+    """
+    if persistent_goals is None:
+        return True
+    if isinstance(persistent_goals, dict):
+        if persistent_goals.get("complete") is not True or persistent_goals.get("errors"):
+            return False
+        goals = persistent_goals.get("goals")
+    else:
+        goals = persistent_goals
+    if not isinstance(goals, (list, tuple)):
+        return False
+    for goal in goals:
+        if not isinstance(goal, dict):
+            return False
+        if str(goal.get("current_status") or "") != "SATISFIED":
+            return False
+    return True
+
+
 def classify_idle_work(
     tickets: dict,
     audit_inbox: dict | None = None,
     future_gate: dict | None = None,
     state: dict | None = None,
     now: datetime.datetime | None = None,
+    persistent_goals=None,
+    source_evidence: dict | None = None,
+    publication_evidence=None,
+    continuous_maintenance_authorized: bool | None = None,
+    source_generation: str | None = None,
+    discovery_dispatch: dict | None = None,
+    current_agent: str | None = None,
 ) -> dict:
     """Classify project state when no runnable work remains (SAIHANDOFF / T-1807).
 
@@ -2020,7 +2132,106 @@ def classify_idle_work(
       - IDLE_OPERATOR_REQUIRED
       - IDLE_BLOCKED_EXTERNAL
       - IDLE_FUTURE_GATED
+
+    `persistent_goals` is the caller's ALREADY-loaded goal inventory and is
+    never loaded here. The discovery/publication carriers are the same owner
+    evidence the router consumes: when any is supplied, completeness is NOT a
+    BOARD fact. The work exhaustion certificate must verify, all declared goals
+    must be satisfied, and malformed envelopes attach the ONE truthful
+    INCOMPLETE_DISCOVERY certificate instead of propagating.
     """
+    from . import work_exhaustion as _we
+
+    evidence_supplied = any(
+        value is not None
+        for value in (
+            persistent_goals, source_evidence, publication_evidence,
+            continuous_maintenance_authorized,
+        )
+    )
+    generation = str(
+        source_generation
+        or (state.get("last_event") if isinstance(state, dict) else None)
+        or "gen-current"
+    )
+    certificate = None
+    if evidence_supplied:
+        malformed = (
+            not _we._ticket_inventory_valid(tickets)
+            or (state is not None and not isinstance(state, dict))
+            or (state is not None and not isinstance(state.get("next_action", ""), str))
+            or (audit_inbox is not None and not isinstance(audit_inbox, dict))
+            or (future_gate is not None and not isinstance(future_gate, dict))
+            or (source_evidence is not None and not isinstance(source_evidence, dict))
+            or (
+                persistent_goals is not None
+                and not isinstance(persistent_goals, (list, tuple, dict))
+            )
+        )
+        if malformed:
+            certificate = _we.incomplete_certificate(generation, "caller envelope is malformed")
+        else:
+            try:
+                certificate = _we.certify_work_exhaustion(
+                    None,
+                    tickets=tickets,
+                    state=state,
+                    audit_inbox=audit_inbox,
+                    future_gate=future_gate,
+                    source_generation=generation if source_generation is not None else None,
+                    continuous_maintenance_authorized=bool(continuous_maintenance_authorized),
+                    persistent_goals=persistent_goals,
+                    source_evidence=source_evidence,
+                    publication_evidence=publication_evidence,
+                    discovery_dispatch=discovery_dispatch,
+                    now=now,
+                    current_agent=current_agent,
+                )
+            except Exception:
+                certificate = _we.incomplete_certificate(generation, "certificate owner raised")
+            try:
+                diagnostics = _we.certificate_diagnostics(certificate)
+            except Exception:
+                diagnostics = ["certificate owner returned an unreadable envelope"]
+            reported = (
+                certificate.get("certificate_errors")
+                if isinstance(certificate, dict)
+                else None
+            )
+            # A certificate may legitimately REPORT evidence errors; those are
+            # not schema faults. Only diagnostics that the owner did not report
+            # mean the envelope itself is malformed.
+            extras = [
+                item for item in diagnostics
+                if not (isinstance(reported, list) and item in reported)
+            ]
+            if not isinstance(certificate, dict) or extras:
+                certificate = _we.incomplete_certificate(
+                    generation, "certificate owner returned an invalid envelope"
+                )
+    verified = bool(certificate is not None and _we.verified_quiescence(certificate))
+    goals_satisfied = _declared_goals_satisfied(persistent_goals)
+
+    outcome_truth = None
+    outcome_truth_error = None
+    if publication_evidence is not None:
+        # Publication truth is the owner's read, once, beside the rest of the
+        # evidence. A failure here withholds completion; it never leaks one.
+        try:
+            from .outcome_truth import compute_outcome_truth
+
+            outcome_truth = compute_outcome_truth(
+                None, tickets=tickets, publication_evidence=publication_evidence
+            )
+        except Exception as exc:
+            outcome_truth_error = f"{type(exc).__name__}: {exc}"
+    complete = verified and goals_satisfied and outcome_truth_error is None
+
+    if not _we._ticket_inventory_valid(tickets):
+        # Downstream projections (blockers, gates) require a valid inventory;
+        # the malformed fact is already carried by the certificate.
+        tickets = {}
+
     doing = [t for t in tickets.values() if t.get("section") == "## DOING"]
     todo = [t for t in tickets.values() if t.get("section") == "## TODO"]
     blocked = [t for t in tickets.values() if t.get("section") == "## BLOCKED"]
@@ -2028,10 +2239,19 @@ def classify_idle_work(
     unresolved_audit_count = 0
     has_residue = False
     has_invalid_audit = False
+    audit_unreadable = False
     if isinstance(audit_inbox, dict):
-        unresolved_audit_count = int(
-            audit_inbox.get("unresolved_audit_count", len(audit_inbox.get("pending", [])))
-        )
+        # T-2292 / SRC-470:R003 (F06): a malformed count is an UNKNOWN, never
+        # a crash and never a zero. `int(None)` raised TypeError here, so a
+        # corrupt projection took the whole idle classifier down instead of
+        # withholding the completeness claim; the same nonnegative-count
+        # grammar the exhaustion certificate uses keeps the two answers equal.
+        try:
+            unresolved_audit_count = _audit_count(
+                audit_inbox.get("unresolved_audit_count", audit_inbox.get("pending", []))
+            )
+        except ValueError:
+            audit_unreadable = True
         has_residue = bool(audit_inbox.get("residue") or audit_inbox.get("residue_only"))
         has_invalid_audit = bool(audit_inbox.get("invalid") or audit_inbox.get("invalid_only"))
 
@@ -2039,11 +2259,13 @@ def classify_idle_work(
         not doing
         and not todo
         and not blocked
+        and not audit_unreadable
         and unresolved_audit_count == 0
         and not has_residue
         and not has_invalid_audit
+        and (not evidence_supplied or complete)
     ):
-        return {
+        result = {
             "disposition": ALL_WORK_COMPLETE,
             "stop_reason": ALL_REQUIREMENTS_COMPLETE,
             "no_admissible_work": False,
@@ -2056,6 +2278,13 @@ def classify_idle_work(
             "detail": "all requirements complete; no runnable, blocked tickets or "
             "unresolved audits remain",
         }
+        if certificate is not None:
+            result["work_exhaustion"] = certificate
+        if outcome_truth is not None:
+            result["outcome_truth"] = outcome_truth
+        if outcome_truth_error is not None:
+            result["outcome_truth_error"] = outcome_truth_error
+        return result
 
     operator_required: list[str] = []
     externally_blocked: list[str] = []
@@ -2178,6 +2407,28 @@ def classify_idle_work(
         "primary_blocker": staging_group,
         "blocker_projection": projection,
     }
+    if audit_unreadable:
+        res["audit_projection_unreadable"] = True
+        res["detail"] = (
+            "no runnable work remains and the audit-inbox projection is "
+            "unreadable; completeness is UNKNOWN"
+        )
+    if certificate is not None:
+        # The owner certificate travels with every idle verdict: an empty
+        # BOARD over unverified discovery is INCOMPLETE_DISCOVERY, never a
+        # completion, and a malformed envelope never propagates.
+        res["work_exhaustion"] = certificate
+        if not verified:
+            res["disposition"] = str(certificate.get("status") or _we.INCOMPLETE_DISCOVERY)
+            res["stop_reason"] = str(certificate.get("status") or _we.INCOMPLETE_DISCOVERY)
+            res["detail"] = (
+                "no runnable work remains but work exhaustion is not certified "
+                f"({res['disposition']}); no completion claim over unproven discovery"
+            )
+    if outcome_truth is not None:
+        res["outcome_truth"] = outcome_truth
+    if outcome_truth_error is not None:
+        res["outcome_truth_error"] = outcome_truth_error
     if decision_req:
         res["decision_request"] = decision_req
     return res

@@ -37,12 +37,14 @@ parsers/snapshot, so it cannot drift from what the engine sees.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
 from .board import parse_board
 from .log import HistoryOwnershipError
 from .result import Result
+from .work_exhaustion import discovery_evidence
 
 _TAIL_EVENTS = 12
 _BOARD_CAP = 8
@@ -249,6 +251,20 @@ def _load_context_inputs(root: Path) -> dict:
     log_snap = snap.history
     state, state_error = parse_state_or_error(state_text)
     board = parse_board(board_text)
+    # T-2040: ONE owner observation of publication and source identity, captured
+    # beside STATE/BOARD rather than re-derived by each renderer. Both carriers
+    # are threaded to discovery and the router unchanged; a second read here is
+    # exactly how two consumers disagree about one tree.
+    from freshness import compute_source_identity
+    from .outcome_truth import read_publication_evidence
+
+    try:
+        source_identity = compute_source_identity(root)
+    except Exception:
+        source_identity = None
+    publication_evidence = read_publication_evidence(
+        root, tickets=board["tickets"], history=log_snap,
+    )
     _pending, _conflicts = scan_pending(root)
     # T-1014: the raw event lines are captured EXACTLY ONCE by
     # `read_history_snapshot` (in the same pass that builds `events`) and
@@ -275,6 +291,8 @@ def _load_context_inputs(root: Path) -> dict:
         "userperson": userperson,
         "source_receipts": source_receipts,
         "xpatch": _xpatch_summary(root),
+        "source_identity": source_identity,
+        "publication_evidence": publication_evidence,
     }
 
 
@@ -302,23 +320,18 @@ def _load_inputs_checked(root: Path) -> Result | dict:
     ledger); an unreadable canonical file raises OSError. Both MUST surface as
     the same structured `VALIDATION_FAILED` result other read-only commands
     return -- never a raw traceback, and never a partial surface built from
-    what could be read before the refusal."""
+    what could be read before the refusal.
+
+    A CORRUPT recovery receipt is NOT a render-blocker (T-2279): rendering
+    reads STATE/BOARD/LOG, none of which depend on the refused receipt's
+    bytes, and a blinded agent is exactly the untracked-work failure mode the
+    refusal was trying to prevent. Corrupt receipts travel as observation
+    facts (`inputs["corrupt"]`) into every RECOVERY section, which states the
+    exact scope of the block (new canonical writes) and the read-only
+    inspection command; the fail-closed gate for new mutations lives in
+    `journal.recovery_preflight`, where it stays."""
     try:
-        inputs = _load_context_inputs(root)
-        corrupt = inputs["corrupt"]
-        if corrupt:
-            first = corrupt[0]
-            return Result(
-                ok=False,
-                code="CORRUPT_JOURNAL",
-                op_id=str(first.get("op_id", "")),
-                message=(
-                    f"corrupt recovery evidence {first.get('op_id', '?')}: "
-                    f"{first.get('detail', '')}"
-                ),
-                data={"corrupt": corrupt, "recovery_required": True},
-            )
-        return inputs
+        return _load_context_inputs(root)
     except HistoryOwnershipError as exc:
         return Result(
             ok=False,
@@ -451,6 +464,8 @@ def context_cold(
     board = inputs["board"]
     pending = inputs["pending"]
     conflicts = inputs["conflicts"]
+    corrupt = inputs["corrupt"]
+    corrupt_ids = [op.get("op_id") for op in corrupt if op.get("op_id")]
     from .router import load_for_action, route_next, routing_failure_code
 
     # P0#4: the cold-start projection routes under the CURRENT-SESSION
@@ -474,6 +489,16 @@ def context_cold(
             snap=inputs["snap"],
             queued_source=queued_source_projection(root),
             pending_append=pending_append_projection(root),
+            project_root=root,
+            corrupt_ops=corrupt_ids,
+            publication_evidence=inputs["publication_evidence"],
+            **discovery_evidence(
+                root, state=state, tickets=board["tickets"],
+                pending_ops=pending, conflict_ops=conflicts,
+                publication_evidence=inputs["publication_evidence"],
+                source_identity=inputs["source_identity"],
+                history=inputs["snap"].history,
+            ),
         )
     )
     if not routed.get("ok") and routing_failure_code(routed) == "VALIDATION_FAILED":
@@ -514,7 +539,25 @@ def context_cold(
         "## RECOVERY",
         f"recovery_pending: {bool(pending)}",
         f"recovery_conflict: {bool(conflicts)}",
+        f"recovery_corrupt: {bool(corrupt)}",
         f"conflict_ops: {', '.join(conflicts) or 'none'}",
+        f"corrupt_ops: {', '.join(corrupt_ids) or 'none'}",
+    ]
+    if corrupt:
+        # T-2279: the corrupt banner states the exact scope of the block --
+        # new canonical writes -- so a read-only agent keeps working instead
+        # of declaring the whole protocol dead. The inspection command is
+        # the one that WORKS on corrupt evidence.
+        first = corrupt[0]
+        mandatory.extend([
+            (
+                "corrupt evidence blocks new canonical writes only; "
+                "read-only commands still work"
+            ),
+            f"inspect: saipen recover inspect {first.get('op_id', '?')}",
+            "settle: operator decision (OPERATOR_DECISION_REQUIRED)",
+        ])
+    mandatory.extend([
         "",
         "## ROUTED NEXT",
         f"action: {routed.get('action')}",
@@ -527,7 +570,21 @@ def context_cold(
         "## STATE",
         _state_fields(state),
         f"saipen_home_present: {_home_present(state)}",
-    ]
+    ])
+    from .project_hygiene import discover_layout
+
+    hygiene = discover_layout(root)
+    mandatory.extend([
+        "",
+        "## PROJECT HYGIENE",
+        f"workspace_root: {hygiene['workspace_root']}",
+        f"source_roots: {', '.join(hygiene['source_roots']) or 'project-native'}",
+        f"test_roots: {', '.join(hygiene['test_roots']) or 'project-native'}",
+        f"input_roots: {', '.join(hygiene['input_roots'])}",
+        f"output_roots: {', '.join(hygiene['output_roots'])}",
+        "Temporary artifacts use _work/<class>/run-<id>/ with RUN.json ownership.",
+        "Preserve unknown files, active runs, inputs, outputs and durable evidence.",
+    ])
     userperson_section = _userperson_section(inputs["userperson"])
     if userperson_section:
         mandatory.extend(["", userperson_section])
@@ -621,6 +678,8 @@ def context_hot(
     doing = [t for t in board["tickets"].values() if t["section"] == "## DOING"]
     pending = inputs["pending"]
     conflicts = inputs["conflicts"]
+    corrupt = inputs["corrupt"]
+    corrupt_ids = [op.get("op_id") for op in corrupt if op.get("op_id")]
     from .router import (
         pending_append_projection,
         queued_source_projection,
@@ -645,6 +704,16 @@ def context_hot(
             snap=inputs["snap"],
             queued_source=queued_source_projection(root),
             pending_append=pending_append_projection(root),
+            project_root=root,
+            corrupt_ops=corrupt_ids,
+            publication_evidence=inputs["publication_evidence"],
+            **discovery_evidence(
+                root, state=state, tickets=board["tickets"],
+                pending_ops=pending, conflict_ops=conflicts,
+                publication_evidence=inputs["publication_evidence"],
+                source_identity=inputs["source_identity"],
+                history=inputs["snap"].history,
+            ),
         )
     )
     if not routed.get("ok") and routing_failure_code(routed) == "VALIDATION_FAILED":
@@ -674,9 +743,21 @@ def context_hot(
                 "## MACHINE",
                 f"recovery_pending: {bool(pending)}",
                 f"recovery_conflict: {bool(conflicts)}",
+                f"recovery_corrupt: {bool(corrupt)}",
                 f"pending_ops: {', '.join(pending) or 'none'}",
+                f"corrupt_ops: {', '.join(corrupt_ids) or 'none'}",
                 f"log_tail_event: {inputs['log_tail']}",
     ]
+    if corrupt:
+        first = corrupt[0]
+        fixed_lines.extend([
+            (
+                "corrupt evidence blocks new canonical writes only; "
+                "read-only commands still work"
+            ),
+            f"inspect: saipen recover inspect {first.get('op_id', '?')}",
+            "settle: operator decision (OPERATOR_DECISION_REQUIRED)",
+        ])
     userperson_section = _userperson_section(inputs["userperson"])
     if userperson_section:
         fixed_lines.extend(["", userperson_section])
@@ -788,6 +869,16 @@ def context_audit(project_root: Path | str) -> Result:
         snap=inputs["snap"],
         queued_source=queued_source_projection(root),
         pending_append=pending_append_projection(root),
+        project_root=root,
+        corrupt_ops=[op.get("op_id") for op in inputs["corrupt"] if op.get("op_id")],
+        publication_evidence=inputs["publication_evidence"],
+        **discovery_evidence(
+            root, state=inputs["state"], tickets=inputs["board"]["tickets"],
+            pending_ops=inputs["pending"], conflict_ops=inputs["conflicts"],
+            publication_evidence=inputs["publication_evidence"],
+            source_identity=inputs["source_identity"],
+            history=inputs["snap"].history,
+        ),
     )
     cold = context_cold(root, _inputs=inputs, _routed=routed)
     if not cold.ok:
@@ -809,6 +900,8 @@ def context_audit(project_root: Path | str) -> Result:
         ),
         "log_tail_event": inputs["log_tail"],
         "recovery_pending": pending,
+        "recovery_corrupt": len(inputs["corrupt"]),
+        "corrupt_ops": inputs["corrupt"],
     }
     from .cold_truth import generated_handoff_provenance
 
@@ -1100,6 +1193,7 @@ def brief_projection(project_root: Path | str) -> Result:
         "implementation_checkpoint": handoff_provenance["implementation_checkpoint"],
         "provenance": handoff_provenance,
         "recovery": recovery,
+        "corrupt_evidence": inputs["corrupt"],
     }
 
     def _or_none(value):
@@ -1171,6 +1265,19 @@ def brief_projection(project_root: Path | str) -> Result:
         f"- LEASE: {recovery['MUTATION_LEASE'].get('state', 'UNKNOWN')}"
         f" gen={recovery['MUTATION_LEASE'].get('lease_generation', 'none')}"
     )
+    corrupt = inputs["corrupt"]
+    if corrupt:
+        # T-2279: the brief is the zero-context worker's ONE read-only
+        # surface; under corrupt evidence it must carry the scoped truth
+        # instead of refusing, or the worker disengages from the protocol.
+        first = corrupt[0]
+        lines.append(
+            "- CORRUPT_EVIDENCE: "
+            + ", ".join(op.get("op_id", "?") for op in corrupt)
+            + " -- blocks new canonical writes only; read-only commands still work"
+        )
+        lines.append(f"- INSPECT: saipen recover inspect {first.get('op_id', '?')}")
+        lines.append("- SETTLE: operator decision (OPERATOR_DECISION_REQUIRED)")
     lines.append(f"- NEXT_COMMAND: {recovery['NEXT_COMMAND']}")
     if recovery["DEFERRED"]:
         lines.append("- DEFERRED: " + ", ".join(d["id"] for d in recovery["DEFERRED"]))
@@ -1182,3 +1289,1039 @@ def brief_projection(project_root: Path | str) -> Result:
         code="BRIEF",
         data={"surface": surface, "json": payload},
     )
+
+
+# ---------------------------------------------------------------------------
+# Selective Chara capabilities integrated into the existing context owner
+# (SRC-487 §11): task-specific guidance selection, resource-level exclusive
+# write-ownership conflict detection, proportionate completion proof,
+# toolchain preflight, and bounded director mission cards.
+# No competing updater, no review-round ceiling, no all-skills context dump.
+# ---------------------------------------------------------------------------
+
+_TASK_GUIDANCE_CATALOG: tuple[dict[str, object], ...] = (
+    {
+        "id": "rust-engineering",
+        "owner": "saipen/MAINTENANCE.md#RUST-FIRST-01",
+        "signals": ("rust", "cargo", "crate", "clippy", ".rs", "rust-anything", "semver"),
+        "tools": ("cargo", "rustc"),
+        "guidance": (
+            "RUST-FIRST-01: keep parity-proven Rust crates cohesive; run cargo "
+            "fmt/clippy/test; measure integrated Python vs Rust latency before "
+            "making a single-call subprocess the default."
+        ),
+    },
+    {
+        "id": "windows-runtime-acl",
+        "owner": "tools/saipen_engine/machine_runtime.py",
+        "signals": (
+            "junction",
+            "reparse",
+            "icacls",
+            "acl",
+            "programdata",
+            "managed-account",
+            "machine_runtime",
+            "saituls",
+        ),
+        "tools": ("python", "git"),
+        "guidance": (
+            "Check reparse-point and resolved containment (never follow junctions "
+            "into user profiles); enforce least-privilege BUILTIN\\Users RX; "
+            "verify under real managed-account tokens."
+        ),
+    },
+    {
+        "id": "atomic-updater-recovery",
+        "owner": "tools/rust_anything_update.py",
+        "signals": (
+            "updater",
+            "rollback",
+            "activation",
+            "pending_activation",
+            "staging",
+            "dependencies.json",
+            "refresh_host",
+        ),
+        "tools": ("python",),
+        "guidance": (
+            "Hold owner lock across apply/rollback; preserve unresolved recovery "
+            "markers; verify backup SHA-256 before restore; persist failed "
+            "integration refreshes separately; sync durable declarations."
+        ),
+    },
+    {
+        "id": "project-sovereignty",
+        "owner": "saipen/STORAGE.md#PROJECT-SOVEREIGNTY-01",
+        "signals": (
+            "sovereignty",
+            "portability",
+            "reinstall",
+            "mailbox",
+            "saimail",
+            "storage_policy",
+            "migration",
+        ),
+        "tools": ("python",),
+        "guidance": (
+            "PROJECT-SOVEREIGNTY-01: project memory lives inside <project>/.saipen; "
+            "verify SHA-256 on copy before retiring external copies; keep "
+            "unacknowledged directives durable until target intake."
+        ),
+    },
+    {
+        "id": "security-authority",
+        "owner": "saipen/CORE.md",
+        "signals": (
+            "sandbox",
+            "authority",
+            "ingress",
+            "provenance",
+            "hard_wait",
+            "antigravity",
+            "safe.directory",
+        ),
+        "tools": ("python", "git"),
+        "guidance": (
+            "Fail closed on unverified authority; never disable host sandbox "
+            "globally or set global git safe.directory=*; separate terminal "
+            "sandbox restrictions from filesystem ACLs."
+        ),
+    },
+    {
+        "id": "verification-discipline",
+        "owner": "saipen/phases/verify.md",
+        "signals": ("verify", "regression", "parity", "test", "benchmark", "evidence", "family"),
+        "tools": ("python",),
+        "guidance": (
+            "Red control before green; match proof depth to change risk; cite real "
+            "commands and outputs, never fabricate or count unexecuted controls as passes."
+        ),
+    },
+)
+
+
+def select_task_guidance(
+    objective: str,
+    paths: list[str] | tuple[str, ...] | None = None,
+    *,
+    max_items: int = 3,
+) -> dict[str, object]:
+    """Select only the smallest relevant engineering guidance items for one task.
+
+    Avoids injecting every skill/guide into every model turn; returns both the
+    selected compact items and honest byte-reduction economics against the full
+    catalog.
+    """
+    haystack = (str(objective or "") + " " + " ".join(str(p) for p in (paths or ()))).lower()
+    scored: list[tuple[int, dict[str, object]]] = []
+    for entry in _TASK_GUIDANCE_CATALOG:
+        hits = sum(1 for sig in entry["signals"] if sig in haystack)
+        if hits > 0:
+            scored.append((hits, entry))
+    scored.sort(key=lambda pair: (-pair[0], str(pair[1]["id"])))
+    selected = [
+        {
+            "id": item["id"],
+            "owner": item["owner"],
+            "guidance": item["guidance"],
+            "matched_signals": count,
+        }
+        for count, item in scored[: max(1, int(max_items))]
+    ]
+    if not selected:
+        fallback = _TASK_GUIDANCE_CATALOG[-1]
+        selected = [
+            {
+                "id": fallback["id"],
+                "owner": fallback["owner"],
+                "guidance": fallback["guidance"],
+                "matched_signals": 0,
+            }
+        ]
+    selected_bytes = sum(_bytes(str(item["guidance"])) for item in selected)
+    catalog_bytes = sum(_bytes(str(item["guidance"])) for item in _TASK_GUIDANCE_CATALOG)
+    return {
+        "selected": selected,
+        "selected_count": len(selected),
+        "catalog_count": len(_TASK_GUIDANCE_CATALOG),
+        "selected_bytes": selected_bytes,
+        "catalog_bytes": catalog_bytes,
+        "bytes_saved": max(0, catalog_bytes - selected_bytes),
+    }
+
+
+def _canonical_scope_path(raw: object) -> str | None:
+    """Canonical project-relative resource identity, or None when non-canonical.
+
+    SAIHANDOFF XXV §8 measured `detect_scope_conflicts("T-2",
+    ["src/../Cargo.lock"], {"T-1": ["Cargo.lock"]})` answering exclusive with
+    zero conflicts: the same mutable resource under two spellings. Identity is
+    therefore derived, not compared as text:
+
+    - non-string, empty, control-character, or wildcard/glob spellings (`*`,
+      `?`, `[`, `]`) are refused as ambiguous/invalid resource identities;
+    - separators normalize to `/`; repeated separators collapse;
+    - `.` segments drop and `..` resolves lexically; a path that ESCAPES the
+      project root is refused rather than silently re-spelled;
+    - absolute paths (POSIX root, Windows drive, UNC) are refused: a scope is
+      project-relative by contract, and treating an absolute alias as a second
+      resource would hide a collision;
+    - Windows identity is case-insensitive (case aliases are one resource);
+      every other platform keeps case;
+    - trailing separators drop.
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip().replace("\\", "/")
+    if not text:
+        return None
+    if any(ch in text for ch in ("\x00", "\r", "\n", "*", "?", "[", "]")):
+        return None
+    if text.startswith("/") or re.match(r"^[A-Za-z]:", text):
+        return None
+    parts: list[str] = []
+    for part in text.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return None
+            parts.pop()
+            continue
+        parts.append(part)
+    if not parts:
+        return None
+    canonical = "/".join(parts)
+    return canonical.casefold() if os.name == "nt" else canonical
+
+
+def _norm_scope_path(raw: str) -> str:
+    return _canonical_scope_path(raw) or ""
+
+
+def _paths_overlap(a: str, b: str) -> bool:
+    na, nb = _canonical_scope_path(a), _canonical_scope_path(b)
+    if not na or not nb:
+        return False
+    return na == nb or na.startswith(nb + "/") or nb.startswith(na + "/")
+
+
+def detect_scope_conflicts(
+    ticket_id: str,
+    write_paths: list[str] | tuple[str, ...] | None,
+    active_scopes: dict[str, list[str] | tuple[str, ...] | None],
+    *,
+    owner_id: str | None = None,
+    read_only: bool = False,
+    tree_frozen: bool = False,
+) -> dict[str, object]:
+    """Resource-level exclusive write-ownership conflict check across active workers.
+
+    A global project metadata lock protects STATE/BOARD/LOG commits, not
+    concurrent file-level edits across workers. This detects exact file and
+    ancestor/descendant directory overlaps before two workers touch the same
+    resource.
+
+    Canonical safety contract (SAIHANDOFF VIII §2):
+    - ``owner_id`` names THIS worker's distinct lease identity (default: the
+      ticket id). Actual worker identity, not merely ticket identity, controls
+      ownership: two workers of the same ticket compete unless they carry the
+      exact same owner identity.
+    - Unknown write scope (empty ``write_paths``) is EXCLUSIVE unless a
+      separately proven ``read_only=True`` contract applies. Absence of
+      declared paths NEVER implies read-only concurrency.
+    - An active worker with unknown write scope (empty or None scope list in
+      ``active_scopes``) conflicts with every other write worker.
+    - Non-canonical, invalid, or ambiguous paths (absolute, parent-escaping,
+      glob/wildcard, empty, wrong container type) are REFUSED (``exclusive``
+      is False and offending spellings are named in ``rejected_paths``).
+    - When ``tree_frozen`` is True, write admission is never exclusive.
+    """
+    me = str(owner_id or ticket_id)
+    rejected: list[str] = []
+    if write_paths is None:
+        my_paths: list[str] = []
+    elif isinstance(write_paths, (list, tuple)):
+        my_paths = list(write_paths)
+    else:
+        my_paths = []
+        rejected.append(repr(write_paths))
+    for p in my_paths:
+        if _canonical_scope_path(p) is None:
+            rejected.append(str(p))
+
+    my_unknown = len(my_paths) == 0
+    if read_only and not my_unknown:
+        rejected.append("read_only_with_write_paths")
+    proven_read_only = bool(read_only) and my_unknown and not rejected
+
+    conflicts: list[dict[str, str]] = []
+    if not isinstance(active_scopes, dict):
+        rejected.append("<invalid_active_scopes>")
+        other_entries: list[tuple[object, object]] = []
+    else:
+        other_entries = sorted(active_scopes.items(), key=lambda kv: str(kv[0]))
+
+    for other_owner_raw, raw_other_paths in other_entries:
+        other_owner = str(other_owner_raw)
+        if raw_other_paths is None:
+            other_paths: list[str] = []
+            other_unknown = True
+        elif isinstance(raw_other_paths, (list, tuple)):
+            other_paths = list(raw_other_paths)
+            other_unknown = len(other_paths) == 0
+            for p in other_paths:
+                if _canonical_scope_path(p) is None:
+                    rejected.append(str(p))
+        else:
+            rejected.append(f"{other_owner}:{raw_other_paths!r}")
+            other_paths = []
+            other_unknown = True
+
+        if other_owner == me:
+            continue
+        if proven_read_only:
+            continue
+
+        if other_unknown:
+            conflicts.append(
+                {
+                    "ticket": ticket_id,
+                    "owner": me,
+                    "conflicting_ticket": other_owner,
+                    "conflicting_owner": other_owner,
+                    "requested_path": str(my_paths[0]) if my_paths else "<unknown>",
+                    "owned_path": "<unknown>",
+                    "reason": "active_unknown_write_scope",
+                }
+            )
+            continue
+        if my_unknown:
+            conflicts.append(
+                {
+                    "ticket": ticket_id,
+                    "owner": me,
+                    "conflicting_ticket": other_owner,
+                    "conflicting_owner": other_owner,
+                    "requested_path": "<unknown>",
+                    "owned_path": str(other_paths[0]),
+                    "reason": "unknown_write_scope",
+                }
+            )
+            continue
+        for mine in my_paths:
+            for theirs in other_paths:
+                if _paths_overlap(mine, theirs):
+                    conflicts.append(
+                        {
+                            "ticket": ticket_id,
+                            "owner": me,
+                            "conflicting_ticket": other_owner,
+                            "conflicting_owner": other_owner,
+                            "requested_path": str(mine),
+                            "owned_path": str(theirs),
+                            "reason": "path_overlap",
+                        }
+                    )
+
+    if tree_frozen and not proven_read_only:
+        conflicts.append(
+            {
+                "ticket": ticket_id,
+                "owner": me,
+                "conflicting_ticket": "<tree_frozen>",
+                "conflicting_owner": "<tree_frozen>",
+                "requested_path": str(my_paths[0]) if my_paths else "<unknown>",
+                "owned_path": "<workspace>",
+                "reason": "tree_frozen",
+            }
+        )
+
+    return {
+        "exclusive": not conflicts and not rejected,
+        "conflict_count": len(conflicts),
+        "conflicts": conflicts,
+        "owner_id": me,
+        "unknown_scope": my_unknown,
+        "read_only": proven_read_only,
+        "tree_frozen": bool(tree_frozen),
+        "rejected_paths": sorted(set(rejected)),
+    }
+
+
+def proportionate_proof_tier(
+    write_paths: list[str] | tuple[str, ...] | None = None,
+    objective: str = "",
+) -> dict[str, object]:
+    """Derive proportionate completion proof from actual edit surface and risk."""
+    norm = [_norm_scope_path(p) for p in (write_paths or ())]
+    text = (str(objective or "") + " " + " ".join(norm)).lower()
+    is_rust = any(
+        p.startswith("rust/") or p.endswith(".rs") or p.endswith("cargo.toml") for p in norm
+    ) or ("rust" in text and ("crate" in text or "cargo" in text or "port" in text))
+    high_risk_prefixes = (
+        "tools/saipen_engine/",
+        "bootstrap/",
+        "extensions/adapters/",
+        "saipen/core.md",
+    )
+    high_risk_files = (
+        "tools/saipen.py",
+        "tools/rust_anything_update.py",
+        "tools/validate.py",
+        "tools/freshness.py",
+    )
+    high_risk_tokens = ("p0", "security", "acl", "rollback", "machine_runtime", "authority")
+    is_high_risk = any(
+        p.startswith(high_risk_prefixes) or p in high_risk_files for p in norm
+    ) or any(tok in text for tok in high_risk_tokens)
+    if is_high_risk and is_rust:
+        tier = "FULL_FAMILY_PARITY_AND_LIVE_HOST"
+        checks = [
+            "focused unit & red-control regression",
+            "cargo fmt --check + cargo clippy -- -D warnings + cargo test",
+            "differential parity + measured latency benchmark",
+            "validate.py + ruff + full core-unit family",
+        ]
+    elif is_high_risk:
+        tier = "FULL_FAMILY_AND_LIVE_HOST"
+        checks = [
+            "focused unit & red-control regression",
+            "real host/runtime verification (no mock-only claim)",
+            "validate.py + ruff + full core-unit family",
+        ]
+    elif is_rust:
+        tier = "PARITY_AND_BENCHMARK"
+        checks = [
+            "cargo fmt --check + cargo clippy -- -D warnings + cargo test",
+            "differential parity + negative control + measured benchmark",
+            "focused unit test module",
+        ]
+    else:
+        tier = "FOCUSED_UNIT"
+        checks = [
+            "focused unit test module",
+            "validate.py + ruff on touched scope",
+        ]
+    return {"tier": tier, "required_checks": checks}
+
+
+def toolchain_preflight(
+    required_tools: list[str] | tuple[str, ...] | None = None,
+    *,
+    which=None,
+) -> dict[str, object]:
+    """Read-only toolchain availability check scoped to the mission's actual needs."""
+    import shutil
+
+    resolver = shutil.which if which is None else which
+    tools = list(dict.fromkeys(required_tools or ("python", "git")))
+    found: dict[str, str | None] = {}
+    missing: list[str] = []
+    for name in tools:
+        located = resolver(name)
+        found[name] = located
+        if not located:
+            missing.append(name)
+    return {
+        "ready": not missing,
+        "tools": found,
+        "missing": missing,
+    }
+
+
+def _ticket_scope_paths(
+    project_root: Path, ticket: dict[str, object] | None, ticket_id: str | None = None
+) -> list[str]:
+    """Extract canonical write-scope paths from a parsed or flat BOARD ticket."""
+    out: list[str] = []
+    if isinstance(ticket, dict):
+        fields = ticket.get("fields") if isinstance(ticket.get("fields"), dict) else {}
+        raw_scope = fields.get("scope") or ticket.get("scope") or ""
+        if not raw_scope and isinstance(ticket.get("raw"), str):
+            m = re.search(r"\|\s*scope\s*:\s*([^|\r\n]+)", ticket["raw"])
+            if m:
+                raw_scope = m.group(1)
+        items = raw_scope if isinstance(raw_scope, (list, tuple)) else str(raw_scope).split(",")
+        for item in items:
+            cleaned = str(item).strip()
+            if cleaned and cleaned not in out:
+                out.append(cleaned)
+    tid = str(ticket_id or (ticket.get("id") if isinstance(ticket, dict) else "") or "").strip()
+    if tid and tid.lower() not in ("none", "unknown"):
+        import json as _json
+
+        sdir = project_root / ".saipen"
+        for rel in (
+            sdir / "kitchen" / "release_scope" / f"{tid}.json",
+            sdir / "scopes" / f"{tid}.json",
+        ):
+            if rel.is_file():
+                try:
+                    doc = _json.loads(rel.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(doc, dict):
+                    continue
+                candidates = list(doc.get("paths") or [])
+                if isinstance(doc.get("files"), dict):
+                    candidates.extend(doc["files"].keys())
+                for item in candidates:
+                    cleaned = str(item).strip()
+                    if cleaned and cleaned not in out:
+                        out.append(cleaned)
+    return out
+
+
+def _ticket_source_receipts(ticket: dict[str, object] | None) -> list[str]:
+    if not isinstance(ticket, dict):
+        return []
+    fields = ticket.get("fields") if isinstance(ticket.get("fields"), dict) else {}
+    raw = ticket.get("source_receipts")
+    if raw is None:
+        raw = fields.get("source_receipts")
+    if isinstance(raw, (list, tuple)):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    if isinstance(raw, str):
+        return [item.strip() for item in raw.split(",") if item.strip()]
+    return []
+
+
+def build_mission_card(
+    project_root: Path | str,
+    ticket: dict[str, object],
+    state: dict[str, object] | None = None,
+    *,
+    write_paths: list[str] | tuple[str, ...] | None = None,
+    active_scopes: dict[str, list[str] | tuple[str, ...] | None] | None = None,
+    owner_id: str | None = None,
+    tree_frozen: bool = False,
+    max_guidance_items: int = 3,
+    which=None,
+) -> dict[str, object]:
+    """Compile a bounded director mission card from an existing BOARD ticket.
+
+    Extends the existing BOARD/context owner (never replaces it) with scoped
+    task guidance, resource-level write-ownership checks, proportionate
+    completion proof, and domain-scoped toolchain preflight. Accepts both flat
+    ticket dicts and raw `board.parse_board()` ticket objects.
+    """
+    root = Path(project_root)
+    fields = ticket.get("fields") if isinstance(ticket.get("fields"), dict) else {}
+    tid = str(ticket.get("id") or "unknown")
+    objective = str(
+        ticket.get("title")
+        or ticket.get("description")
+        or ticket.get("text")
+        or ticket.get("summary")
+        or ""
+    )
+    verify = str(ticket.get("verify") or fields.get("verify") or "")
+    owned_paths = list(write_paths) if write_paths else _ticket_scope_paths(root, ticket, tid)
+    guidance = select_task_guidance(
+        f"{objective} {verify}", owned_paths, max_items=max_guidance_items
+    )
+    selected_ids = {item["id"] for item in guidance["selected"]}
+    req_tools: list[str] = ["python", "git"]
+    for entry in _TASK_GUIDANCE_CATALOG:
+        if entry["id"] in selected_ids:
+            for tool in entry["tools"]:
+                if tool not in req_tools:
+                    req_tools.append(str(tool))
+    ownership = detect_scope_conflicts(
+        tid,
+        owned_paths,
+        active_scopes or {},
+        owner_id=owner_id,
+        tree_frozen=tree_frozen,
+    )
+    proof = proportionate_proof_tier(owned_paths, f"{objective} {verify}")
+    preflight = toolchain_preflight(req_tools, which=which)
+    return {
+        "schema": 1,
+        "project_root": str(root),
+        "ticket_id": tid,
+        "phase": str((state or {}).get("phase") or ticket.get("phase") or "SCOUT"),
+        "objective": objective,
+        "verify": verify,
+        "source_receipts": _ticket_source_receipts(ticket),
+        "write_scope": owned_paths,
+        "write_ownership": ownership,
+        "scope_conflicts": ownership,
+        "guidance": guidance,
+        "completion_proof": proof,
+        "toolchain_preflight": preflight,
+    }
+
+
+def context_mission(
+    project_root: Path | str,
+    *,
+    ticket_id: str | None = None,
+    write_paths: list[str] | tuple[str, ...] | None = None,
+    active_scopes: dict[str, list[str] | tuple[str, ...]] | None = None,
+    owner_id: str | None = None,
+    max_guidance_items: int = 3,
+    max_runnable: int = 16,
+    max_blockers: int = 24,
+    current_agent: str | None = None,
+    which=None,
+) -> dict[str, object]:
+    """Canonical bounded Director mission contract (`saipen context mission --json`).
+
+    Reuses ONE `ProjectSnapshot` and existing canonical owners (`board`,
+    `readiness`, `continuation`, `audit_inbox`, `conformance`, `journal`,
+    `runtime_surface`, `freshness`, `acceptance`, `evidence_fitness`) so an
+    external orchestrator (such as ZAICODE Director) never has to parse full
+    BOARD.md or LOG.md or run a fragile inline bridge script. Read-only.
+    """
+    from freshness import compute_source_identity
+
+    from . import (
+        acceptance,
+        audit_inbox,
+        board as _board,
+        conformance,
+        continuation,
+        evidence_fitness,
+        inflight,
+        intake,
+        journal,
+        paths as _paths,
+        readiness,
+        router,
+        runtime_surface,
+    )
+    from .snapshot import ProjectSnapshot
+    from .state import parse_state_or_error
+
+    root = Path(project_root)
+    snap = ProjectSnapshot.capture(root, lean=True)
+    state, state_error = parse_state_or_error(snap.state_text)
+    if state_error or not isinstance(state, dict):
+        return {
+            "ok": False,
+            "code": "VALIDATION_FAILED",
+            "detail": f"STATE.md error: {state_error}",
+        }
+    parsed_board = parse_board(snap.board_text)
+    tickets = parsed_board.get("tickets") or {}
+    board_errors = list(parsed_board.get("errors") or [])
+
+    try:
+        source_identity = compute_source_identity(root)
+    except Exception:
+        source_identity = None
+    try:
+        proj_id = _paths.project_identity(root)
+    except Exception:
+        proj_id = None
+
+    engine_root = Path(__file__).resolve().parents[2]
+    runtime_gen = runtime_surface.runtime_generation_identity(engine_root)
+    try:
+        protocol_ver = (engine_root / "VERSION").read_text(encoding="utf-8-sig").strip() or None
+    except OSError:
+        protocol_ver = None
+
+    inbox_state = audit_inbox.status(root)
+    try:
+        intake_index = intake._read_index(root)
+    except (OSError, ValueError):
+        intake_index = None
+    if intake_index is None:
+        receipt_rows = None
+        tombstones = {}
+    else:
+        receipt_rows = []
+        for rid in sorted((intake_index.get("active") or {})):
+            try:
+                cov = intake.coverage_summary(root, rid)
+                receipt_rows.append(
+                    {
+                        "receipt": rid,
+                        "requirements": cov["requirements"],
+                        "unresolved": len(cov["unresolved"]),
+                    }
+                )
+            except (OSError, ValueError):
+                receipt_rows = None
+                break
+        tombstones = intake_index.get("tombstones") or {}
+    try:
+        orphans = intake.recover_orphans(root)
+    except (OSError, ValueError):
+        orphans = None
+    pending_ops, conflict_ops = journal.scan_pending(root)
+    corrupt_ops = [op["op_id"] for op in pending_ops if op.get("corrupt")]
+    pending_ids = [op["op_id"] for op in pending_ops]
+    conflict_ids = [op["op_id"] for op in conflict_ops]
+
+    conformance_dec = conformance.conformance_decision(
+        root,
+        gate="core",
+        source_identity=source_identity,
+    )
+    conformance_receipt = conformance_dec.get("receipt") or {}
+    blocking_block = conformance_receipt.get("blocking_findings") or {}
+
+    routed = router.route_next(
+        snap.state_text,
+        snap.board_text,
+        pending_ids,
+        conflict_ids,
+        current_agent=current_agent,
+        snap=snap,
+        audit_inbox=inbox_state,
+        corrupt_ops=corrupt_ops,
+        _state=state,
+        _board=parsed_board,
+        project_root=root,
+        source_identity=source_identity,
+    )
+    lane = inflight.lane(root)
+    cont = continuation.project(
+        state,
+        routed,
+        lane=lane,
+        recovery_pending=bool(pending_ids),
+        recovery_conflict=bool(conflict_ids),
+        project_ref=proj_id,
+    )
+
+    doing_tickets = [
+        t for t in tickets.values() if t.get("section") == "## DOING"
+    ]
+    runnable_tickets = [
+        t
+        for t in tickets.values()
+        if t.get("section") == "## TODO"
+        and _board.ticket_is_workable(t, tickets, agent=current_agent)
+    ]
+    top_workable = runnable_tickets[0]["id"] if runnable_tickets else None
+
+    ready_view = readiness.derive(
+        state=state,
+        tickets=tickets,
+        top_workable=top_workable,
+        runnable_work=len(runnable_tickets),
+        inbox=inbox_state,
+        receipts=receipt_rows,
+        tombstones=tombstones,
+        orphans=orphans,
+    )
+    idle_view = _board.classify_idle_work(
+        tickets,
+        audit_inbox=inbox_state,
+        state=state,
+        current_agent=current_agent,
+    )
+
+    # Active scopes map (caller-provided plus currently DOING ticket scopes).
+    # Actual worker identity (owner field when present) controls ownership, and
+    # unknown write scope (`[]`) is ALWAYS preserved conservatively rather than
+    # silently dropped from active ownership projection.
+    effective_active_scopes: dict[str, list[str] | None] = {}
+    caller_active_keys: set[str] = set()
+    for k, v in (active_scopes or {}).items():
+        key = str(k)
+        caller_active_keys.add(key)
+        if isinstance(v, (list, tuple)):
+            effective_active_scopes[key] = [str(p) for p in v]
+        elif v is None:
+            effective_active_scopes[key] = []
+        else:
+            # Preserve invalid value so detect_scope_conflicts fails closed.
+            effective_active_scopes[key] = v  # type: ignore[assignment]
+    for dt in doing_tickets:
+        dt_id = str(dt.get("id") or "").strip()
+        if not dt_id:
+            continue
+        dt_fields = dt.get("fields") if isinstance(dt.get("fields"), dict) else {}
+        dt_owner = str(dt_fields.get("owner") or "").strip()
+        owner_key = dt_owner or dt_id
+        dt_scope = _ticket_scope_paths(root, dt, dt_id)
+        if owner_key in effective_active_scopes:
+            existing = effective_active_scopes[owner_key]
+            if isinstance(existing, list):
+                if owner_key in caller_active_keys:
+                    # Caller supplied explicit scope for this worker: union when
+                    # both are known; keep unknown (`[]`) if caller passed `[]`.
+                    if existing and dt_scope:
+                        merged = list(existing)
+                        for p in dt_scope:
+                            if p not in merged:
+                                merged.append(p)
+                        effective_active_scopes[owner_key] = merged
+                else:
+                    if not existing or not dt_scope:
+                        effective_active_scopes[owner_key] = []
+                    else:
+                        merged = list(existing)
+                        for p in dt_scope:
+                            if p not in merged:
+                                merged.append(p)
+                        effective_active_scopes[owner_key] = merged
+        else:
+            effective_active_scopes[owner_key] = list(dt_scope)
+
+    tree_frozen = lane is not None
+    reopened_ids: list[str] = []
+    for t in tickets.values():
+        if t.get("section") == "## DONE":
+            continue
+        raw_line = str(t.get("raw") or "")
+        flds = t.get("fields") or {}
+        if (
+            flds.get("reopened")
+            or flds.get("rewind")
+            or "reopened" in raw_line.lower()
+            or "reopen" in str(flds.get("origin") or "").lower()
+        ):
+            reopened_ids.append(str(t["id"]))
+
+    def _summarize_ticket(t: dict, *, is_active: bool = False) -> dict[str, object]:
+        tid = str(t["id"])
+        flds = t.get("fields") or {}
+        scope = _ticket_scope_paths(root, t, tid)
+        if is_active:
+            dt_owner = str(flds.get("owner") or "").strip()
+            eff_owner = owner_id or dt_owner or tid
+        else:
+            # Runnable TODO tickets represent candidate parallel workers distinct
+            # from already-active workers, so an active worker's owner_id never
+            # falsely masks a conflict in safe_parallel_with_active.
+            eff_owner = f"candidate:{tid}"
+        own = detect_scope_conflicts(
+            tid,
+            scope,
+            effective_active_scopes,
+            owner_id=eff_owner,
+            tree_frozen=tree_frozen,
+        )
+        needs = [n.strip() for n in str(flds.get("needs") or "").split(",") if n.strip()]
+        return {
+            "id": tid,
+            "priority": t.get("priority"),
+            "section": t.get("section"),
+            "description": str(t.get("description") or "")[:200],
+            "needs": needs,
+            "scope": scope,
+            "unknown_scope": bool(own.get("unknown_scope")),
+            "source_receipts": _ticket_source_receipts(t),
+            "reopened": tid in reopened_ids,
+            "safe_parallel_with_active": bool(own.get("exclusive")),
+        }
+
+    runnable_summaries = [_summarize_ticket(t, is_active=False) for t in runnable_tickets[:max_runnable]]
+    # Greedy conflict-free parallel batch over runnable summaries.
+    # Every admitted ticket — including one with unknown write scope (`[]`) —
+    # is recorded in `batch_scopes` under its candidate worker identity so no
+    # subsequent ticket can be admitted alongside an unknown-scope exclusive ticket.
+    parallel_batch: list[str] = []
+    batch_scopes: dict[str, list[str] | None] = dict(effective_active_scopes)
+    if not tree_frozen:
+        for item in runnable_summaries:
+            tid = str(item["id"])
+            scope = list(item["scope"])
+            candidate_owner = f"candidate:{tid}"
+            check = detect_scope_conflicts(
+                tid,
+                scope,
+                batch_scopes,
+                owner_id=candidate_owner,
+                tree_frozen=tree_frozen,
+            )
+            if check.get("exclusive"):
+                parallel_batch.append(tid)
+                batch_scopes[candidate_owner] = scope
+
+    blocker_proj = _board.project_blockers(tickets)
+    op_gates = _board.operator_gates(tickets)
+    blocker_groups: list[dict[str, object]] = []
+    all_wake_events: set[str] = set()
+    for grp in (blocker_proj.get("groups") or [])[:max_blockers]:
+        roots = list(grp.get("root_tickets") or [])
+        wake = grp.get("resumption_preconditions") or []
+        wake_evs = list(grp.get("wake_events") or [])
+        all_wake_events.update(wake_evs)
+        blocker_groups.append(
+            {
+                "shared_blocker_id": grp.get("shared_blocker_id"),
+                "blocker_class": grp.get("blocker_class"),
+                "cause": grp.get("cause"),
+                "root_tickets": roots,
+                "dependent_count": int(
+                    grp.get("dependent_count")
+                    if grp.get("dependent_count") is not None
+                    else len(grp.get("dependent_tickets") or ())
+                ),
+                "external_input_required": bool(grp.get("external_input_required")),
+                "recovery_internally_authorized": bool(
+                    grp.get("recovery_internally_authorized")
+                ),
+                "recovery_operation": grp.get("recovery_operation"),
+                "wake_conditions": list(wake),
+                "wake_events": wake_evs,
+            }
+        )
+    for grp in (blocker_proj.get("groups") or [])[max_blockers:]:
+        all_wake_events.update(grp.get("wake_events") or ())
+
+    # Select focus ticket for mission_card.
+    focus_id = (
+        str(ticket_id).strip()
+        if isinstance(ticket_id, str) and ticket_id.strip()
+        else (
+            str(doing_tickets[0]["id"])
+            if doing_tickets
+            else (top_workable or (str(state.get("task") or "").strip() or None))
+        )
+    )
+    if focus_id and focus_id.lower() in ("none", "null"):
+        focus_id = None
+    focus_ticket = tickets.get(focus_id) if focus_id else None
+    mission_card: dict[str, object] | None = None
+    if isinstance(focus_ticket, dict):
+        focus_fields = (
+            focus_ticket.get("fields") if isinstance(focus_ticket.get("fields"), dict) else {}
+        )
+        if owner_id is not None:
+            card_owner_id: str | None = owner_id
+        elif focus_ticket.get("section") == "## DOING":
+            focus_doing_owner = str(focus_fields.get("owner") or "").strip()
+            if focus_doing_owner and current_agent and current_agent == focus_doing_owner:
+                card_owner_id = focus_doing_owner
+            else:
+                card_owner_id = focus_id
+        else:
+            card_owner_id = (
+                f"candidate:{focus_id}"
+                if focus_id and focus_id in effective_active_scopes
+                else focus_id
+            )
+        card = build_mission_card(
+            root,
+            focus_ticket,
+            state,
+            write_paths=write_paths,
+            active_scopes=effective_active_scopes,
+            owner_id=card_owner_id,
+            tree_frozen=tree_frozen,
+            max_guidance_items=max_guidance_items,
+            which=which,
+        )
+        verify_text = str(card.get("verify") or "")
+        ac_specs = acceptance.parse_criterion_specs(verify_text) if verify_text else []
+        req_cls = evidence_fitness.extract_required_evidence_class(verify_text) if verify_text else None
+        card["acceptance_criteria"] = ac_specs
+        card["required_evidence_class"] = req_cls
+        mission_card = card
+
+    recovery_routes: list[str] = []
+    if pending_ids or conflict_ids or corrupt_ops:
+        recovery_routes.append("saipen recover inspect --json")
+    if conformance_dec.get("remediation_command"):
+        recovery_routes.append(str(conformance_dec["remediation_command"]))
+    if not recovery_routes and routed.get("action"):
+        recovery_routes.append(str(routed["action"]))
+
+    queue_empty = (len(doing_tickets) == 0) and (len(runnable_tickets) == 0)
+    project_complete = bool(
+        ready_view.get("accepted")
+        and bool(idle_view.get("all_requirements_complete"))
+        and not pending_ids
+        and not conflict_ids
+        and not corrupt_ops
+        and not board_errors
+    )
+
+    return {
+        "ok": True,
+        "schema": 2,
+        "code": "CONTEXT_MISSION",
+        "provenance": {
+            "project_identity": proj_id,
+            "project_root": str(root),
+            "based_on_event": state.get("last_event"),
+            "source_head": getattr(source_identity, "source_head", None),
+            "source_tree_fingerprint": getattr(source_identity, "source_tree_fingerprint", None),
+            "runtime_generation": runtime_gen,
+            "protocol_version": protocol_ver,
+            "conformance": {
+                "status": conformance_dec.get("status"),
+                "disposition": conformance_dec.get("disposition"),
+                "receipt_id": conformance_receipt.get("receipt_id"),
+                "problem_count": int(blocking_block.get("problem_count") or 0),
+            },
+        },
+        "convergence": {
+            "status": ready_view.get("status"),
+            "accepted": bool(ready_view.get("accepted")),
+            "ready": bool(ready_view.get("ready")),
+            "project_complete": project_complete,
+            "queue_empty": queue_empty,
+            "idle_disposition": idle_view.get("disposition"),
+            "idle_stop_reason": idle_view.get("stop_reason"),
+            "all_requirements_complete": bool(idle_view.get("all_requirements_complete")),
+            "reasons": list(ready_view.get("reasons") or []),
+            "continuation": {
+                "disposition": cont.get("disposition"),
+                "action": cont.get("action"),
+                "awaited_operation": cont.get("awaited_operation"),
+                "resume_on": cont.get("resume_on"),
+                "requires_operator": bool(cont.get("requires_operator")),
+                "reason": cont.get("reason"),
+            },
+        },
+        "work_queue": {
+            "active": [_summarize_ticket(t, is_active=True) for t in doing_tickets],
+            "runnable": runnable_summaries,
+            "runnable_total": len(runnable_tickets),
+            "safe_parallel_batch": parallel_batch,
+            "tree_frozen": tree_frozen,
+            "admission_authority": "atomic_claim",
+            "independent_read_only": cont.get("independent_work") or {"available": False, "items": []},
+            "reopened": reopened_ids[:max_runnable],
+            "reopened_total": len(reopened_ids),
+        },
+        "blockers": {
+            "total_blocked": sum(1 for t in tickets.values() if t.get("section") == "## BLOCKED"),
+            "group_count": len(blocker_proj.get("groups") or []),
+            "groups": blocker_groups,
+            "wake_events": sorted(all_wake_events),
+            "operator_gates": op_gates[:max_blockers],
+        },
+        "recovery": {
+            "recovery_pending": bool(pending_ids),
+            "recovery_conflict": bool(conflict_ids),
+            "recovery_corrupt": bool(corrupt_ops),
+            "pending_ops": pending_ids,
+            "conflict_ops": conflict_ids,
+            "corrupt_ops": corrupt_ops,
+            "board_errors": board_errors,
+            "routes": recovery_routes,
+        },
+        "audit": {
+            "inbox": {
+                "clean": bool(inbox_state.get("clean")),
+                "pending": (
+                    len(inbox_state.get("pending"))
+                    if isinstance(inbox_state.get("pending"), (list, tuple, set))
+                    else int(inbox_state.get("pending") or 0)
+                ),
+                "residue": (
+                    len(inbox_state.get("residue"))
+                    if isinstance(inbox_state.get("residue"), (list, tuple, set))
+                    else int(inbox_state.get("residue") or 0)
+                ),
+                "active_layer": inbox_state.get("active_layer"),
+                "bound_work": inbox_state.get("bound_work"),
+                "bound_receipt": inbox_state.get("bound_receipt"),
+            },
+            "conformance_blocking_count": int(blocking_block.get("problem_count") or 0),
+            "conformance_blocking_sample": list(blocking_block.get("problems") or [])[:8],
+        },
+        "mission_card": mission_card,
+    }

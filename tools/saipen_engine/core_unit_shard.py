@@ -56,6 +56,32 @@ def main(argv: list[str]) -> None:
     exclude = set(spec.get("exclude") or ())
     catch_all = "exclude" in spec
     manifest: dict = {"discovered": None, "selected": None, "modules": {}}
+    # SRC-471:R007: unittest's "Ran N" can be smaller than the discovered
+    # family -- a class whose setUpClass raises SkipTest never starts its own
+    # methods -- and that difference used to be silent arithmetic. The runner
+    # records exactly which selected occurrences it never started, so the
+    # record can name them instead of inferring a cause from aggregate counts.
+    execution = {"kept": [], "started": []}
+
+    def account_execution() -> None:
+        kept = execution["kept"]
+        if not kept:
+            # An empty selection (a proved empty partition member) still owes
+            # the same contract: selected 0 = executed 0 + unexecuted 0.
+            manifest["executed"] = 0
+            manifest["unexecuted"] = []
+            return
+        from collections import Counter
+
+        remaining = Counter(execution["started"])
+        unexecuted = []
+        for test_id in kept:
+            if remaining[test_id] > 0:
+                remaining[test_id] -= 1
+            else:
+                unexecuted.append(test_id)
+        manifest["executed"] = len(kept) - len(unexecuted)
+        manifest["unexecuted"] = unexecuted
 
     def keep(test) -> bool:
         if spec.get("include_import_errors") and isinstance(test, unittest.loader._FailedTest):
@@ -64,6 +90,7 @@ def main(argv: list[str]) -> None:
         return module not in exclude if catch_all else module in include
 
     durations = manifest["modules"]
+    pause = os.path.join(os.path.dirname(spec_path), "pause") if spec.get("adaptive") else None
 
     def write_manifest() -> None:
         for module, seconds in durations.items():
@@ -76,10 +103,43 @@ def main(argv: list[str]) -> None:
             began = time.perf_counter()
             whole = super().discover(start_dir, pattern, top_level_dir)
             tests = list(flatten(whole))
+            # T-2243 Campaign XXXII: cheap admission. Discovery has already
+            # imported every module; that is the expensive-to-run failure this
+            # refuses. A loader identity outside the explicit baseline aborts
+            # HERE, so no test executes and no product red is minted.
+            admission = spec.get("admission")
+            if isinstance(admission, dict):
+                admitted_at = time.perf_counter()
+                baseline = set(admission.get("baseline_red") or ())
+                loader_ids = sorted({test.id() for test in tests
+                                     if isinstance(test, unittest.loader._FailedTest)})
+                new_errors = [item for item in loader_ids if item not in baseline]
+                manifest["discovered"] = len(tests)
+                manifest["admission"] = {
+                    "checked": True,
+                    "ok": not new_errors,
+                    "baseline_size": len(baseline),
+                    "loader_errors": loader_ids,
+                    "new_loader_errors": new_errors,
+                    "checked_s": round(time.perf_counter() - admitted_at, 6),
+                }
+                if new_errors:
+                    manifest["selected"] = 0
+                    write_manifest()
+                    print(
+                        "CORE-UNIT-ADMISSION FAIL " + " ".join(new_errors),
+                        file=sys.stderr,
+                    )
+                    raise SystemExit(3)
+                if spec.get("admission_only"):
+                    manifest["selected"] = 0
+                    write_manifest()
+                    raise SystemExit(0)
             # Discovery order is kept, so class and module fixtures run exactly
             # as they do in the sequential run.
             indices = [index for index, test in enumerate(tests) if keep(test)]
             kept = [tests[index] for index in indices]
+            execution["kept"] = [test.id() for test in kept]
             manifest["discovered"] = len(tests)
             manifest["selected"] = len(kept)
             # Positions preserve canonical multiplicity when discovery imports
@@ -127,6 +187,17 @@ def main(argv: list[str]) -> None:
         _mark = None
 
         def startTest(self, test):
+            if pause and os.path.exists(pause):
+                began = time.perf_counter()
+                manifest["paused_after"] = len(execution["started"])
+                write_manifest()
+                while os.path.exists(pause):
+                    time.sleep(.25)
+                waited = time.perf_counter() - began
+                manifest["paused_s"] = manifest.get("paused_s", 0) + waited
+                if self._mark is not None:
+                    self._mark += waited
+            execution["started"].append(test.id())
             now = time.perf_counter()
             if self._mark is None:
                 self._mark = now
@@ -148,6 +219,7 @@ def main(argv: list[str]) -> None:
             try:
                 return super().run(test)
             finally:
+                account_execution()
                 write_manifest()
 
     unittest.main(

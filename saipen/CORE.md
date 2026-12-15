@@ -17,18 +17,36 @@ mechanics live in `OPS.md`. Prose is never a runtime database.
   absolute. Within SAIPEN, CORE outranks owner modules; owner modules outrank
   phase deltas; phase deltas may tighten but never relax shared rules.
 - Bind `project_root` before reading a checkpoint. Explicit root wins; otherwise
-  use the active Git worktree, then its common worktree when the active worktree
-  has no `.saipen/`, then the nearest ancestor already containing `.saipen/`.
-  Never scan siblings. A linked worktree with its own `.saipen/` is independent.
+  use the active Git worktree only when it carries a valid project (a top-level
+  `.saipen/` file; `STATE.md` for a live project), then its common worktree,
+  then the nearest ancestor carrying a valid project. A `.saipen/` that carries
+  no top-level project file (only runtime directories such as `intake/`,
+  `locks/`, `evidence/`) is a runtime namespace, never a project binding, and a
+  nested empty `.saipen/` must not shadow the ancestor project. Never scan
+  siblings. A linked worktree with its own valid project is independent. INIT
+  never mints a project in a subdirectory: it refuses when an ancestor project
+  already governs the cwd, and otherwise initializes at the Git worktree root.
 - Every unqualified checkpoint path means `<project_root>/.saipen/<name>`.
   Changing cwd never changes the binding. Re-resolve before a relative write;
-  a different repository identity requires refusal or explicit rebinding.
+  a different **valid** repository identity requires refusal or explicit
+  rebinding. An active worktree that carries only a runtime namespace (no
+  top-level project file) is not a competing identity; the nearest ancestor
+  valid project governs it.
 - `saipen_home` is the installed protocol root, not the project root.
   `protocol_dir` is `<saipen_home>/saipen` when that contains `BOOT.md`, else
   `<saipen_home>` when it contains `BOOT.md`. Missing layout is fatal. STATE
   stores no project-root path so valid projects remain movable.
 - On an absent root `.saipen/`, bootstrap INIT; never borrow another project's
   memory. On corrupt or stale checkpoint data, recover before ordinary work.
+- AUTONOMY-01 (SRC-494; prevents operator deadlocks): an obstacle becomes a
+  permitted action, never an operator duty. Administrative defects self-heal,
+  are recorded once, and work continues: retired LOG history or a lost source
+  body (SELF-HEAL-01; an operator revocation wins), a stale host generation
+  (SELF-HEAL-02; never blocks a prompt). No archaeology; never fabricate
+  history or evidence. Only a user decision, a security conflict or an explicit
+  operator gate stops work.
+- One fact, one owner (一元管理); others hold read-only projections. Keep the
+  simple path simple; freeze features, not fixes; rank defects by real risk.
 - Disk is authoritative. If STATE names another agent or is newer than the
   actor's last write, all remembered project facts are stale and MUST be reread.
 

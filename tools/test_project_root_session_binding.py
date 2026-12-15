@@ -17,6 +17,8 @@ Covers CONTROLS A through L from Milestone 11, plus Milestone 2 identity distinc
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -39,6 +41,7 @@ from saipen_engine.paths import (  # noqa: E402
     PROVENANCE_GIT_WORKTREE,
     PROVENANCE_HOST_SESSION,
     identity_file_content,
+    git_worktree_root,
     new_project_lineage,
     project_lineage_identity,
     resolve_project_root,
@@ -270,6 +273,52 @@ class DetachedHandoffBindingTests(unittest.TestCase):
         res = resolve_project_root(sub)
         self.assertEqual(res.root, proj.resolve())
         self.assertIn(res.source, (PROVENANCE_GIT_WORKTREE, PROVENANCE_ANCESTOR))
+
+    def test_t2378_nested_empty_saipen_does_not_shadow_ancestor(self) -> None:
+        """T-2378: a nested runtime .saipen without STATE never binds."""
+        outer = self.base / "workspace_root"
+        _init_saipen_project(outer)
+        product = outer / "product_repo"
+        product.mkdir(parents=True, exist_ok=True)
+        _git_init(product)
+        nested = product / ".saipen"
+        nested.mkdir(parents=True, exist_ok=True)
+        (nested / "evidence").mkdir(exist_ok=True)
+
+        res = resolve_project_root(product)
+        self.assertTrue(res.ok, res.detail)
+        self.assertEqual(res.root, outer.resolve())
+        self.assertEqual(res.source, PROVENANCE_ANCESTOR)
+        self.assertFalse((nested / "STATE.md").exists())
+
+    def test_t2378_init_root_is_the_git_worktree_root(self) -> None:
+        """T-2378: init from a subdirectory resolves the repository root."""
+        repo = self.base / "init_repo"
+        repo.mkdir(parents=True, exist_ok=True)
+        _git_init(repo)
+        sub = repo / "src" / "nested"
+        sub.mkdir(parents=True, exist_ok=True)
+        self.assertEqual(git_worktree_root(sub), repo.resolve())
+
+    def test_t2378_init_command_materializes_at_the_repository_root(self) -> None:
+        """T-2378: `saipen init` from a subdirectory never mints a nested .saipen."""
+        repo = self.base / "fresh_repo"
+        repo.mkdir(parents=True, exist_ok=True)
+        _git_init(repo)
+        sub = repo / "src" / "nested"
+        sub.mkdir(parents=True, exist_ok=True)
+        previous = Path.cwd()
+        os.chdir(sub)
+        try:
+            from saipen import _init_command
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = _init_command([], None, "test-agent", True, False)
+        finally:
+            os.chdir(previous)
+        self.assertEqual(code, 0)
+        self.assertTrue((repo / ".saipen" / "STATE.md").is_file())
+        self.assertFalse((sub / ".saipen").exists())
 
     def test_control_f_linked_worktree(self) -> None:
         """CONTROL F: Git worktree resolution works for Git repositories."""

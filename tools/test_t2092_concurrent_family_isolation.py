@@ -254,11 +254,27 @@ class StampClobberTests(unittest.TestCase):
         # between iterations: the handle-holding child keeps the tree present,
         # so reclaim retries and restores the stamp. The restore must replay
         # the bytes MY cleanup started from, never a later foreign overwrite.
+        # Wait for the child to confirm it is running with `cwd=mine` held open
+        # before calling `reclaim(mine)` -- under heavy shard load, Windows
+        # CreateProcess + PE startup can take >100ms, letting an immediate
+        # mocked-sleep `reclaim` delete `mine` before the holder acquires it.
         holder = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
+            [sys.executable, "-c", "import time; print('READY', flush=True); time.sleep(30)"],
             cwd=mine,
+            stdout=subprocess.PIPE,
         )
-        self.addCleanup(holder.wait)
+
+        def _stop_holder() -> None:
+            if holder.stdout is not None:
+                holder.stdout.close()
+            if holder.poll() is None:
+                holder.terminate()
+            holder.wait(timeout=10)
+
+        self.addCleanup(_stop_holder)
+        assert holder.stdout is not None
+        ready = holder.stdout.readline()
+        self.assertEqual(ready.strip(), b"READY", "holder child did not reach ready state")
         foreign = {
             "pid": os.getpid(),
             "project": str(self.temp.resolve()),

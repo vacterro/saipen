@@ -22,17 +22,19 @@ def _init_saipen_repo(root: Path, ticket: str = "T-001") -> None:
     saipen_dir = root / ".saipen"
     saipen_dir.mkdir(parents=True, exist_ok=True)
     (saipen_dir / "STATE.md").write_text(
-        f"---\nphase: INIT\ntask: {ticket}\nnext_action: idle\nblocker: none\n"
-        "agent: saipen-cli\nmode: full\nsaipen_version: 7\nschema_version: 3\nlast_event: 1\n"
-        "updated: '2026-10-24T00:00:00Z'\n---\n",
+        f"---\nphase: SCOUT\ntask: {ticket}\nnext_action: \"PHASE SCOUT {ticket}\"\nblocker: none\n"
+        "transition_from: DONE\nagent: saipen-cli\nmode: full\nsaipen_version: 7\n"
+        "schema_version: 3\nlast_event: 1\nupdated: '2026-10-24T00:00:00Z'\n---\n",
         encoding="utf-8",
     )
     (saipen_dir / "LOG.md").write_text(
-        "# LOG\n\n- 24.10.26 00:00 [E-1] [parent: none] [agent: saipen-cli] INIT\n",
+        "# LOG\n\n- 24.10.26 00:00 [E-0001] [agent: saipen-cli] "
+        "[op: transition-" + "a" * 32 + "] RUN: transition to SCOUT\n",
         encoding="utf-8",
     )
     board_text = (
-        f"# BOARD\n\n## DOING\n- [ ] {ticket} [P1] Active task\n\n"
+        f"# BOARD\n\n## DOING\n- [/] {ticket} [P1] Active task | owner: saipen-cli | "
+        "claim_time: 2026-10-24T00:00:00Z | verify: live\n\n"
         "## TODO\n\n## BLOCKED\n\n## DONE\n"
     )
     (saipen_dir / "BOARD.md").write_text(board_text, encoding="utf-8")
@@ -128,7 +130,7 @@ class TestT1872DriftPrevention(unittest.TestCase):
             )
             self.assertFalse(res.ok)
             self.assertEqual(res.code, "WAIT_USER_DECISION")
-            self.assertIn("unblocking requires verified operator authority", res.message)
+            self.assertIn("unblocking requires an authenticated operator decision", res.message)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,14 @@
 """Integration tests for authoritative read-only continuation assessment (P0 Block 1).
 
 Acceptance coverage:
-C01: Empty BOARD, proven maintenance eligibility -> discovery proceeds.
-C02: Empty BOARD, no maintenance authority -> true idle (QUIESCENT / VALID_TERMINAL).
+C01: Empty BOARD, proven maintenance eligibility -> the ONE bounded discovery
+     successor is named (never a fabricated QUIESCENT completion).
+C02: Empty BOARD, no maintenance authority -> no fabrication: discovery is
+     unverified, so the assessment withholds complete and does not mutate.
 C03: DOING Work exists -> resumes before discovery (ACTIVE_WORK / AUTO_KICK / RUN_WORK).
 C04: Independent Work exists beside externally blocked Work -> independent Work proceeds.
-C12: Foreign blocked ticket with proven maintenance grant -> independent maintenance proceeds.
+C12: Foreign blocked ticket with proven maintenance grant -> the foreign blocker
+     stays scoped and the bounded discovery successor remains available.
 C13: Forged persistent grant -> refused, WAIT_AUTHORITY.
 C14: Real operator boundary -> enforced across all three surfaces.
 
@@ -120,25 +123,38 @@ class ContinuationAssessmentSuite(unittest.TestCase):
         )
 
         with patch.object(goal_authority, "prove", return_value=[]):
-            # Surface 1: Authoritative assessment
+            # Surface 1: Authoritative assessment. The certificate law refuses
+            # an ALL_WORK_COMPLETE claim over providers nobody checked; the
+            # successor is the one bounded discovery action, never `status`.
             assessment = CA.assess_continuation(self.project, now=T0)
-            self.assertEqual(assessment["classification"], CA.MAINTENANCE_AVAILABLE)
-            self.assertTrue(assessment["actionable"])
-            self.assertEqual(assessment["executable_work"], "saipen continue")
+            self.assertEqual(assessment["classification"], CA.INCOMPLETE_DISCOVERY)
+            self.assertFalse(assessment["actionable"])
+            self.assertFalse(assessment["quiescent"])
+            self.assertIsNone(assessment["executable_work"])
+            self.assertEqual(assessment["action"], "saipen hunt")
+            self.assertEqual(assessment["discovery_dispatch"]["action"], "saipen hunt")
+            self.assertTrue(assessment["continuous_maintenance_proven"])
 
-            # Surface 2: Worker supervisor decision
+            # Surface 2: Worker supervisor decision. The bounded hint is the
+            # ONE executable step under the proven grant; it is validated
+            # against the owner certificate, never inferred from prose.
             obs = supervisor.observe(self.project, now=T0)
-            self.assertEqual(obs["continuation_classification"], CA.MAINTENANCE_AVAILABLE)
-            self.assertEqual(obs["executable_work"], "saipen continue")
+            self.assertEqual(obs["continuation_classification"], CA.INCOMPLETE_DISCOVERY)
+            self.assertEqual(obs["executable_work"], "saipen hunt")
+            self.assertEqual(
+                obs["continuation_assessment"]["discovery_dispatch"]["action"],
+                "saipen hunt",
+            )
             dec = supervisor.decide(self.project, now=T0)
             self.assertEqual(dec["verdict"], supervisor.RUN_WORK)
-            self.assertEqual(dec["work"], "saipen continue")
+            self.assertEqual(dec["work"], "saipen hunt")
 
-            # Surface 3: Iteration verdict
+            # Surface 3: Iteration verdict. Unproven completion pauses
+            # truthfully instead of reporting a terminal goal.
             iv = IV.project_iteration_verdict(self.project)
-            self.assertTrue(iv["executable_action_remains"])
+            self.assertFalse(iv["executable_action_remains"])
             self.assertFalse(iv["goal_complete"])
-            self.assertEqual(iv["decision"], iteration.AUTO_KICK)
+            self.assertEqual(iv["decision"], iteration.OPERATOR_WAIT)
 
     # C02: Empty BOARD with no maintenance authority
     def test_c02_empty_board_no_maintenance_authority_remains_idle(self):
@@ -150,22 +166,28 @@ class ContinuationAssessmentSuite(unittest.TestCase):
             authority_until="budget",
         )
 
-        # Surface 1: Assessment
+        # Surface 1: Assessment. No grant means no discovery dispatch, and an
+        # empty BOARD is not proof that nothing remains: complete is withheld.
         assessment = CA.assess_continuation(self.project, now=T0)
-        self.assertEqual(assessment["classification"], CA.QUIESCENT)
+        self.assertEqual(assessment["classification"], CA.INCOMPLETE_DISCOVERY)
         self.assertFalse(assessment["actionable"])
         self.assertIsNone(assessment["executable_work"])
+        self.assertFalse(assessment["quiescent"])
+        self.assertIsNone(assessment.get("discovery_dispatch"))
 
-        # Surface 2: Worker supervisor
+        # Surface 2: Worker supervisor; no discovery intent exists (no proven
+        # grant, no dispatch), so the parked project is IDLE -- never a
+        # fabricated completion and never a mutating verdict.
         dec = supervisor.decide(self.project, now=T0)
         self.assertEqual(dec["verdict"], supervisor.IDLE)
         self.assertFalse(dec["may_mutate"])
 
-        # Surface 3: Iteration verdict
+        # Surface 3: Iteration verdict. An unproven end-of-work pauses
+        # truthfully instead of reporting a completed goal.
         iv = IV.project_iteration_verdict(self.project)
         self.assertFalse(iv["executable_action_remains"])
-        self.assertTrue(iv["goal_complete"])
-        self.assertEqual(iv["decision"], iteration.VALID_TERMINAL)
+        self.assertFalse(iv["goal_complete"])
+        self.assertEqual(iv["decision"], iteration.OPERATOR_WAIT)
 
     # C03: DOING Work exists
     def test_c03_doing_work_resumes_before_discovery(self):
@@ -227,20 +249,30 @@ class ContinuationAssessmentSuite(unittest.TestCase):
         )
 
         with patch.object(goal_authority, "prove", return_value=[]):
-            # Surface 1: Assessment
+            # Surface 1: Assessment. The blocked foreign ticket stays scoped;
+            # the bounded discovery successor remains available under the
+            # proven grant instead of becoming a project-wide WAIT_EXTERNAL.
             assessment = CA.assess_continuation(self.project, now=T0)
-            self.assertEqual(assessment["classification"], CA.MAINTENANCE_AVAILABLE)
-            self.assertTrue(assessment["actionable"])
+            self.assertEqual(assessment["classification"], CA.INCOMPLETE_DISCOVERY)
+            self.assertFalse(assessment["actionable"])
+            self.assertEqual(assessment["action"], "saipen hunt")
+            self.assertEqual(assessment["discovery_dispatch"]["action"], "saipen hunt")
 
-            # Surface 2: Worker supervisor
+            # Surface 2: Worker supervisor. The foreign blocker stays scoped
+            # and the proven bounded discovery hint is the executable step.
             dec = supervisor.decide(self.project, now=T0)
             self.assertEqual(dec["verdict"], supervisor.RUN_WORK)
-            self.assertEqual(dec["work"], "saipen continue")
+            self.assertEqual(dec["work"], "saipen hunt")
+            self.assertEqual(
+                dec["observation"]["continuation_assessment"]["discovery_dispatch"]["action"],
+                "saipen hunt",
+            )
 
             # Surface 3: Iteration verdict
             iv = IV.project_iteration_verdict(self.project)
-            self.assertTrue(iv["executable_action_remains"])
-            self.assertEqual(iv["decision"], iteration.AUTO_KICK)
+            self.assertFalse(iv["executable_action_remains"])
+            self.assertFalse(iv["goal_complete"])
+            self.assertEqual(iv["decision"], iteration.OPERATOR_WAIT)
 
     # C13: Forged persistent grant is refused
     def test_c13_forged_persistent_grant_refused(self):

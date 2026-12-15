@@ -28,11 +28,17 @@ from .result import Result
 from .state import binding_brake
 
 
-def _goal_valve_exhausted(state: dict) -> bool:
-    """Compatibility view of the canonical GOAL-01 budget policy (T-1614)."""
+def _goal_valve_exhausted(state: dict, root=None) -> bool:
+    """Compatibility view of the canonical GOAL-01 budget policy (T-1614).
+
+    F05: `root` is the CONSUMER project root. Without it the per-project
+    `goal_budget` override is invisible, so a project that explicitly armed or
+    disarmed the valve would be routed by the shipped default. Every routing
+    decision that consumes the effective budget passes the project root.
+    """
     from .goal_authority import budget_exhausted
 
-    return budget_exhausted(state)
+    return budget_exhausted(state, root)
 
 
 def _top_workable(board: dict, agent: str | None = None, now=None) -> str | None:
@@ -44,6 +50,121 @@ def _top_workable(board: dict, agent: str | None = None, now=None) -> str | None
     callers working while the decision has exactly one home.
     """
     return pick_next_work(board["tickets"], agent=agent, now=now)[0]
+
+
+def converge_wait_replacement(
+    project_root, wait_text: object, *, source_identity=None
+) -> str | None:
+    """T-2261: the route a converge-conformance WAIT replaced, if the gate now accepts it.
+
+    A closure persists this WAIT when the conformance gate refuses the route --
+    but the closure's own STATE write is what invalidates the receipt, so the
+    WAIT can be FALSE the instant it is written. Nothing rewrites it
+    afterwards: `claim`/`ticket unblock` are refused WAIT_BLOCKED,
+    `continue`/`next` restate it, and the only writer (the closure projection)
+    re-invalidates the receipt first (measured live 2026-11-28: validate
+    CURRENT_PASS and crew accepted, while every authority grant stayed refused).
+
+    The caller owns the root, so it re-asks the gate the WAIT replaced. An
+    action string means the WAIT is stale (or the gate names the executable
+    repair); None means the text is not one of these stops or the gate still
+    refuses it.
+    """
+    from .state import CONVERGE_CONTINUE_WAIT, CONVERGE_CREW_WAIT
+
+    text = str(wait_text or "")
+    if text == CONVERGE_CREW_WAIT:
+        intended = {"ok": True, "action": "saipen crew", "reason": "crew-converge"}
+    elif text == CONVERGE_CONTINUE_WAIT:
+        intended = {"ok": True, "action": "saipen continue", "reason": "maintain"}
+    else:
+        return None
+    # T-1018: a narrow HISTORICAL_AUTHORITY_DEBT classification (sealed
+    # provenance debt owned by an operator-blocked ticket, blocks_unrelated
+    # False) must not re-bind the WAIT: the gate's own decision says
+    # unrelated work proceeds, so the premise "continuation is refused by
+    # the red" is measurably false for every route except the debt owner's
+    # own registration. gate_route would rewrite continue back into the red
+    # (it has no narrow-debt exemption), so answer from the decision itself.
+    try:
+        from .conformance import conformance_decision
+
+        _decision = conformance_decision(
+            project_root, gate="core", source_identity=source_identity
+        )
+        if _decision.get("historical_authority_debt_only"):
+            return str(intended["action"])
+    except Exception:
+        pass
+    rewrite = gate_route(project_root, intended, source_identity=source_identity)
+    if rewrite is None:
+        return str(intended["action"])
+    command = str(rewrite.get("action") or "").strip()
+    if rewrite.get("ok") and command:
+        return command
+    return None
+
+
+def crew_blocked_route(
+    state: dict,
+    board: dict,
+    *,
+    project_root=None,
+    current_agent: str | None = None,
+    source_identity=None,
+    history_snapshot=None,
+) -> dict | None:
+    """T-2335: the WAIT when the crew circuit has NO executable action.
+
+    With execution_intent=converge/converge_target=crew the router used to
+    return `saipen crew` unconditionally. When the circuit itself is blocked
+    (its first unsatisfied stage carries no action, e.g. SC-7 held by
+    closure-blocking tickets and missing convergence evidence), that made the
+    host auto-kick the model against a circuit whose only answer is
+    CREW_BLOCKED. The circuit's own predicate decides: a complete or
+    actionable plan returns None (the crew route stays runnable), and only the
+    genuinely blocked plan yields the closed `blocked` WAIT naming the
+    blocking tickets. A pure caller (project_root None) keeps the old answer.
+    """
+    if not isinstance(state, dict) or not isinstance(board, dict):
+        return None
+    if not (
+        state.get("execution_intent") == "converge"
+        and state.get("converge_target") == "crew"
+    ):
+        return None
+    if project_root is None:
+        return None
+    try:
+        from . import crew as _crew
+        from .board import convergence_closure_problems
+
+        if _crew.crew_plan is _crew._DEFAULT_CREW_PLAN:
+            wait = _crew.crew_blocked_wait_for_root(
+                project_root,
+                board,
+                current_agent=current_agent,
+                source_identity=source_identity,
+                history_snapshot=history_snapshot,
+            )
+        else:
+            plan = _crew.crew_plan(project_root, current_agent=current_agent)
+            closure = convergence_closure_problems(board, agent=current_agent)
+            wait = _crew.crew_blocked_wait(plan, closure)
+    except Exception:
+        return None
+    if not wait:
+        return None
+    return {
+        "ok": True,
+        "action": wait,
+        "reason": "crew-blocked",
+        "action_kind": "wait",
+        "detail": (
+            "the crew circuit has no executable action; the blocking tickets "
+            "are named in the WAIT"
+        ),
+    }
 
 
 def route_next(
@@ -59,12 +180,37 @@ def route_next(
     queued_source: dict | None = None,
     pending_append: dict | None = None,
     future_gate: dict | None = None,
+    # Corrupt recovery receipts (op ids whose strict decode refused). They are
+    # a THIRD state, distinct from pending (replayable) and conflicts
+    # (resolvable): no command may settle them automatically, so the route
+    # names the read-only inspection instead of the replay that would refuse.
+    corrupt_ops: list | None = None,
     # PERF-004: optional pre-parsed objects from the caller to avoid
     # redundant STATE/BOARD parsing. When provided, these take precedence
     # over parsing state_text/board_text.
     _state: dict | None = None,
     _board: dict | None = None,
     _state_error: str | None = None,
+    # T-2261: the route wrapper owns the project root, so it can re-ask the
+    # conformance gate a persisted converge WAIT replaced. None keeps the
+    # function pure (tests and semantic callers see no filesystem).
+    project_root=None,
+    # T-2040 continuation assessment passes the goal/evidence observations it
+    # already resolved; the current gate still owns their classification, so
+    # they are accepted (never a TypeError) and consumed where the current
+    # route needs them.
+    persistent_goals=None,
+    source_evidence=None,
+    # T-2292 / SRC-470:R003 (F06): the rest of the same evidence envelope. A
+    # drifted signature raised TypeError inside `assess_continuation`, which
+    # became INVALID_RUNTIME "saipen recover" on EVERY continuation -- the
+    # assessment oracle was dead, not merely a red test. The certificate
+    # below is what those observations are for.
+    continuous_maintenance_authorized=None,
+    publication_evidence=None,
+    source_generation=None,
+    discovery_dispatch=None,
+    source_identity=None,
 ) -> dict:
     """Compute the exact next executable action.
 
@@ -105,8 +251,37 @@ def route_next(
     a gate is consumed only on an honest AUTONOMOUS WORK EXHAUSTED verdict --
     never ahead of active Work, an actionable audit, or a live operator hold.
     """
-    pending = list(pending_ops or [])
-    conflicts = list(conflict_ops or [])
+    # Typed projection envelopes are owner evidence, not hints to coerce.
+    for _name, _value in (
+        ("queued_source", queued_source),
+        ("pending_append", pending_append),
+        ("audit_inbox", audit_inbox),
+        ("future_gate", future_gate),
+    ):
+        _problem = _projection_envelope_problem(_name, _value)
+        if _problem is not None:
+            return {
+                "ok": False,
+                "action": "saipen status",
+                "reason": "projection-malformed",
+                "detail": _problem,
+            }
+    # Recovery inventory is owner evidence, never free-form: journal rows and
+    # their projected operation IDs are both legal, and anything else is a
+    # malformed envelope that must fail closed instead of reaching a join().
+    from .work_exhaustion import recovery_identities
+
+    try:
+        pending = recovery_identities([] if pending_ops is None else pending_ops)
+        conflicts = recovery_identities([] if conflict_ops is None else conflict_ops)
+    except ValueError:
+        return {
+            "ok": False,
+            "action": "saipen recover",
+            "reason": "recovery-invalid",
+            "detail": "recovery inventory is malformed; inspect it with `saipen recover inspect`",
+        }
+    corrupt = list(corrupt_ops or [])
     # PERF-004: parse STATE/BOARD ONCE and reuse the result for both the
     # checkpoint-surface validation and the routing logic below. When the
     # caller provides pre-parsed objects, skip parsing entirely.
@@ -116,6 +291,28 @@ def route_next(
         # PERF-004: the pre-parsed seam. `_state_error` may be None -- the
         # NORMAL "no parse error" case -- so it is NOT part of the guard; a
         # clean pre-parsed call must not silently fall through to re-parsing.
+        # The caller-supplied envelopes are validated first: a truthy wrong-
+        # typed object is not a route surface.
+        from .work_exhaustion import _ticket_inventory_valid
+
+        if not isinstance(_state, dict) or not isinstance(_state.get("next_action", ""), str):
+            return {
+                "ok": False,
+                "action": "saipen status",
+                "reason": "state-malformed",
+                "detail": "pre-parsed STATE must be an object with a string next_action",
+            }
+        if (
+            not isinstance(_board, dict)
+            or not isinstance(_board.get("errors"), list)
+            or not _ticket_inventory_valid(_board.get("tickets"))
+        ):
+            return {
+                "ok": False,
+                "action": "saipen status",
+                "reason": "board-malformed",
+                "detail": "pre-parsed BOARD must carry a valid ticket inventory and error list",
+            }
         state, state_error, board = _state, _state_error, _board
     else:
         state, state_error = parse_state_or_error(state_text)
@@ -213,6 +410,27 @@ def route_next(
 
     # RECOVER outranks everything (after the read-only brake): an unresolved
     # op or conflict must be resolved before any canonical work.
+    if corrupt:
+        # A corrupt receipt is the ONE journal state no command can settle:
+        # its status lives inside the bytes that cannot be read. Routing it
+        # to bare `saipen recover` would name a command that refuses with
+        # this same fact -- the self-loop the checkpoint-invalid route above
+        # already refuses to build. The route names the READ-ONLY inspection
+        # (which works) and states the exact scope of the block, so a
+        # read-only agent keeps working instead of declaring the whole
+        # protocol dead (T-2279).
+        first = corrupt[0]
+        return {
+            "ok": False,
+            "action": "saipen recover",
+            "reason": "recovery-corrupt",
+            "detail": (
+                f"corrupt recovery evidence {', '.join(corrupt)}: new canonical "
+                "writes are refused until it is settled (operator decision); "
+                "read-only commands still work -- look with "
+                f"`saipen recover inspect {first}`"
+            ),
+        }
     if conflicts:
         return {
             "ok": False,
@@ -258,7 +476,7 @@ def route_next(
     # carries the same contextual `binding_wait` rule the WAIT branch always
     # used, so CORE's DONE+empty-TODO UNBLOCK exception is preserved.
     _empty_todo = not any(t["section"] == "## TODO" for t in board["tickets"].values())
-    _brake = binding_brake(state, empty_todo=_empty_todo)
+    _brake = binding_brake(state, empty_todo=_empty_todo, root=project_root)
     if _brake is not None:
         _kind, _detail = _brake
         if _kind == "wait":
@@ -279,6 +497,27 @@ def route_next(
             # resumable yield. Once the 3-wave / 20-ticket budget is exhausted,
             # the persisted WAIT (or exhausted valve) is a HARD STOP until the
             # documented re-authorization operation durably resets the counters.
+            if project_root is not None:
+                from .state import CONVERGE_WAITS
+
+                if str(_wait_action) in CONVERGE_WAITS:
+                    # T-2261: this WAIT is a projection of a route the gate
+                    # refused at a closure instant -- and the closure's own
+                    # write is what invalidated the receipt. Its premise is
+                    # measurable, so re-ask the gate; when it accepts, the stop
+                    # is stale and restating it would refuse every authority
+                    # grant with no command able to rewrite it.
+                    replacement = converge_wait_replacement(
+                        project_root, _wait_action, source_identity=source_identity
+                    )
+                    if replacement:
+                        return {
+                            "ok": True,
+                            "action": replacement,
+                            "reason": "converge-wait-stale",
+                            "detail": "the converge-conformance WAIT's premise is "
+                            "resolved; routing the action it replaced",
+                        }
             return {
                 "ok": True,
                 "action": _wait_action,
@@ -463,6 +702,45 @@ def route_next(
             "detail": "partial MARKHUNT pass owns continuation until its manifest closes",
         }
 
+    # Campaign XVII/XXIII (T-2170 / T-2175 / SRC-447): an unfinished
+    # maintenance phase (CLEAN or MARKHUNT) owns continuation BEFORE queued
+    # sources, outer converge/crew, audit inbox, and TODO selection. The DFA
+    # deliberately forbids CLEAN/MARKHUNT -> SCOUT, and `crew._core_fixed_point`
+    # requires Core phase DONE (not CLEAN), so letting converge/crew preempt an
+    # unfinished CLEAN phase stalled at SC-7 without completing CLEAN
+    # obligations, and empty-TODO CLEAN fell through past its own exit edge.
+    # Persisted converge/crew intent stays untouched and resumes once the
+    # maintenance phase legally transitions to DONE.
+    _MAINTENANCE_PHASES = frozenset({"CLEAN", "MARKHUNT"})
+    if (
+        not active
+        and str(phase or "") in _MAINTENANCE_PHASES
+        and not phases.transition_legal(str(phase or ""), "SCOUT")
+    ):
+        top, _pick_reason = pick_next_work(board["tickets"], agent=session_agent, now=now)
+        action = f"PHASE {phase}"
+        if top is not None:
+            detail = (
+                f"{top} is queued; the DFA forbids {phase or 'INIT'} -> SCOUT, "
+                "so the current phase must complete before the ticket is claimed"
+            )
+        else:
+            detail = (
+                f"unfinished {phase} phase owns continuation until its legal "
+                "exit edge completes"
+            )
+        routed = {
+            "ok": True,
+            "action": action,
+            "reason": "phase-owns-continuation",
+            "detail": detail,
+            "load": load_for_action(action),
+        }
+        if top is not None:
+            routed["ticket"] = top
+            routed["queued_ticket"] = top
+        return routed
+
     # QUEUED EXPLICIT USER SOURCE (T-1436): a request the operator already
     # submitted while the seat was busy is DURABLE QUEUE TRUTH, not a command
     # to retype. Once no active continuation owns the seat, the OLDEST
@@ -526,6 +804,16 @@ def route_next(
     # immediate continuation, ordinary `cc` returns to crew orchestration from
     # persisted semantics rather than relying on a lucky next_action string.
     if state.get("execution_intent") == "converge" and state.get("converge_target") == "crew":
+        _blocked = crew_blocked_route(
+            state,
+            board,
+            project_root=project_root,
+            current_agent=session_agent,
+            source_identity=source_identity,
+            history_snapshot=getattr(snap, "history", None) if snap is not None else None,
+        )
+        if _blocked is not None:
+            return _blocked
         return {
             "ok": True,
             "action": "saipen crew",
@@ -572,37 +860,18 @@ def route_next(
     if not active:
         top, pick_reason = pick_next_work(board["tickets"], agent=session_agent, now=now)
         if top is not None:
-            # Campaign XVII (T-2170): queued Work is not an executable task
-            # while a non-work phase owns the session. CLEAN/HUNT/MARKHUNT/
-            # VALIDATE have mandatory obligations and the DFA deliberately
-            # forbids entering SCOUT from them. Advertising PHASE SCOUT here
-            # made `continue` print an action its own transition gate refused.
-            # Route to the legal forward edge of the CURRENT phase instead;
-            # the ticket stays queued and becomes eligible after that edge.
-            # The DFA itself is untouched: phases.transition_legal is the
-            # single authority.
-            _MAINTENANCE_PHASES = frozenset({"CLEAN", "MARKHUNT"})
-            if str(phase or "") in _MAINTENANCE_PHASES and not phases.transition_legal(str(phase or ""), "SCOUT"):
-                # The current phase owns the session. `PHASE <current>` is the
-                # canonical executable form: load_for_action resolves it to
-                # that phase's obligation document, and the phase's own exit
-                # gate (never this router) decides DONE vs BLOCKED. No ticket
-                # is claimed and no DFA edge is widened.
-                detail = (
-                    f"{top} is queued; the DFA forbids {phase or 'INIT'} -> SCOUT, "
-                    "so the current phase must complete before the ticket is claimed"
-                )
-                action = f"PHASE {phase}"
-                return {
-                    "ok": True,
-                    "action": action,
-                    "reason": "phase-owns-continuation",
-                    "ticket": top,
-                    "detail": detail,
-                    "queued_ticket": top,
-                    "load": load_for_action(action),
-                }
-            return {
+            # SAIHANDOFF AGENT_DRIFT DRIFT-002: a route is not ownership. The
+            # machine answer names WHICH ticket was selected, whether a claim is
+            # still required, the current owner and the ONE executable action,
+            # so no host has to attempt a ticket-bearing checkpoint first and
+            # be refused by the claim guard afterwards.
+            from .board import claim_status
+
+            selected = board["tickets"].get(top) or {}
+            selected_claim = claim_status(selected, session_agent, now)
+            current_task = str(state.get("task") or "none")
+            claim_confirmed = selected_claim == "SELF" and current_task == top
+            routed = {
                 "ok": True,
                 "action": f"PHASE SCOUT {top}",
                 "reason": pick_reason,
@@ -613,7 +882,20 @@ def route_next(
                     else "topmost workable ticket"
                 ),
                 "load": load_for_action(f"PHASE SCOUT {top}"),
+                "route_selected": top,
+                "claim_status": selected_claim,
+                "claim_required": not claim_confirmed,
+                "claim_confirmed": claim_confirmed,
+                "owner": str((selected.get("fields") or {}).get("owner") or ""),
+                "current_state_task": current_task,
+                "next_executable_action": (
+                    f"PHASE SCOUT {top}" if claim_confirmed else f"saipen claim {top}"
+                ),
+                "next_exact_action": (
+                    f"PHASE SCOUT {top}" if claim_confirmed else f"saipen claim {top}"
+                ),
             }
+            return routed
         # A cyclic or dangling `needs:` graph with NOTHING workable is corrupt
         # work state, not "no work left" (4th-wave P1#4): routing to
         # maintenance / `saipen continue` there hides the damage behind a
@@ -844,7 +1126,7 @@ def route_next(
         }
 
     if future_gate and future_gate.get("eligible"):
-        _valve = _goal_valve_exhausted(state)
+        _valve = _goal_valve_exhausted(state, project_root)
         if not _valve:
             _gate_id = str(future_gate["eligible"][0])
             return {
@@ -861,6 +1143,68 @@ def route_next(
                 "load": load_for_action("saipen future status"),
             }
 
+    # A recoverable conformance refresh persisted by the finish plan remains
+    # executable before the outer convergence target. It proves no success:
+    # the canonical validator still has to mint CURRENT_PASS. An unfinished
+    # maintenance phase still owns its own exit and cannot be skipped.
+    if (
+        na == "saipen validate"
+        and project_root is not None
+        and not active
+        and phase == "DONE"
+    ):
+        from .conformance import conformance_decision
+
+        try:
+            decision = conformance_decision(
+                project_root, gate="core", source_identity=source_identity
+            )
+        except Exception:
+            return {
+                "ok": False,
+                "code": "CONFORMANCE_UNKNOWN",
+                "action": "saipen validate",
+                "reason": "conformance-unknown",
+                "canonical_next_command": "saipen validate",
+                "detail": "persisted conformance refresh could not be assessed",
+            }
+        if decision["healthy"]:
+            na = ""
+        elif decision["status"] in ("STALE_PASS", "NOT_RUN", "VALIDATOR_VERSION_MISMATCH"):
+            if state.get("converge_target") != "crew":
+                return {
+                    "ok": False,
+                    "code": "CONFORMANCE_UNHEALTHY",
+                    "action": "saipen validate",
+                    "reason": "conformance-unhealthy",
+                    "conformance_status": decision["status"],
+                    "canonical_next_command": "saipen validate",
+                    "detail": decision["reason"],
+                    "terminal": False,
+                }
+            return {
+                "ok": False,
+                "code": "CONFORMANCE_UNHEALTHY",
+                "action": "saipen validate",
+                "reason": "conformance-unhealthy",
+                "conformance_status": decision["status"],
+                "canonical_next_command": "saipen validate",
+                "deferred_conformance": True,
+                "repair_status": decision["repair_status"],
+                "diagnostic": decision["diagnostic"],
+                "terminal": False,
+                "detail": decision["reason"],
+            }
+        else:
+            return conformance_idle_gate(project_root, {
+                "ok": True, "action": "saipen continue", "reason": "maintain"
+            }) or {
+                "ok": False, "code": "CONFORMANCE_UNHEALTHY", "action": "saipen validate",
+                "reason": "conformance-unhealthy", "conformance_status": decision["status"],
+                "canonical_next_command": decision["remediation_command"],
+                "detail": decision["reason"], "terminal": decision["remediation_command"] is None,
+            }
+
     # MAINTAIN: fall through to the persisted next_action only when it is a
     # legal non-ticket action (saipen continue / saipen <verb>), never a stale
     # PHASE echo and never a WAIT -- a WAIT reaching here already failed the
@@ -874,8 +1218,57 @@ def route_next(
         future_gate=future_gate,
         state=state,
         now=now,
+        persistent_goals=persistent_goals,
+        source_evidence=source_evidence,
+        publication_evidence=publication_evidence,
+        continuous_maintenance_authorized=continuous_maintenance_authorized,
+        source_generation=source_generation,
+        discovery_dispatch=discovery_dispatch,
     )
     res_action = na if (na.startswith("saipen ") or na.startswith("RUN:")) else "saipen continue"
+    # T-2292 / SRC-470:R003 (F06): the BOARD cannot certify exhaustion over a
+    # goal inventory nobody read. When the caller supplied discovery evidence
+    # it already paid for, the certificate is the completeness authority: an
+    # unreadable goal, a stale provider or a missing check leaves the route
+    # INCOMPLETE_DISCOVERY instead of ALL_WORK_COMPLETE. No evidence supplied
+    # keeps the pure, filesystem-free route exactly as it was.
+    evidence_supplied = any(
+        value is not None
+        for value in (
+            persistent_goals, source_evidence, continuous_maintenance_authorized,
+            publication_evidence, source_generation, discovery_dispatch,
+        )
+    )
+
+    def _exhaustion_certificate():
+        from .work_exhaustion import certify_work_exhaustion
+
+        # An empty inbox is a read result, not a missing provider: the
+        # projection returns None only when it holds nothing at all. Handing
+        # that None to the certificate would report NOT_CHECKED forever and
+        # keep an otherwise finished project in INCOMPLETE_DISCOVERY.
+        certificate_audit = audit_inbox
+        if certificate_audit is None and project_root is not None:
+            certificate_audit = {
+                "unresolved_audit_count": 0, "pending": [],
+                "closed_pending_delete": [], "invalid": [], "residue": [],
+            }
+        return certify_work_exhaustion(
+            None,
+            tickets=board["tickets"],
+            state=state,
+            audit_inbox=certificate_audit,
+            future_gate=future_gate,
+            source_generation=source_generation,
+            continuous_maintenance_authorized=bool(continuous_maintenance_authorized),
+            persistent_goals=persistent_goals,
+            source_evidence=source_evidence,
+            publication_evidence=publication_evidence,
+            discovery_dispatch=discovery_dispatch,
+            now=now,
+            current_agent=current_agent,
+        )
+
     if idle["no_admissible_work"]:
         res = {
             "ok": True,
@@ -894,8 +1287,24 @@ def route_next(
         }
         if idle.get("decision_request"):
             res["decision_request"] = idle["decision_request"]
+        # A foreign blocker scopes its own ticket, never the whole project:
+        # the same certificate that proves nothing is runnable must still
+        # carry the bounded discovery hint so independent authorized work is
+        # not stopped by someone else's wait.
+        if evidence_supplied:
+            certificate = idle.get("work_exhaustion")
+            if not isinstance(certificate, dict):
+                certificate = _exhaustion_certificate()
+            res["work_exhaustion"] = certificate
         return res
-    return {
+    certificate = None
+    if evidence_supplied:
+        from .work_exhaustion import verified_quiescence
+
+        certificate = idle.get("work_exhaustion")
+        if not isinstance(certificate, dict):
+            certificate = _exhaustion_certificate()
+    res = {
         "ok": True,
         "action": res_action,
         "reason": "maintain",
@@ -908,11 +1317,55 @@ def route_next(
             "no pending recovery, no active ticket, no workable TODO; continue ordinary maintenance"
         ),
     }
+    if certificate is not None:
+        res["work_exhaustion"] = certificate
+        if not verified_quiescence(certificate):
+            status = str(certificate.get("status") or "INCOMPLETE_DISCOVERY")
+            res["stop_reason"] = "INCOMPLETE_DISCOVERY"
+            res["terminal_classification"] = status
+            res["idle_classification"] = status
+            res["next_exact_action"] = "saipen status"
+            res["detail"] = (
+                "BOARD is empty but work exhaustion is not certified "
+                f"({status}); no ALL_WORK_COMPLETE claim over unproven discovery"
+            )
+        else:
+            # The route's terminal label is the OWNER certificate's status, not
+            # a second vocabulary: a transport comparing the two must see one
+            # fact, never a legacy alias that disagrees with its own evidence.
+            try:
+                from .outcome_truth import compute_outcome_truth
+
+                observed = compute_outcome_truth(
+                    None,
+                    tickets=board["tickets"],
+                    publication_evidence=publication_evidence,
+                )
+            except Exception as exc:
+                # Completion is withheld when the outcome owner cannot read its
+                # evidence: a projection failure is never a shipment.
+                status = "INCOMPLETE_DISCOVERY"
+                res["outcome_truth_error"] = f"{type(exc).__name__}: {exc}"
+                res["stop_reason"] = status
+                res["terminal_classification"] = status
+                res["idle_classification"] = status
+                res["detail"] = (
+                    "BOARD is empty and the certificate verifies, but outcome truth "
+                    f"could not be read ({type(exc).__name__}); completion withheld"
+                )
+            else:
+                if isinstance(observed, dict):
+                    res["outcome_truth"] = observed
+                res["terminal_classification"] = str(certificate.get("status"))
+                res["idle_classification"] = str(certificate.get("status"))
+    return res
 
 
 ROUTING_FAILURE_CODES = {
     # Recovery conflicts/pending are recovery work: the project holds an
-    # unresolved journal.
+    # unresolved journal. A corrupt receipt is the fail-closed subset: the
+    # journal is not merely unresolved, its evidence cannot be decoded.
+    "recovery-corrupt": "CORRUPT_JOURNAL",
     "recovery-conflict": "RECOVERY_CONFLICT",
     "recovery-pending": "RECOVERY_REQUIRED",
     # Everything else is a malformed/binding failure: there is NO journal to
@@ -935,6 +1388,12 @@ ROUTING_FAILURE_CODES = {
     # Readable state with a named owner, never a malformed-input failure.
     "reconcile-decision": "RECONCILE_REAUTH_REQUIRED",
     "reconcile-refused": "RECONCILE_REFUSED",
+    # T-1403 closure readiness: readable state, executable remediation --
+    # like conformance, NOT a malformed-input failure. Mapping it here
+    # stops status from collapsing it into VALIDATION_FAILED (which made
+    # `status` exit 1 and broke entry-point parity under any live lease).
+    "closure-not-ready": "CLOSURE_NOT_READY",
+    "closure-unknown": "CLOSURE_UNKNOWN",
 }
 
 
@@ -1044,6 +1503,38 @@ def queued_source_projection(project_root) -> dict | None:
     return None
 
 
+def _projection_envelope_problem(name: str, value) -> str | None:
+    """The typed shape one read-only projection must satisfy, or None.
+
+    These envelopes are owner evidence: a truthy wrong-typed field must fail
+    the route closed instead of being consumed as a fact (an int `pending`
+    count, a bool `invalid` list, a non-object projection).
+    """
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        return f"{name} projection must be an object"
+    if name in ("queued_source", "pending_append"):
+        if "action" in value and not isinstance(value["action"], str):
+            return f"{name}.action must be a string"
+    elif name == "future_gate":
+        for key in ("eligible", "refinable", "counts"):
+            if key in value and not isinstance(value[key], (list, dict)):
+                return f"future_gate.{key} has an invalid type"
+        if "documents" in value and type(value["documents"]) is not int:
+            return "future_gate.documents must be an integer"
+    elif name == "audit_inbox":
+        for key in ("pending", "closed_pending_delete", "invalid", "residue"):
+            if key in value and not isinstance(value[key], list):
+                return f"audit_inbox.{key} must be a list"
+        for key in ("invalid_only", "residue_only", "binding_corrupt"):
+            if key in value and type(value[key]) is not bool:
+                return f"audit_inbox.{key} must be a boolean"
+        if "unresolved_audit_count" in value and type(value["unresolved_audit_count"]) is not int:
+            return "audit_inbox.unresolved_audit_count must be an integer"
+    return None
+
+
 def audit_inbox_projection(project_root) -> dict | None:
     """The Audit Inbox's read-only routing projection, or None.
 
@@ -1109,7 +1600,9 @@ def future_gate_projection(
         }
 
 
-def conformance_crew_gate(project_root, routed: dict) -> dict | None:
+def conformance_crew_gate(
+    project_root, routed: dict, *, source_identity=None
+) -> dict | None:
     """CORE-004 / T-1412: ONE conformance gate for the crew convergence route.
 
     Returns `routed` with the refusal merged in (`ok` False) when the mapping
@@ -1137,7 +1630,9 @@ def conformance_crew_gate(project_root, routed: dict) -> dict | None:
             conformance_decision,
         )
 
-        decision = conformance_decision(project_root, gate="core")
+        decision = conformance_decision(
+            project_root, gate="core", source_identity=source_identity
+        )
         if decision["healthy"]:
             return None
         command = decision["remediation_command"]
@@ -1167,6 +1662,8 @@ def conformance_crew_gate(project_root, routed: dict) -> dict | None:
             "canonical_next_command": command,
             "diagnostic": decision["diagnostic"],
             "repair_status": decision["repair_status"],
+            "historical_authority_debt_only": bool(decision.get("historical_authority_debt_only")),
+            "narrow_blocker": decision.get("narrow_blocker"),
             "terminal": command is None,
         }
     except Exception as exc:
@@ -1189,7 +1686,9 @@ def conformance_crew_gate(project_root, routed: dict) -> dict | None:
         }
 
 
-def conformance_idle_gate(project_root, routed: dict) -> dict | None:
+def conformance_idle_gate(
+    project_root, routed: dict, *, source_identity=None
+) -> dict | None:
     """SRC-085 M3: an unaccepted CURRENT_FAIL owns IDLE continuation.
 
     The measured coexistence (AUDAPACK): the strict gate reported CURRENT_FAIL
@@ -1219,7 +1718,9 @@ def conformance_idle_gate(project_root, routed: dict) -> dict | None:
         )
 
         current_action = str(routed.get("action") or "").strip()
-        decision = conformance_decision(project_root, gate="core")
+        decision = conformance_decision(
+            project_root, gate="core", source_identity=source_identity
+        )
         if decision["disposition"] != CONFORMANCE_DISPOSITION_REMEDIATION_REQUIRED:
             return None
         # T-1434 M1: the receipt's own failure-named repair wins over the
@@ -1250,6 +1751,8 @@ def conformance_idle_gate(project_root, routed: dict) -> dict | None:
             "canonical_next_command": command,
             "diagnostic": decision["diagnostic"],
             "repair_status": decision["repair_status"],
+            "historical_authority_debt_only": bool(decision.get("historical_authority_debt_only")),
+            "narrow_blocker": decision.get("narrow_blocker"),
             "terminal": command is None,
         }
     except Exception as exc:
@@ -1270,7 +1773,12 @@ def conformance_idle_gate(project_root, routed: dict) -> dict | None:
 
 
 def gate_route(
-    project_root, routed: dict, *, reconciled: dict | None = None, agent: str | None = None
+    project_root,
+    routed: dict,
+    *,
+    reconciled: dict | None = None,
+    agent: str | None = None,
+    source_identity=None,
 ) -> dict | None:
     """The ONE ordered gate chain every production route surface applies.
 
@@ -1289,14 +1797,44 @@ def gate_route(
     for gate in (
         goal_checkpoint_gate,
         continuous_maintenance_gate,
-        conformance_crew_gate,
-        closure_finish_gate,
-        conformance_idle_gate,
     ):
         rewritten = gate(project_root, routed)
         if rewritten is not None:
             return rewritten
+    rewritten = _call_gate_with_source_identity(
+        conformance_crew_gate, project_root, routed, source_identity
+    )
+    if rewritten is not None:
+        return rewritten
+    rewritten = closure_finish_gate(project_root, routed)
+    if rewritten is not None:
+        return rewritten
+    rewritten = _call_gate_with_source_identity(
+        conformance_idle_gate, project_root, routed, source_identity
+    )
+    if rewritten is not None:
+        return rewritten
     return None
+
+
+def _call_gate_with_source_identity(gate, project_root, routed: dict, source_identity):
+    """Call a conformance gate, forwarding `source_identity` only when accepted."""
+    if source_identity is None:
+        return gate(project_root, routed)
+    import inspect
+
+    target = getattr(gate, "side_effect", None)
+    callee = target if callable(target) else gate
+    try:
+        params = inspect.signature(callee).parameters
+        accepts = "source_identity" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts = False
+    if accepts:
+        return gate(project_root, routed, source_identity=source_identity)
+    return gate(project_root, routed)
 
 
 def reconcile_gate(
@@ -1365,6 +1903,23 @@ def reconcile_gate(
     command = str(reconciled.get("canonical_next_command") or "")
     decision = bool(reconciled.get("operator_decision_available")) and bool(command)
     code = str(reconciled.get("code") or "RECONCILE_REFUSED")
+    # T-2280 / SRC-461 SS3/SS7 (F06): a refusal the operator's standing
+    # policy already resolves is NOT a projected operator stop. `continue`
+    # executes the eligible acceptance inline, so rewriting the advertised
+    # route to "no executable action" would understate what the host can do.
+    # Eligibility stays narrow: the refusal's own route names the acceptance
+    # and the standing policy explicitly permits the class -- otherwise the
+    # decision rewrite below stands, exactly as before.
+    if command and code == "HISTORY_LEDGER_CORRUPT":
+        try:
+            from .history_retention import ACCEPTANCE_ROUTE, policy_permits, standing_policy
+
+            if command == ACCEPTANCE_ROUTE and policy_permits(
+                standing_policy(project_root), "missing-parent-edge"
+            ):
+                return None
+        except Exception:  # noqa: BLE001 - a projection never invents authority
+            pass
     return {
         "ok": False,
         "code": code,
@@ -1449,19 +2004,68 @@ def continuous_maintenance_gate(project_root, routed: dict) -> dict | None:
 
 
 def goal_checkpoint_gate(project_root, routed: dict) -> dict | None:
-    """Filesystem proof for the pure router's proposed persistent checkpoint."""
-    if routed.get("reason") != "goal-checkpoint":
+    """Filesystem proof for persistent continuation authority and checkpoints.
+
+    Two obligations share this single gate (used by both `gate_route` and
+    `continuation_assessment.assess_continuation`):
+
+    1. When the pure router emitted `reason == "goal-checkpoint"`, verify the
+       committed persistent grant, the counter-history proof of the checkpoint
+       WAIT, and `authority_source` equality.
+    2. For any other executable (`ok=True`) non-idle route, if `STATE.md`
+       claims `continuation_authority: operator_persistent`, prove that grant
+       against the committed journal and broker (`goal_authority.prove`) before
+       routing queued or active Work (T-2191). Idle maintenance routes remain
+       owned by `continuous_maintenance_gate`.
+    """
+    if project_root is None:
         return None
     from . import codec, goal_authority
+    from .state import parse_state
+
+    if routed.get("reason") != "goal-checkpoint":
+        if not routed.get("ok"):
+            return None
+        reason = str(routed.get("reason") or "")
+        if (
+            reason in ("maintain", "audit-inbox-unworkable")
+            and routed.get("stop_reason") == "NO_ADMISSIBLE_WORK"
+        ):
+            return None
+        try:
+            current = parse_state(codec.read_doc(Path(project_root) / ".saipen/STATE.md"))
+        except (OSError, ValueError, TypeError):
+            return None
+        if not goal_authority.persistent(current):
+            return None
+        try:
+            errors = goal_authority.prove(project_root, current)
+        except (OSError, ValueError, TypeError) as exc:
+            errors = ["persistent authority unavailable: " + str(exc)]
+        if not errors:
+            return None
+        return {
+            "ok": False,
+            "code": "CONTINUATION_AUTHORITY_UNPROVEN",
+            "action": "saipen status",
+            "reason": "persistent-authority-unproven",
+            "detail": (
+                "STATE claims persistent continuation authority without a committed "
+                "operator grant: " + "; ".join(errors)
+            ),
+            "canonical_next_command": None,
+        }
     from .log import read_history_snapshot
     from .reconcile import _derived_goal_counters
-    from .state import goal_valve_wait_is_proven, parse_state
+    from .state import goal_valve_wait_is_proven
 
     try:
         current = parse_state(codec.read_doc(Path(project_root) / ".saipen/STATE.md"))
         history = read_history_snapshot(Path(project_root), lean=True)
         errors = goal_authority.prove(project_root, current, history_events=history.events)
-        if not goal_valve_wait_is_proven(current, _derived_goal_counters(history.events)):
+        if not goal_valve_wait_is_proven(
+            current, _derived_goal_counters(history.events), root=project_root
+        ):
             errors.append("checkpoint budget WAIT is not proved by canonical counter history")
         if not goal_authority.persistent(current) or current.get("authority_source") != routed.get(
             "authority_source"
@@ -1570,6 +2174,7 @@ def route_next_result(
         audit_inbox=audit_inbox_projection(project_root),
         queued_source=queued_source_projection(project_root),
         pending_append=pending_append_projection(project_root),
+        project_root=project_root,
     )
     data = {k: v for k, v in out.items() if k != "ok"}
     # Capability surface (hostile-regression, P0#5): a PHASE action names the

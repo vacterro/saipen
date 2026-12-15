@@ -64,7 +64,7 @@ def git(*args):
     this file runs from a pre-commit hook and in projects without git."""
     try:
         r = subprocess.run(["git", *args], capture_output=True, text=True,
-            encoding="utf-8", check=False)
+            encoding="utf-8", timeout=15.0, check=False)
     except (OSError, subprocess.SubprocessError):
         return ""
     return r.stdout.strip()
@@ -72,19 +72,28 @@ def git(*args):
 
 def remote_slug():
     """owner/repo from the origin remote, or None if not a GitHub remote."""
+    import urllib.parse
+
     url = git("remote", "get-url", "origin")
     if not url:
         return None
     url = url.strip()
     if url.startswith("git@github.com:"):
         slug = url.split(":", 1)[1]
-    elif "github.com/" in url:
-        slug = url.split("github.com/", 1)[1]
     else:
-        return None
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme.lower() not in ("http", "https", "ssh", "git"):
+            return None
+        if (parsed.hostname or "").lower() != "github.com":
+            return None
+        slug = parsed.path.lstrip("/")
     if slug.endswith(".git"):
         slug = slug[:-4]
-    return slug.rstrip("/")
+    slug = slug.rstrip("/")
+    parts = [p for p in slug.split("/") if p]
+    if len(parts) != 2:
+        return None
+    return "/".join(parts)
 
 
 def branch_name():
@@ -92,10 +101,21 @@ def branch_name():
     return name or None
 
 
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
 def fetch_json(url):
+    import urllib.parse
+
+    parsed = urllib.parse.urlsplit(str(url or ""))
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"unsupported CI status URL scheme: {parsed.scheme or 'missing'}")
     req = urllib.request.Request(url, headers={"User-Agent": "saipen-ci-status"})
     with urllib.request.urlopen(req, timeout=8) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        raw = resp.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError("CI status response exceeded byte limit")
+        return json.loads(raw.decode("utf-8"))
 
 
 def cache_path():

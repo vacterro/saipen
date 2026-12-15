@@ -462,6 +462,7 @@ def evidence(root: Path, args) -> int:
     request_started_ns = time.time_ns()
     from . import operations
     from .inflight import holding
+    from .publication_lease import verification_lease
     from .state import parse_state
     from .verification_cache import capture, replay_supported, single_flight
 
@@ -512,6 +513,10 @@ def evidence(root: Path, args) -> int:
                     raise ValueError(f"invalid focused record: {path}")
                 if (record.get("patterns") == patterns
                         and record.get("verification_identity") == expected):
+                    if record.get("verdict") == core_unit.VERDICT_INFRA_INVALIDATED:
+                        # The NEWEST matching generation says the machine
+                        # moved; an older PASS must not answer past it.
+                        break
                     if record_problem(root, record, verification_identity=expected) is None:
                         written = (path, record)
                     elif record.get("ran") == 0 and not record.get("runs"):
@@ -558,18 +563,77 @@ def evidence(root: Path, args) -> int:
             if flight.written is None:
                 if core_unit.tree_fingerprint(root) != fingerprint:
                     raise ValueError("source generation changed while waiting for verification")
-                with holding(root, args.ticket, "focused-unit evidence"):
-                    record = run_focused(root, patterns, timeout=args.timeout, selection=selection)
-                    moment = datetime.datetime.now(datetime.timezone.utc)
-                    stamp = moment.strftime("%Y%m%dT%H%M%S%fZ")
-                    path = root / RECORD_DIR_REL / f"{record['fingerprint'][:16]}-{stamp}.json"
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-                    flight.publish({"path": path.relative_to(root).as_posix(),
-                                    "sha256": core_unit._sha256_file(path), "record": record})
+                with verification_lease(
+                    root,
+                    ticket=args.ticket,
+                    command="focused-unit evidence",
+                    fingerprint=fingerprint,
+                    timeout_s=args.timeout,
+                    wait_for_publication=min(60.0, float(args.timeout)),
+                ) as lease:
+                    # The identity was captured before this lease. If a
+                    # publication completed in that window, fail closed and let
+                    # the next request capture the settled generation; never
+                    # write a record whose declared identity describes another
+                    # machine state.
+                    if capture(
+                        root, configuration(patterns, args.timeout, selection, scope)
+                    ) != expected:
+                        raise ValueError(
+                            "verification environment changed during focused "
+                            "admission; retry against the settled generation"
+                        )
+                    with holding(root, args.ticket, "focused-unit evidence"):
+                        with lease.pinning_context():
+                            record = run_focused(
+                                root, patterns, timeout=args.timeout, selection=selection
+                            )
+                            invalidation = lease.effective_invalidation()
+                        record["runtime_pinning"] = lease.pinning_evidence()
+                        if invalidation is not None:
+                            # T-2243: a generation move is infrastructure, not
+                            # a product verdict. The observed red names are
+                            # kept as untrusted evidence; the request is never
+                            # reused and never cited as a failure of the tree.
+                            record["infrastructure"] = invalidation
+                            record["untrusted_red"] = sorted(
+                                {
+                                    name
+                                    for run in record.get("runs") or []
+                                    for name in (run.get("red") or [])
+                                }
+                            )
+                            record["verdict"] = core_unit.VERDICT_INFRA_INVALIDATED
+                            record["status"] = record["verdict"]
+                            record["problem"] = None
+                        moment = datetime.datetime.now(datetime.timezone.utc)
+                        stamp = moment.strftime("%Y%m%dT%H%M%S%fZ")
+                        path = root / RECORD_DIR_REL / f"{record['fingerprint'][:16]}-{stamp}.json"
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+                        flight.publish({"path": path.relative_to(root).as_posix(),
+                                        "sha256": core_unit._sha256_file(path), "record": record})
             record = flight.written["record"]
             relative = flight.written["path"]
             reused, joined = flight.reused, flight.joined
+            if record.get("verdict") == core_unit.VERDICT_INFRA_INVALIDATED:
+                infrastructure = record.get("infrastructure") or {}
+                return core_unit._emit({
+                    "ok": False,
+                    "verdict": core_unit.VERDICT_INFRA_INVALIDATED,
+                    "code": infrastructure.get("code"),
+                    "detail": (
+                        "the installed generation moved during focused verification; "
+                        "this record is infrastructure invalidation, not product "
+                        "regression -- re-run on a settled generation"
+                    ),
+                    "infrastructure": infrastructure,
+                    "untrusted_red": record.get("untrusted_red") or [],
+                    "record": relative,
+                    "reused": reused,
+                    "shared": joined,
+                    "request_wall_s": round(time.monotonic() - request_started, 6),
+                })
             if record["verdict"] == "PASS" and (problem := record_problem(root, record)):
                 raise ValueError(problem)
             confidence = "high" if record["verdict"] == "PASS" else "low"

@@ -15,6 +15,7 @@ from test_control_primitives import ControlFixture
 from saipen_engine.operations import enter_ship_convergence, stop_checkpoint
 from saipen_engine.state import parse_state
 from saipen_engine import test_runner
+from test_hermetic_env import arm_goal_budget  # noqa: E402
 
 
 def _hashes(root: Path) -> dict[str, str]:
@@ -30,6 +31,12 @@ def _replace_state(path: Path, key: str, value: str) -> None:
     text = re.sub(rf"(?m)^{re.escape(key)}:.*$", f"{key}: {value}", text)
     path.write_text(text, encoding="utf-8")
 
+
+
+def setUpModule() -> None:
+    # T-2271: this module's fixtures assert the ARMED goal-valve contract, while
+    # the shipped registry default is off; pin the session switch for the module.
+    arm_goal_budget()
 
 class StopAuditTests(ControlFixture):
     def test_cli_stop_uses_canonical_owned_transaction(self):

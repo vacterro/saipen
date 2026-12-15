@@ -32,6 +32,7 @@ from saipen_engine.audit_route import route_violation  # noqa: E402
 from saipen_engine.board import parse_board  # noqa: E402
 from saipen_engine.operations import reauthorize_valve  # noqa: E402
 from saipen_engine.state import parse_state  # noqa: E402
+from test_hermetic_env import arm_goal_budget  # noqa: E402
 
 SCENARIO = ROOT / "tests" / "scenarios" / "userperson-valid" / ".saipen"
 
@@ -64,6 +65,12 @@ def _state(phase: str, task: str, next_action: str, transition_from: str) -> str
 
 VALVE_WAIT = "WAIT: safety valve reached (1 waves / 20 tickets) -- run 'cc' to continue"
 
+
+
+def setUpModule() -> None:
+    # T-2271: this module's fixtures assert the ARMED goal-valve contract, while
+    # the shipped registry default is off; pin the session switch for the module.
+    arm_goal_budget()
 
 class ValveResumeFollowsTheAuditRoute(unittest.TestCase):
     def setUp(self) -> None:

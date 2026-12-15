@@ -53,6 +53,8 @@ class ProcessFact:
     argv: tuple[str, ...] | None = None
     #: A monotonic-per-boot start stamp; only ever compared with another one.
     created: int | None = None
+    #: The raw OS command line string when available (used for strict cmd /c parsing).
+    cmdline: str | None = None
 
 
 def _normalize_image(raw: str) -> str:
@@ -280,6 +282,7 @@ def _windows_fact(pid: int) -> ProcessFact | None:
     image = None
     parent = None
     argv = None
+    cmdline = None
     created = None
     try:
         handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
@@ -325,6 +328,7 @@ def _windows_fact(pid: int) -> ProcessFact | None:
                         text_ref = _WINDOWS["ustring"].from_buffer(raw)
                         if text_ref.Buffer and text_ref.Length:
                             line = ctypes.wstring_at(text_ref.Buffer, text_ref.Length // 2)
+                            cmdline = line
                             argv = tuple(split_windows_command_line(line))
     except (OSError, ValueError, OverflowError, ctypes.ArgumentError):
         pass
@@ -340,7 +344,13 @@ def _windows_fact(pid: int) -> ProcessFact | None:
     if image is None and parent is None:
         return None
     return ProcessFact(
-        pid=pid, ppid=parent, image=image, name=_basename(image), argv=argv, created=created
+        pid=pid,
+        ppid=parent,
+        image=image,
+        name=_basename(image),
+        argv=argv,
+        created=created,
+        cmdline=cmdline,
     )
 
 
@@ -787,6 +797,120 @@ def image_signer(path: str | None) -> str | None:
     return signer
 
 
+_KNOWN_HOST_IMAGES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("antigravity", ("agy.exe", "agy", "antigravity.exe", "antigravity", "antigravity ide.exe")),
+    ("claude", ("claude.exe", "claude", "claude-code", "claude-code.exe")),
+    ("zaicode", ("zaicode.exe", "zaicode", "zcode.exe", "zcode")),
+    ("opencode", ("opencode.exe", "opencode")),
+    ("codex", ("codex.exe", "codex")),
+    ("freebuff", ("freebuff.exe", "freebuff", "codebuff.exe", "codebuff")),
+    ("gemini", ("gemini.exe", "gemini")),
+)
+
+_ENV_HOST_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("freebuff", ("FREEBUFF_APP_VERSION", "FREEBUFF_HOME", "FREEBUFF_VERSION", "FREEBUFF_DESKTOP", "FREEBUFF_SESSION", "FREEBUFF_WORKSPACE", "FREEBUFF_PORT", "FREEBUFF_CWD")),
+    ("antigravity", ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CLI_ALIAS", "ANTIGRAVITY_SESSION")),
+    ("gemini", ("GEMINI_CLI", "GEMINI_SESSION_ID")),
+    ("zaicode", ("ZAICODE_HOME", "ZCODE_HOME", "ZCODE_SESSION")),
+    ("opencode", ("OPENCODE", "OPENCODE_SESSION_ID")),
+    ("claude", ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")),
+)
+
+
+def identify_actual_host(
+    env: dict | None = None,
+    *,
+    pid: int | None = None,
+    chain: Sequence[ProcessFact] | None = None,
+    signer_of=None,
+) -> dict:
+    """Identify the actual execution host from OS ancestry first, never workspace name.
+
+    Diagnostics only -- this never authenticates a broker client or grants
+    operator authority. It exists so a host like Antigravity (`agy.exe`) opened
+    on workspace `_ZAICODE` with ambient machine env vars (`ZAICODE_HOME`,
+    `SAIPEN_INGRESS_HOOK`) is diagnosed truthfully as Antigravity rather than
+    misdiagnosed as ZAICODE or FreeBuff.
+    """
+    from .host_authority_identity import retired_image
+
+    source_env = os.environ if env is None else env
+    facts = list(chain) if chain is not None else ancestry(pid if pid is not None else os.getpid(), 16)
+    os_host = None
+    os_fact = None
+    for fact in facts:
+        started_as = retired_image(fact.image, fact.pid)
+        for host_id, images in _KNOWN_HOST_IMAGES:
+            if any(
+                _matches(fact.name, fact.image, candidate)
+                or (started_as and _matches(_basename(started_as), started_as, candidate))
+                for candidate in images
+            ):
+                os_host = host_id
+                os_fact = fact
+                break
+        if os_host is not None:
+            break
+
+    signer = None
+    if os_fact is not None and os_fact.image:
+        reader = signer_of if signer_of is not None else (image_signer if chain is None else None)
+        if reader is not None:
+            with contextlib.suppress(Exception):
+                signer = reader(os_fact.image)
+
+    # Collect environment markers (advisory only; never overrides OS ancestry).
+    env_claims: list[dict] = []
+    explicit_host = str(source_env.get("SAIPEN_HOST") or source_env.get("AGENT_HOST") or "").strip().lower()
+    if explicit_host:
+        env_claims.append({"var": "SAIPEN_HOST" if source_env.get("SAIPEN_HOST") else "AGENT_HOST", "claimed_host": explicit_host})
+    for host_id, keys in _ENV_HOST_MARKERS:
+        for key in keys:
+            val = source_env.get(key)
+            if val is not None and str(val).strip():
+                env_claims.append({"var": key, "claimed_host": host_id})
+    ingress_hook = str(source_env.get("SAIPEN_INGRESS_HOOK") or "").strip()
+    if ingress_hook:
+        norm_hook = ingress_hook.replace("\\", "/").lower()
+        hook_host = None
+        if "/.zcode/" in norm_hook or "/zaicode/" in norm_hook:
+            hook_host = "zaicode"
+        elif "/.gemini/" in norm_hook or "antigravity" in norm_hook:
+            hook_host = "antigravity"
+        elif "/.claude/" in norm_hook:
+            hook_host = "claude"
+        elif "/opencode/" in norm_hook:
+            hook_host = "opencode"
+        if hook_host:
+            env_claims.append({"var": "SAIPEN_INGRESS_HOOK", "claimed_host": hook_host})
+
+    if os_host is not None:
+        actual_host = os_host
+        source = "os_ancestry"
+    elif env_claims:
+        actual_host = env_claims[0]["claimed_host"]
+        source = "env_advisory"
+    else:
+        actual_host = "unknown"
+        source = "none"
+
+    misleading = [
+        item for item in env_claims
+        if os_host is not None and item["claimed_host"] != os_host
+    ]
+    return {
+        "actual_host": actual_host,
+        "source": source,
+        "host_pid": os_fact.pid if os_fact is not None else None,
+        "host_image": os_fact.image if os_fact is not None else None,
+        "host_name": os_fact.name if os_fact is not None else None,
+        "host_signer": signer,
+        "env_claims": env_claims,
+        "misleading_env_markers": misleading,
+        "env_conflict": bool(misleading),
+    }
+
+
 __all__ = [
     "COMMAND_LINE_MAX",
     "IMAGE_MAX",
@@ -795,6 +919,7 @@ __all__ = [
     "any_live",
     "describe",
     "host_ancestor",
+    "identify_actual_host",
     "image_signer",
     "platform_supported",
     "process_fact",

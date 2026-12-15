@@ -31,6 +31,7 @@ classification.
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import sys
 import tempfile
@@ -43,9 +44,11 @@ if str(TOOLS) not in sys.path:
 
 import improve  # noqa: E402
 from test_fixture_support import CURRENT_STYLE_CONTRACT  # noqa: E402
+from test_hermetic_env import force_rmtree  # noqa: E402
 
 VALIDATOR = TOOLS / "validate.py"
 TICKET = "T-900"
+_CREATED_TMPDIRS: list[Path] = []
 
 REPORT_HEADER = (
     "agent: probe\nrole: core\nmodel_or_runtime: test\n"
@@ -68,6 +71,7 @@ def _project(
 ) -> Path:
     """A minimal real project whose only moving part is the sweep row."""
     root = Path(tempfile.mkdtemp(prefix="saipen-t1612-"))
+    _CREATED_TMPDIRS.append(root)
     saipen = root / ".saipen"
     saipen.mkdir()
     (saipen / "LOG.md").write_text(
@@ -116,7 +120,7 @@ def _project(
 
 def _validate(root: Path) -> tuple[int, str]:
     done = subprocess.run(
-        [sys.executable, str(VALIDATOR), "--project-root", str(root)],
+        [sys.executable, "-B", str(VALIDATOR), "--project-root", str(root)],
         cwd=str(root),
         capture_output=True,
         text=True,
@@ -129,6 +133,10 @@ def _validate(root: Path) -> tuple[int, str]:
 
 class AccidentalSuccessReproductionOrthogonality(unittest.TestCase):
     """Red control 5 is the reproduction gate, never a class check."""
+
+    def tearDown(self):
+        while _CREATED_TMPDIRS:
+            force_rmtree(_CREATED_TMPDIRS.pop())
 
     def test_confirmed_reproduced_ordinary_finding_with_ticket_is_valid(self):
         rc, out = _validate(_project("CONFIRMED", "y"))
@@ -208,6 +216,10 @@ class AccidentalSuccessReproductionOrthogonality(unittest.TestCase):
 class SatisfiabilityTruthTable(unittest.TestCase):
     """The legal state space, walked rather than assumed."""
 
+    def tearDown(self):
+        while _CREATED_TMPDIRS:
+            force_rmtree(_CREATED_TMPDIRS.pop())
+
     # (disposition, reproduced, ticket present, expected verdict)
     TABLE = (
         ("CONFIRMED", "y", True, True),
@@ -224,52 +236,64 @@ class SatisfiabilityTruthTable(unittest.TestCase):
 
     def test_every_class_admits_a_reproducible_state_that_authorizes_a_ticket(self):
         """For every finding class, reproduced + CONFIRMED + ticket is legal."""
-        for finding_class in sorted(improve.FINDING_CLASS):
-            if finding_class == "PROTOCOL_VIOLATION":
-                continue  # carries its own reasoning gates (red 15/16)
+        classes = [
+            fc for fc in sorted(improve.FINDING_CLASS) if fc != "PROTOCOL_VIOLATION"
+        ]
+        fixtures = [
+            (fc, _project("CONFIRMED", "y", finding_class=fc)) for fc in classes
+        ]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda pair: (pair[0], _validate(pair[1])), fixtures))
+        for finding_class, (rc, out) in results:
             with self.subTest(finding_class=finding_class):
-                rc, out = _validate(
-                    _project("CONFIRMED", "y", finding_class=finding_class)
-                )
                 self.assertEqual(rc, 0, out)
 
     def test_truth_table_verdicts(self):
+        cases = []
         for disposition, reproduced, on_board, expected_valid in self.TABLE:
             for finding_class in ("LOGIC_ERROR", "ACCIDENTAL_SUCCESS"):
-                with self.subTest(
-                    disposition=disposition,
-                    reproduced=reproduced,
-                    ticket=on_board,
+                root = _project(
+                    disposition,
+                    reproduced,
                     finding_class=finding_class,
-                ):
-                    rc, out = _validate(
-                        _project(
-                            disposition,
-                            reproduced,
-                            finding_class=finding_class,
-                            ticket_on_board=on_board,
-                        )
-                    )
-                    self.assertEqual(rc == 0, expected_valid, out)
+                    ticket_on_board=on_board,
+                )
+                cases.append(
+                    (disposition, reproduced, on_board, expected_valid, finding_class, root)
+                )
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes = list(pool.map(lambda row: _validate(row[5]), cases))
+        for (disposition, reproduced, on_board, expected_valid, finding_class, _root), (
+            rc,
+            out,
+        ) in zip(cases, outcomes):
+            with self.subTest(
+                disposition=disposition,
+                reproduced=reproduced,
+                ticket=on_board,
+                finding_class=finding_class,
+            ):
+                self.assertEqual(rc == 0, expected_valid, out)
 
     def test_validator_never_compares_a_finding_class_to_reproduction(self):
         """Anti-recurrence: no classification may re-couple class and repro."""
-        tree = ast.parse(VALIDATOR.read_text(encoding="utf-8-sig"))
+        source = VALIDATOR.read_text(encoding="utf-8-sig")
+        tree = ast.parse(source)
         classes = set(improve.FINDING_CLASS)
         offenders = []
         for node in ast.walk(tree):
             if not isinstance(node, ast.Compare):
                 continue
-            segment = ast.get_source_segment(
-                VALIDATOR.read_text(encoding="utf-8-sig"), node
-            ) or ""
             literals = {
                 n.value
                 for n in ast.walk(node)
                 if isinstance(n, ast.Constant) and n.value in classes
             }
+            if not literals:
+                continue
             names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
-            if literals and names & {"_repro", "reproduced"}:
+            if names & {"_repro", "reproduced"}:
+                segment = ast.get_source_segment(source, node) or ""
                 offenders.append(segment)
         self.assertEqual(offenders, [], "class/reproduction coupling reintroduced")
 

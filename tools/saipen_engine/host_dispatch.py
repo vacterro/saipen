@@ -30,6 +30,8 @@ import shlex
 import subprocess
 import sys
 import threading
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
@@ -39,6 +41,7 @@ from . import lock, paths
 DEFAULT_CAMPAIGN_ID = "CAMPAIGN-00000000-0000-0000-0000-000000000000"
 DISPATCH_SCHEMA_VERSION = 1
 ACCEPTANCE_SCHEMA_VERSION = 1
+MAX_DISPATCH_RESPONSE_BYTES = 1024 * 1024
 
 # Closed dispatch lifecycle states
 DISPATCH_PENDING = "PENDING"
@@ -264,6 +267,26 @@ def compute_idempotency_key(
     return hashlib.sha256(seed).hexdigest()
 
 
+def _split_command_line(cmd: str, *, is_windows: bool | None = None) -> list[str]:
+    """Split a host command line without mangling Windows backslashes (T-2200).
+
+    `shlex.split(cmd)` defaults to `posix=True`, which treats backslashes as
+    escapes and strips them from Windows executable paths. On Windows, split
+    with `posix=False` and strip matching outer quotes.
+    """
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    tokens = shlex.split(cmd, posix=not win)
+    if not win:
+        return tokens
+    cleaned: list[str] = []
+    for tok in tokens:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            cleaned.append(tok[1:-1])
+        else:
+            cleaned.append(tok)
+    return cleaned
+
+
 def resolve_project_lineage(root: Path | str) -> str:
     root = Path(root).resolve()
     lineage = paths.project_lineage_identity(root)
@@ -278,10 +301,11 @@ def resolve_project_lineage(root: Path | str) -> str:
             encoding="utf-8",
             errors="replace",
             check=False,
+            timeout=10.0,
         )
         if res.returncode == 0 and res.stdout.strip():
             return f"git-{res.stdout.strip()[:16]}"
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
     digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
     return f"lineage-local-{digest}"
@@ -1070,29 +1094,88 @@ def dispatch_next_turn(
             # 2. Host scheduler dispatch command from env
             cmd = os.environ.get("HOST_SCHEDULER_DISPATCH_CMD")
             if cmd:
+                deadline = float(
+                    payload.get("host_deadline_s", HOST_INVOCATION_DEADLINE_S)
+                )
                 try:
-                    argv = shlex.split(cmd) + [json.dumps(payload)]
-                    res = subprocess.run(
-                        argv,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        check=False,
-                    )
-                    if res.returncode == 0:
+                    base_argv = _split_command_line(cmd)
+                except ValueError as exc:
+                    _commit_transition(campaign_dir, ledger, idem_key, {
+                        "status": DISPATCH_REFUSED,
+                        "error": f"Invalid HOST_SCHEDULER_DISPATCH_CMD: {exc}",
+                        "updated_at": _utc_now(),
+                    })
+                    return {
+                        "ok": False,
+                        "dispatched": False,
+                        "status": DISPATCH_REFUSED,
+                        "error": f"Invalid HOST_SCHEDULER_DISPATCH_CMD: {exc}",
+                        "payload": payload,
+                    }
+                if base_argv:
+                    try:
+                        argv = base_argv + [json.dumps(payload)]
+                        res = subprocess.run(
+                            argv,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            check=False,
+                            timeout=deadline,
+                        )
+                    except subprocess.TimeoutExpired:
+                        _commit_transition(campaign_dir, ledger, idem_key, {
+                            "status": UNKNOWN_OUTCOME,
+                            "reason": "HOST_INVOCATION_DEADLINE_EXCEEDED",
+                            "deadline_s": deadline,
+                            "claimed_at": claim.get("claimed_at"),
+                            "updated_at": _utc_now(),
+                        })
+                        return {
+                            "ok": False,
+                            "dispatched": False,
+                            "status": DISPATCH_TIMEOUT,
+                            "outcome": UNKNOWN_OUTCOME,
+                            "deadline_s": deadline,
+                            "detail": (
+                                f"Host command exceeded {deadline:g}s; delivery outcome is "
+                                "UNCERTAIN. The operation identity is preserved and "
+                                "reconciliation is required before retry."
+                            ),
+                            "reconcile_required": True,
+                            "idempotency_key": idem_key,
+                            "payload": payload,
+                        }
+                    except OSError:
+                        res = None
+                    if res is not None:
                         out_json = None
                         try:
                             out_json = json.loads(res.stdout)
                         except Exception:
-                            pass
-                        if isinstance(out_json, dict):
+                            # Truncated or non-JSON terminal output is not an
+                            # acceptance receipt; the exit-code branch below
+                            # answers it.
+                            out_json = None
+                        refused_by_payload = isinstance(out_json, dict) and (
+                            out_json.get("ok") is False
+                            or out_json.get("status") in ("REFUSED", "REJECTED", "ERROR")
+                            or out_json.get("accepted") is False
+                        )
+                        if isinstance(out_json, dict) and not refused_by_payload:
                             is_valid, acc_status, val_err = validate_host_acceptance_receipt(payload, out_json)
+                            # T-2309: a host CLI may exit NONZERO and still
+                            # carry a legitimate successor/acceptance receipt.
+                            # The typed acceptance is the delivery contract;
+                            # the raw exit code alone is not a refusal when the
+                            # same output carries that proof.
                             if is_valid:
                                 _commit_transition(campaign_dir, ledger, idem_key, {
                                     "status": acc_status,
                                     "receipt": out_json,
                                     "accepted_at": _utc_now(),
+                                    "returncode": res.returncode,
                                 })
                                 return {
                                     "ok": True,
@@ -1100,41 +1183,56 @@ def dispatch_next_turn(
                                     "status": acc_status,
                                     "mode": "host_command",
                                     "receipt": out_json,
+                                    "returncode": res.returncode,
                                     "payload": payload,
                                 }
-                        # Exit code 0 without valid acceptance schema is ACCEPTANCE_UNVERIFIED
-                        _commit_transition(campaign_dir, ledger, idem_key, {
-                            "status": ACCEPTANCE_UNVERIFIED,
-                            "error": "Process exit 0 without valid acceptance receipt",
-                            "updated_at": _utc_now(),
-                        })
-                        return {
-                            "ok": False,
-                            "dispatched": False,
-                            "status": ACCEPTANCE_UNVERIFIED,
-                            "detail": "Host command exited 0 without valid acceptance receipt",
-                            "payload": payload,
-                        }
-                    else:
-                        _commit_transition(campaign_dir, ledger, idem_key, {
-                            "status": DISPATCH_REFUSED,
-                            "returncode": res.returncode,
-                            "error": res.stderr or res.stdout,
-                            "updated_at": _utc_now(),
-                        })
-                        return {
-                            "ok": False,
-                            "dispatched": False,
-                            "status": DISPATCH_REFUSED,
-                            "error": res.stderr or res.stdout,
-                            "payload": payload,
-                        }
-                except OSError:
-                    pass
+                        if res.returncode == 0:
+                            # Exit code 0 without valid acceptance schema is ACCEPTANCE_UNVERIFIED
+                            _commit_transition(campaign_dir, ledger, idem_key, {
+                                "status": ACCEPTANCE_UNVERIFIED,
+                                "error": "Process exit 0 without valid acceptance receipt",
+                                "updated_at": _utc_now(),
+                            })
+                            return {
+                                "ok": False,
+                                "dispatched": False,
+                                "status": ACCEPTANCE_UNVERIFIED,
+                                "detail": "Host command exited 0 without valid acceptance receipt",
+                                "payload": payload,
+                            }
+                        else:
+                            _commit_transition(campaign_dir, ledger, idem_key, {
+                                "status": DISPATCH_REFUSED,
+                                "returncode": res.returncode,
+                                "error": res.stderr or res.stdout,
+                                "updated_at": _utc_now(),
+                            })
+                            return {
+                                "ok": False,
+                                "dispatched": False,
+                                "status": DISPATCH_REFUSED,
+                                "returncode": res.returncode,
+                                "error": res.stderr or res.stdout,
+                                "payload": payload,
+                            }
 
             # 3. Host dispatch endpoint from env
             endpoint = os.environ.get("HOST_DISPATCH_ENDPOINT")
             if endpoint:
+                parsed_ep = urllib.parse.urlparse(endpoint)
+                if parsed_ep.scheme.lower() not in ("http", "https") or not parsed_ep.netloc:
+                    _commit_transition(campaign_dir, ledger, idem_key, {
+                        "status": DISPATCH_REFUSED,
+                        "error": f"Unsupported HOST_DISPATCH_ENDPOINT scheme: {parsed_ep.scheme or 'missing'}",
+                        "updated_at": _utc_now(),
+                    })
+                    return {
+                        "ok": False,
+                        "dispatched": False,
+                        "status": DISPATCH_REFUSED,
+                        "error": f"Unsupported HOST_DISPATCH_ENDPOINT scheme: {parsed_ep.scheme or 'missing'}",
+                        "payload": payload,
+                    }
                 try:
                     req = urllib.request.Request(
                         endpoint,
@@ -1146,7 +1244,9 @@ def dispatch_next_turn(
                         if 200 <= resp.status < 300:
                             body_json = None
                             try:
-                                body_json = json.loads(resp.read().decode("utf-8"))
+                                raw_body = resp.read(MAX_DISPATCH_RESPONSE_BYTES + 1)
+                                if len(raw_body) <= MAX_DISPATCH_RESPONSE_BYTES:
+                                    body_json = json.loads(raw_body.decode("utf-8"))
                             except Exception:
                                 pass
                             if isinstance(body_json, dict):

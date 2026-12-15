@@ -45,11 +45,14 @@ ENV_DUMP_STEMS = ("env", "env1", "env2", "env3", "env_a", "env_b",
 def _is_raw_env_dump(value: str) -> bool:
     parts = value.split("/")
     stem = PurePosixPath(parts[-1]).stem.lower()
-    if len(parts) > 1 and "/".join(parts[:-1]) == ".saipen/kitchen":
+    root = "/".join(parts[:-1])
+    if root == ".saipen/kitchen" or root.startswith(".saipen/kitchen/"):
         name = parts[-1].lower()
-        if name in KITCHEN_ALLOWED_NAMES:
+        if parts[-1] in KITCHEN_ALLOWED_NAMES:
             return False
-        return name.endswith(KITCHEN_DUMP_SUFFIXES)
+        return name.endswith(KITCHEN_DUMP_SUFFIXES) or (
+            stem.startswith("env") or stem in ENV_DUMP_STEMS
+        )
     if not stem.startswith("env") and stem not in ENV_DUMP_STEMS:
         return False
     if len(parts) == 1:
@@ -71,7 +74,7 @@ def distribution_record_rel(receipt_id: str) -> str:
     return (DISTRIBUTION_RECORD_DIR / f"{receipt_id}.json").as_posix()
 
 
-def is_non_exportable_path(path: str | Path) -> bool:
+def is_non_exportable_path(path: str | Path, *, project_root: str | Path | None = None) -> bool:
     """True only for the protected local-authority namespace.
 
     Paths are repository-relative.  Backslashes are normalized because Git,
@@ -82,5 +85,20 @@ def is_non_exportable_path(path: str | Path) -> bool:
         value = value[2:]
     value = value.lstrip("/")
     if value == QUARANTINE_PREFIX.rstrip("/") or value.startswith(QUARANTINE_PREFIX):
+        return True
+    from .project_hygiene import DEFAULTS, load_policy
+
+    roots = {DEFAULTS["workspace_root"]}
+    try:
+        from .state import running_home
+
+        project = Path(project_root) if project_root is not None else running_home()
+        selected = load_policy(project)
+        candidate = selected["workspace_root"]
+        if candidate and not Path(candidate).is_absolute() and ".." not in Path(candidate).parts:
+            roots.add(candidate)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    if any(value == root or value.startswith(root + "/") for root in roots):
         return True
     return _is_raw_env_dump(value)

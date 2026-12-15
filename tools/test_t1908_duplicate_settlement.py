@@ -481,9 +481,30 @@ class CompoundIngressTests(AttachSourceMixin, SupersessionFixture):
 class HandoffReconciliationTests(AttachSourceMixin, SupersessionFixture):
     """Pre-admission delta classifier and zero-delta outcome (SRC-323 §4, §5, §12, §13)."""
 
+    _verified = None
+
+    def verified_fixture(self) -> tuple[Path, str]:
+        """Share only the read-only classifier input, never a settlement.
+
+        Keep the real lifecycle, lineage, and executed proof together at
+        their original path. Check every byte before and after each reader.
+        Tests that change the board, proof or settlement build their own.
+        """
+        cls = type(self)
+        if cls._verified is None:
+            builder = cls()
+            cls.addClassCleanup(builder.doCleanups)
+            project, *_ = builder.prepare()
+            receipt = builder.attach_source(project)
+            cls._verified = project, receipt, _tree_digest(project)
+            cls.addClassCleanup(setattr, cls, "_verified", None)
+        project, receipt, digest = cls._verified
+        self.assertEqual(_tree_digest(project), digest)
+        self.addCleanup(lambda: self.assertEqual(_tree_digest(project), digest))
+        return project, receipt
+
     def test_substantially_different_text_requires_clause_by_clause_verification(self):
-        project, _successor, _evidence, _authority = self.prepare()
-        self.attach_source(project, verified_successor=True)
+        project, _ = self.verified_fixture()
         # Different phrasing of the same audit requirement
         text = (
             "Ensure the A3 Quick3 audit artifact exists in audit/ with wave3 producer identity."
@@ -495,8 +516,7 @@ class HandoffReconciliationTests(AttachSourceMixin, SupersessionFixture):
         self.assertEqual(analysis.matrix[0].equivalence_verdict, VERDICT_VERIFIED)
 
     def test_one_missing_requirement_leaves_delta_active(self):
-        project, _successor, _evidence, _authority = self.prepare()
-        self.attach_source(project, verified_successor=True)
+        project, _ = self.verified_fixture()
         handoff = (
             "Handoff:\n\n"
             "1. Deliver the canonical audit artifact with wave3 producer.\n"
@@ -511,8 +531,7 @@ class HandoffReconciliationTests(AttachSourceMixin, SupersessionFixture):
         self.assertEqual(analysis.matrix[1].equivalence_verdict, VERDICT_MISSING)
 
     def test_failing_current_regression_requires_repair(self):
-        project, _successor, _evidence, _authority = self.prepare()
-        self.attach_source(project, verified_successor=True)
+        project, _ = self.verified_fixture()
         text = "Deliver the canonical audit artifact with wave3 producer."
         with mock.patch(
             "saipen_engine.debt.current_tree_reverify",
@@ -537,16 +556,14 @@ class HandoffReconciliationTests(AttachSourceMixin, SupersessionFixture):
         self.assertEqual(analysis.matrix[0].equivalence_verdict, VERDICT_UNVERIFIED)
 
     def test_stronger_acceptance_criteria_remains_actionable(self):
-        project, _successor, _evidence, _authority = self.prepare()
-        self.attach_source(project, verified_successor=True)
+        project, _ = self.verified_fixture()
         text = "Deliver the canonical audit artifact with wave3 producer."
         analysis = analyze_handoff_delta(project, text, stronger_acceptance=True)
         self.assertEqual(analysis.matrix[0].equivalence_verdict, VERDICT_CHANGED_CONTRACT)
         self.assertEqual(analysis.implementation_delta, 1)
 
     def test_different_project_lineage_refuses_equivalence(self):
-        project, _successor, _evidence, _authority = self.prepare()
-        self.attach_source(project, verified_successor=True)
+        project, _ = self.verified_fixture()
         text = "Deliver the canonical audit artifact with wave3 producer."
         analysis = analyze_handoff_delta(
             project, text, candidate_lineage="foreign-lineage-12345678"
@@ -555,8 +572,7 @@ class HandoffReconciliationTests(AttachSourceMixin, SupersessionFixture):
         self.assertEqual(analysis.matrix[0].equivalence_verdict, VERDICT_MISSING)
 
     def test_operator_repeat_request_stays_actionable(self):
-        project, _successor, _evidence, _authority = self.prepare()
-        self.attach_source(project, verified_successor=True)
+        project, _ = self.verified_fixture()
         text = "Deliver the canonical audit artifact with wave3 producer."
         analysis = analyze_handoff_delta(project, text, operator_repeat=True)
         self.assertEqual(analysis.status, NEW_IMPLEMENTATION_REQUIRED)
@@ -580,8 +596,7 @@ class HandoffReconciliationTests(AttachSourceMixin, SupersessionFixture):
         self.assertEqual(analysis.matrix[0].equivalence_verdict, VERDICT_UNVERIFIED)
 
     def test_unauthorized_external_publication_retains_gate(self):
-        project, _successor, _evidence, _authority = self.prepare()
-        self.attach_source(project, verified_successor=True)
+        project, _ = self.verified_fixture()
         text = "Publish the canonical audit artifact to external public registry."
         analysis = analyze_handoff_delta(project, text, requires_publication=True)
         self.assertEqual(analysis.status, INDEPENDENT_OPERATOR_GATE)
@@ -601,8 +616,7 @@ class HandoffReconciliationTests(AttachSourceMixin, SupersessionFixture):
         self.assertEqual(settled["code"], "CANONICAL_SETTLEMENT_REFUSED")
 
     def test_compact_diagnostic_reporting_contract(self):
-        project, _successor, _evidence, _authority = self.prepare()
-        receipt = self.attach_source(project, verified_successor=True)
+        project, receipt = self.verified_fixture()
         text = "Deliver the canonical audit artifact with wave3 producer."
         analysis = analyze_handoff_delta(project, text, source_receipt=receipt)
         report = analysis.format_compact_report()

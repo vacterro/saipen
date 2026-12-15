@@ -195,6 +195,9 @@ def classify_invocation(verb: str | None, rest: Sequence[str] = ()) -> str:
         # report writes nothing, so judging it EXECUTION would demand fleet
         # preparation and a write capability for a refusal message.
         return DIAGNOSTIC
+    raw_head = (
+        words[0] if verb == _MODIFIER and words and words[0] != _MODIFIER else (verb or "continue")
+    )
     name, words = _resolve_verb(verb or "continue", words)
     entry = _VERBS.get(name)
     if entry is None:
@@ -202,6 +205,8 @@ def classify_invocation(verb: str | None, rest: Sequence[str] = ()) -> str:
     if isinstance(entry, str):
         return entry
     default = str(entry.get("default") or UNKNOWN_CLASS)
+    if name == "goal" and raw_head != "goal":
+        return default
     sub = words[0] if words and not words[0].startswith("-") else None
     sub_entry = (entry.get("subcommands") or {}).get(sub) if sub else None
     if sub_entry is None:

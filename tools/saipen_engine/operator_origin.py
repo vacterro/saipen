@@ -41,8 +41,12 @@ ACTIONS = frozenset(
 )
 
 
-def refused(detail):
-    return {"ok": False, "code": UNAVAILABLE, "detail": detail}
+def refused(detail, **extra):
+    out = {"ok": False, "code": UNAVAILABLE, "detail": detail}
+    for key, value in extra.items():
+        if value is not None:
+            out[key] = value
+    return out
 
 
 def _birth(fact):
@@ -187,6 +191,7 @@ class OperatorOrigins:
                     current,
                     read_history_snapshot(scope["root"]).events,
                     {},
+                    until=authorization.get("authority_until"),
                 )
                 if authorization != binding_now:
                     return refused("native authorization names a different existing goal")
@@ -376,29 +381,86 @@ class OperatorOrigins:
             or current["budget"] == proof["budget"]
         )
 
+    def _live_kid(self) -> str | None:
+        auth = getattr(self.ledger, "authority", None)
+        kid = getattr(auth, "instance", None) or getattr(self.ledger, "instance", None)
+        return str(kid) if isinstance(kid, str) and kid else None
+
+    def _diagnose_record_failure(self, proof) -> dict:
+        """Name the exact predicate that failed verification without weakening it (T-2328)."""
+        live_kid = self._live_kid()
+        if not isinstance(proof, dict) or proof.get("kind") != KIND:
+            return {"failed_predicate": "malformed_proof", "live_kid": live_kid}
+        prov = proof.get("provenance") if isinstance(proof.get("provenance"), dict) else {}
+        carrier_kid = prov.get("kid") if isinstance(prov.get("kid"), str) else None
+        expires = proof.get("expires")
+        expired = isinstance(expires, (int, float)) and not isinstance(expires, bool) and self.clock() > expires
+        nonce = proof.get("nonce")
+        if carrier_kid and live_kid and carrier_kid != live_kid:
+            return {
+                "failed_predicate": "key_generation_mismatch",
+                "carrier_kid": carrier_kid,
+                "live_kid": live_kid,
+                "expired": expired,
+            }
+        if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
+            return {"failed_predicate": "malformed_proof", "carrier_kid": carrier_kid, "live_kid": live_kid, "expired": expired}
+        known = self.records.get(nonce)
+        if known is not None:
+            if known.get("revoked"):
+                return {"failed_predicate": "revoked", "carrier_kid": carrier_kid, "live_kid": live_kid, "expired": expired}
+            if known.get("proof") != proof or not self.ledger.verify(proof)[0]:
+                return {"failed_predicate": "mac_invalid", "carrier_kid": carrier_kid, "live_kid": live_kid, "expired": expired}
+        if not self.ledger.verify(proof)[0]:
+            return {"failed_predicate": "mac_invalid", "carrier_kid": carrier_kid, "live_kid": live_kid, "expired": expired}
+        return {
+            "failed_predicate": "expired" if expired else "record_unknown",
+            "carrier_kid": carrier_kid,
+            "live_kid": live_kid,
+            "expired": expired,
+        }
+
     def verify(self, payload, peer):
         proof, root = payload.get("proof"), payload.get("project")
         with self.lock:
             known = self._record(proof)
-            if not known or not self._worker(peer, proof["nonce"]):
-                return refused("operator origin or delivering OS worker is unverified")
+            if not known:
+                diag = self._diagnose_record_failure(proof)
+                return refused("operator origin or delivering OS worker is unverified", **diag)
+            if not self._worker(peer, proof["nonce"]):
+                prov = proof.get("provenance") if isinstance(proof.get("provenance"), dict) else {}
+                return refused(
+                    "operator origin or delivering OS worker is unverified",
+                    failed_predicate="worker_ancestry_mismatch",
+                    carrier_kid=prov.get("kid"),
+                    live_kid=self._live_kid(),
+                    expired=bool(isinstance(proof.get("expires"), (int, float)) and self.clock() > proof["expires"]),
+                )
             if known.get("campaign_grant") is not None:
-                return refused("operator delivery is reserved for its original campaign")
+                return refused("operator delivery is reserved for its original campaign", failed_predicate="reserved_campaign")
             if (
                 known["goal_grant"] is not None
                 and payload.get("receipt") is not None
                 and proof["action"] != "authorize-goal"
             ):
-                return refused("operator delivery is reserved for its original goal operation")
+                return refused("operator delivery is reserved for its original goal operation", failed_predicate="reserved_goal")
             try:
                 root = Path(root).resolve()
-                if (
-                    project_identity(root) != proof["project"]
-                    or project_lineage_identity(root) != proof["lineage"]
-                    or payload.get("request_digest") != proof["request_digest"]
-                    or payload.get("session") not in (None, proof["session"])
-                ):
-                    return refused("operator origin belongs to another project, session or content")
+                if project_identity(root) != proof["project"] or project_lineage_identity(root) != proof["lineage"]:
+                    return refused(
+                        "operator origin belongs to another project, session or content",
+                        failed_predicate="project_mismatch",
+                    )
+                if payload.get("request_digest") != proof["request_digest"]:
+                    return refused(
+                        "operator origin belongs to another project, session or content",
+                        failed_predicate="content_mismatch",
+                    )
+                if payload.get("session") not in (None, proof["session"]):
+                    return refused(
+                        "operator origin belongs to another project, session or content",
+                        failed_predicate="session_mismatch",
+                    )
                 # A Source reference preserves the event identity, never an
                 # exemption from expiry, task/goal scope or a spent cc budget.
                 bound_retirement = (
@@ -406,27 +468,40 @@ class OperatorOrigins:
                     and known["receipt"] is not None
                     and payload.get("receipt") == known["receipt"]
                 )
-                if self.clock() > proof["expires"] or not self._scope_matches(
+                if self.clock() > proof["expires"]:
+                    prov = proof.get("provenance") if isinstance(proof.get("provenance"), dict) else {}
+                    return refused(
+                        "native event expired or changed task/action scope",
+                        failed_predicate="expired",
+                        carrier_kid=prov.get("kid"),
+                        live_kid=self._live_kid(),
+                        expired=True,
+                    )
+                if not self._scope_matches(
                     root,
                     proof,
                     bound_retirement=bound_retirement,
                 ):
-                    return refused("native event expired or changed task/action scope")
+                    return refused(
+                        "native event expired or changed task/action scope",
+                        failed_predicate="scope_mismatch",
+                        expired=False,
+                    )
                 receipt = payload.get("receipt")
                 if receipt is not None:
                     if payload.get("existing_only") and known["receipt"] != receipt:
-                        return refused("the original Source has not already bound this event")
+                        return refused("the original Source has not already bound this event", failed_predicate="source_unbound")
                     if known["receipt"] not in (None, receipt) or not self._source(
                         root, receipt, proof
                     ):
-                        return refused("operator event is not bound to this exact canonical Source")
+                        return refused("operator event is not bound to this exact canonical Source", failed_predicate="source_mismatch")
                     if known["receipt"] is None:
                         known["receipt"] = receipt
                 else:
                     if known["receipt"] is not None:
-                        return refused("operator delivery is bound; use its original Source")
+                        return refused("operator delivery is bound; use its original Source", failed_predicate="already_bound")
             except (OSError, ValueError, TypeError, KeyError):
-                return refused("operator origin scope or canonical Source is unreadable")
+                return refused("operator origin scope or canonical Source is unreadable", failed_predicate="scope_unreadable")
             return {
                 "ok": True,
                 "code": None,
@@ -491,7 +566,7 @@ class OperatorOrigins:
         delivery that can be spent again. The live owner retains this binding;
         a journal, matching file or signed proof copied elsewhere cannot mint it.
         """
-        from .goal_authority import FIELDS, grant_fields
+        from .goal_authority import FIELDS, GRANT_SCOPES, grant_fields
 
         proof = payload.get("proof")
         with self.lock:
@@ -514,10 +589,21 @@ class OperatorOrigins:
                 grant = payload.get("grant")
                 source = grant.get("authority_source") if isinstance(grant, dict) else None
                 prefix = "goal-entry-" if proof["action"] == "goal" else "goal-authorize-"
+                expected_until = (
+                    known["authorization"].get("authority_until")
+                    if proof["action"] == "authorize-goal"
+                    and isinstance(known.get("authorization"), dict)
+                    else "goal_complete"
+                )
                 if (
                     not isinstance(source, str)
                     or not re.fullmatch(r"E-[1-9]\d*", source)
-                    or grant != {**grant_fields(source), "goal_ingress": known["goal_target"]}
+                    or expected_until not in GRANT_SCOPES
+                    or grant
+                    != {
+                        **grant_fields(source, until=expected_until),
+                        "goal_ingress": known["goal_target"],
+                    }
                     or payload.get("operation") != prefix + proof["nonce"]
                     or not isinstance(payload.get("semantic_hash"), str)
                     or not re.fullmatch(r"[0-9a-f]{16}", payload["semantic_hash"])

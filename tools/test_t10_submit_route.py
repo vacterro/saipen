@@ -36,6 +36,10 @@ CYCLE = "imp-_zaicoder-20261118-1"
 SEAT = "codex-01"
 REPORT = "saipen_improve_SAIPEN.md"
 PROJECT = "_zaicoder"
+#: T-196: the manifest identity starts with `_`, which resolve_report_path
+#: refuses, so the advertised route names the path-safe token derived from the
+#: roster report basename (saipen_improve_SAIPEN.md -> SAIPEN).
+ROUTE_PROJECT = "SAIPEN"
 
 MANIFEST = """# IMPROVE CYCLE ROSTER
 
@@ -64,23 +68,24 @@ context_available: partial
 report_status: draft
 """
 
-_EXPECTED_PREFIX = f"saipen improve submit {CYCLE} {SEAT} {PROJECT} "
+_EXPECTED_PREFIX = f"saipen improve submit {CYCLE} {SEAT} {ROUTE_PROJECT} "
 
 
-def _cycle(root: Path, *, status: str = "active", report: str = DRAFT_REPORT) -> Path:
+def _cycle(root: Path, *, status: str = "active", report: str = DRAFT_REPORT,
+           report_name: str = REPORT) -> Path:
     manifest = root / ".saipen" / "improve" / CYCLE / "MANIFEST.md"
     manifest.parent.mkdir(parents=True, exist_ok=True)
     created = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     manifest.write_text(
         MANIFEST.format(
             cycle=CYCLE, created=created, project=PROJECT, status=status,
-            seat=SEAT, report=REPORT,
+            seat=SEAT, report=report_name,
         ),
         encoding="utf-8",
     )
     seat_dir = manifest.parent / SEAT
     seat_dir.mkdir(parents=True, exist_ok=True)
-    (seat_dir / REPORT).write_text(report.format(seat=SEAT, project=PROJECT), encoding="utf-8")
+    (seat_dir / report_name).write_text(report.format(seat=SEAT, project=PROJECT), encoding="utf-8")
     return root
 
 
@@ -121,6 +126,36 @@ class SubmitRoute(_NeedsRouter):
             assert live is not None
             self.assertFalse(live["draft"])
             self.assertEqual(live["submit_route"], "")
+
+    def test_non_path_safe_identity_still_advertises_a_path_safe_token(self) -> None:
+        # T-196: `_zaicoder` / `_ffs` fail the shared safeid grammar inside
+        # resolve_report_path before the roster is read, so the printed route
+        # must not spell the manifest identity.
+        with tempfile.TemporaryDirectory() as tmp:
+            live = cycle_liveness(_cycle(Path(tmp)), CYCLE)
+            assert live is not None
+            token = live["submit_route"].split()[5]
+            self.assertEqual(token, ROUTE_PROJECT)
+            self.assertRegex(token, r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+            self.assertNotEqual(token, PROJECT)
+            # The token the route advertises is the one the consumer accepts.
+            with tempfile.TemporaryDirectory() as live_tmp:
+                project_root = Path(live_tmp)
+                live2 = cycle_liveness(_cycle(project_root), CYCLE)
+                assert live2 is not None
+                from improve import resolve_report_path
+                self.assertEqual(
+                    resolve_report_path(project_root, CYCLE, SEAT, token).name,
+                    REPORT,
+                )
+
+    def test_roster_basename_owns_the_route_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            live = cycle_liveness(
+                _cycle(Path(tmp), report_name="saipen_improve_probe.md"), CYCLE
+            )
+            assert live is not None
+            self.assertEqual(live["submit_route"].split()[5], "probe")
 
 
 class _EndToEnd(unittest.TestCase):
@@ -172,6 +207,7 @@ class _EndToEnd(unittest.TestCase):
             assert live is not None
             route = live["submit_route"]
             self.assertTrue(route.endswith("<findings.json>"), route)
+            self.assertEqual(route.split()[5], "PROBE", route)
 
             payload = root / "findings.json"
             payload.write_text(

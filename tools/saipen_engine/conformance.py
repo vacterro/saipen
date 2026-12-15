@@ -34,6 +34,7 @@ import os
 import re
 import stat
 import tempfile
+import threading
 
 import uuid
 from dataclasses import dataclass
@@ -198,6 +199,11 @@ STALE_REASON_CHECKPOINT_HASHES_STALE = "checkpoint-hashes-stale"
 STALE_REASON_REMEDIATION_EVIDENCE_ADVANCED = "remediation-evidence-advanced"
 STALE_REASON_FUTURE_TIMESTAMP = "future-timestamp-fabricated"
 STALE_REASON_SOURCE_IDENTITY_UNAVAILABLE = "source-identity-unavailable"
+#: HUNT-066 F1: the identity was computable but its measurement failed on a
+#: host resource or a concurrent write (out of memory, a git child that could
+#: not start, a file that changed mid-read). The tree is not defective, so the
+#: canonical re-run is the cure; it still mints no PASS until identity returns.
+STALE_REASON_SOURCE_IDENTITY_TRANSIENT = "source-identity-transient"
 
 #: The reasons the canonical validator re-run can genuinely settle: the
 #: receipt is a stale VIEW of the current tree, not an untrustworthy one.
@@ -207,6 +213,7 @@ STALE_REASONS_RECOVERABLE = frozenset(
         STALE_REASON_AGED_BEYOND_WINDOW,
         STALE_REASON_CHECKPOINT_HASHES_STALE,
         STALE_REASON_REMEDIATION_EVIDENCE_ADVANCED,
+        STALE_REASON_SOURCE_IDENTITY_TRANSIENT,
     }
 )
 
@@ -384,13 +391,96 @@ def _hash_file(path: Path) -> str:
         return ""
 
 
-def _source_identity(project_root: Path):
-    try:
-        from freshness import compute_source_identity
+#: Last identity failure per resolved root: (transient, message). Written only
+#: by `_source_identity`, read only by `conformance_status`. Guarded by a lock
+#: and bounded so long-lived daemons never leak unbounded per-root state; each
+#: `conformance_status` call also reads its own thread-local call outcome first
+#: so concurrent callers on the same root never clobber one another.
+_IDENTITY_LOCK = threading.Lock()
+_IDENTITY_FAILURES_MAX = 256
+_IDENTITY_FAILURES: dict[str, tuple[bool, str]] = {}
+_IDENTITY_THREAD_LOCAL = threading.local()
+_IDENTITY_ATTEMPTS = 3
+_IDENTITY_BACKOFF_S = (0.5, 1.0)
+#: Windows errors and exit statuses of a host out of memory, handles, or
+#: transient sharing violation (32 = ERROR_SHARING_VIOLATION, never 5/EACCES).
+_TRANSIENT_WINERRORS = frozenset({8, 14, 32, 1450, 1455})
+_TRANSIENT_EXIT_MARKERS = ("exit 3221225773", "exit 3221225794", "exit -1073741523",
+                           "exit -1073741502")
+_TRANSIENT_TEXT_MARKERS = ("changed while", "raced while", "changed type while",
+                           "out of memory", "cannot allocate memory",
+                           "resource temporarily unavailable", "cannot fork",
+                           "paging file is too small", "insufficient system resources")
 
-        return compute_source_identity(Path(project_root))
-    except Exception:
-        return None
+
+def _identity_key(project_root) -> str:
+    try:
+        return os.fspath(Path(project_root).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return os.fspath(project_root)
+
+
+def identity_failure_transient(exc: BaseException | None) -> bool:
+    """Whether an identity failure is a host/race condition a re-run can cure.
+
+    Closed list, fail closed: a missing git binary, a corrupt repository or a
+    declared-but-absent nested repository stays permanent.
+    """
+    import errno
+    import subprocess
+
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, (MemoryError, subprocess.TimeoutExpired, TimeoutError,
+                            BlockingIOError)):
+            return True
+        if isinstance(exc, OSError) and (
+            getattr(exc, "winerror", None) in _TRANSIENT_WINERRORS
+            or exc.errno in (errno.ENOMEM, errno.EAGAIN, errno.EMFILE, errno.ENFILE, errno.EBUSY)
+        ):
+            return True
+        text = str(exc).lower()
+        if any(m in text for m in _TRANSIENT_EXIT_MARKERS + _TRANSIENT_TEXT_MARKERS):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def _record_identity_failure(key: str, transient: bool, message: str) -> None:
+    _IDENTITY_THREAD_LOCAL.last_failure = (key, transient, message)
+    with _IDENTITY_LOCK:
+        _IDENTITY_FAILURES.pop(key, None)
+        _IDENTITY_FAILURES[key] = (transient, message)
+        while len(_IDENTITY_FAILURES) > _IDENTITY_FAILURES_MAX:
+            _IDENTITY_FAILURES.pop(next(iter(_IDENTITY_FAILURES)), None)
+
+
+def _clear_identity_failure(key: str) -> None:
+    _IDENTITY_THREAD_LOCAL.last_failure = (key, None, None)
+    with _IDENTITY_LOCK:
+        _IDENTITY_FAILURES.pop(key, None)
+
+
+def _source_identity(project_root: Path):
+    import time
+
+    key = _identity_key(project_root)
+    for attempt in range(_IDENTITY_ATTEMPTS):
+        try:
+            from freshness import compute_source_identity
+
+            identity = compute_source_identity(Path(project_root))
+        except Exception as exc:
+            transient = identity_failure_transient(exc)
+            _record_identity_failure(key, transient, f"{type(exc).__name__}: {exc}"[:500])
+            if not transient or attempt + 1 >= _IDENTITY_ATTEMPTS:
+                return None
+            time.sleep(_IDENTITY_BACKOFF_S[min(attempt, len(_IDENTITY_BACKOFF_S) - 1)])
+        else:
+            _clear_identity_failure(key)
+            return identity
+    return None
 
 
 def _project_identity(project_root: Path) -> str:
@@ -1514,6 +1604,7 @@ def conformance_status(
     forbids closure and must be surfaced truthfully by `saipen status` and any
     viewer."""
     ref = now or datetime.datetime.now(datetime.timezone.utc)
+    _IDENTITY_THREAD_LOCAL.last_failure = None
     info = validator_version_info(project_root, gate=gate, source_identity=source_identity)
     root = Path(project_root)
     try:
@@ -1571,6 +1662,29 @@ def conformance_status(
     # matching identity. Empty==empty must NOT bind as current -- the receipt
     # cannot be proven bound to THIS project/tree when neither side has a value.
     if not current_head or not current_fp:
+        failure = None
+        if source_identity is None:
+            key = _identity_key(root)
+            local = getattr(_IDENTITY_THREAD_LOCAL, "last_failure", None)
+            if local is not None and local[0] == key:
+                failure = (local[1], local[2]) if local[1] is not None else None
+            else:
+                with _IDENTITY_LOCK:
+                    failure = _IDENTITY_FAILURES.get(key)
+        if failure is not None and failure[0]:
+            # HUNT-066 F1: the measurement failed, not the input. Still no
+            # binding (CORE-002), but the canonical re-run is the cure.
+            return {
+                "status": STATUS_STALE_FAIL,
+                "gate": gate,
+                "stale_reason": STALE_REASON_SOURCE_IDENTITY_TRANSIENT,
+                "reason": (
+                    "current source identity could not be measured (transient: "
+                    f"{failure[1]}) -- re-run the canonical validator"
+                ),
+                "receipt": receipt,
+                "validator": info.as_dict(),
+            }
         # Retry-proof: the validator would read the same uncomputable input
         # again. The fingerprint names the condition, the detail names the
         # repair, and `retry_blocked` tells every consumer not to recommend the
@@ -1583,6 +1697,7 @@ def conformance_status(
                 "current source identity is unavailable (empty source_head/"
                 "source_tree_fingerprint) -- the receipt cannot be proven bound "
                 "to the current tree"
+                + (f"; cause: {failure[1]}" if failure is not None else "")
             ),
             "retry_blocked": True,
             "retry_fingerprint": blocking_fingerprint(
@@ -1818,6 +1933,8 @@ def _repair_actions(project_root, findings: list[dict]) -> list[dict]:
             "operator_action_due": bool(ownership.get("operator_action_due")),
             "owner": None,
             "linkage": None,
+            "owner_claimable": None,
+            "owner_blocker": None,
             "route_code": None,
             "command": None,
         }
@@ -1835,11 +1952,23 @@ def _repair_actions(project_root, findings: list[dict]) -> list[dict]:
         elif tickets is None:
             item["route_code"] = "BOARD_UNREADABLE"
         elif ownership.get("owner_class") == "UNKNOWN":
-            # Unknown ownership is diagnostic debt, not operator authority. Make
-            # it Work so CURRENT_FAIL cannot dead-end, but never label it as an
-            # established engine owner.
+            # T-2222: an unclassified rule is not evidence that the subject is
+            # unowned. Ask the one resolver first -- a live owner is a claim --
+            # and only a genuinely unowned unclassified finding stays
+            # diagnostic. Minting Work from text whose identity was never
+            # established is how the SRC-014 duplicate proposal was produced.
             item["route_code"] = "OWNER_UNKNOWN"
-            item["command"] = _ticket_command(finding)
+            try:
+                resolved = finding_route.resolve(Path(project_root), finding, tickets)
+            except Exception:
+                resolved = {"code": "UNRESOLVED"}
+            if resolved.get("code") == "ROUTED_TO_OWNER":
+                item["route_code"] = "ROUTED_TO_OWNER"
+                item["owner"] = resolved.get("owner")
+                item["linkage"] = resolved.get("linkage")
+                item["owner_claimable"] = resolved.get("owner_claimable")
+                item["owner_blocker"] = resolved.get("owner_blocker")
+                item["command"] = finding_route.route_command(resolved)
         elif ownership.get("owner_class") != "ENGINE_INTERNAL":
             item["route_code"] = "OWNER_UNKNOWN"
         else:
@@ -1850,6 +1979,8 @@ def _repair_actions(project_root, findings: list[dict]) -> list[dict]:
             item["route_code"] = resolved.get("code")
             item["owner"] = resolved.get("owner")
             item["linkage"] = resolved.get("linkage")
+            item["owner_claimable"] = resolved.get("owner_claimable")
+            item["owner_blocker"] = resolved.get("owner_blocker")
             command = finding_route.route_command(resolved)
             if command:
                 item["command"] = command
@@ -2004,6 +2135,111 @@ def conformance_decision(
             )
             if diagnostic["actions"]:
                 primary = diagnostic["actions"][0].get("command")
+    historical_authority_debt_only = False
+    narrow_blocker: dict | None = None
+    if blocking_for_debt := (
+        (receipt or {}).get("blocking_findings")
+        if isinstance(diagnostic, dict) and repair_status == "ENGINEERING_REQUIRED"
+        else None
+    ):
+        if isinstance(blocking_for_debt, dict) and blocking_for_debt.get("status") == "complete":
+            _probs = [p for p in (blocking_for_debt.get("problems") or []) if isinstance(p, dict)]
+            _acts = [a for a in (diagnostic.get("actions") or []) if isinstance(a, dict)]
+            _act_by_key = {a.get("finding_key"): a for a in _acts if a.get("finding_key")}
+
+            def _is_sealed_operator_debt(_p: dict) -> bool:
+                if _p.get("rule_id") != "log_provenance_marker" or _p.get("subject_kind") != "event":
+                    return False
+                _sref = str(_p.get("subject_ref") or "").replace("\\", "/")
+                if not _sref.startswith(".saipen/logs/LOG-"):
+                    return False
+                _a = _act_by_key.get(_p.get("finding_key"))
+                if not isinstance(_a, dict):
+                    return False
+                if _a.get("route_code") != "ROUTED_TO_OWNER" or not _a.get("owner") or _a.get("owner_claimable") is not False:
+                    return False
+                _blk = str(_a.get("owner_blocker") or "").strip().upper()
+                return _blk.startswith(("OPERATOR_REQUIRED", "WAIT_USER_DECISION", "BLOCKED_EXTERNAL"))
+
+            def _is_sealed_unregistered_debt(_p: dict) -> bool:
+                # T-1018: sealed-segment provenance debt whose validated
+                # accepted-debt scope exists (AD records bind the exact set)
+                # but whose authority is not yet KNOWN, owned by an
+                # operator-blocked ticket that names the rule. This is the
+                # pre-registration twin of _is_sealed_operator_debt: the
+                # debt is equally historical and equally unrepairable
+                # without an operator Decision B grant, so it must narrow
+                # identically instead of collapsing the whole conformance
+                # verdict into a terminal ENGINEERING_REQUIRED. Fail-closed:
+                # requires a validated record covering the subject event.
+                if _p.get("rule_id") != "log_provenance_marker" or _p.get("subject_kind") != "event":
+                    return False
+                _sref = str(_p.get("subject_ref") or "").replace("\\", "/")
+                if not _sref.startswith(".saipen/logs/LOG-"):
+                    return False
+                try:
+                    from . import finding_route as _fr
+
+                    _scopes, _unreadable = _fr._accepted_debt_scopes(
+                        Path(project_root), str(_p.get("subject_id") or "")
+                    )
+                except Exception:
+                    return False
+                if not _scopes:
+                    return False
+                _a = _act_by_key.get(_p.get("finding_key"))
+                if not isinstance(_a, dict) or _a.get("route_code") != "ROUTED_TO_OWNER":
+                    return False
+                _owner = _a.get("owner")
+                try:
+                    from .board import parse_board
+
+                    _tickets = parse_board(
+                        (Path(project_root) / ".saipen" / "BOARD.md").read_text(
+                            encoding="utf-8-sig", errors="ignore"
+                        )
+                    ).get("tickets") or {}
+                except Exception:
+                    return False
+                _row = _tickets.get(str(_owner or "")) or {}
+                if _row.get("section") != "## BLOCKED":
+                    return False
+                _blk = str((_row.get("fields") or {}).get("blocker") or "").strip().upper()
+                return _blk.startswith(("OPERATOR_REQUIRED", "WAIT_USER_DECISION", "BLOCKED_EXTERNAL"))
+
+            if _probs and all(
+                _is_sealed_operator_debt(p) or _is_sealed_unregistered_debt(p)
+                for p in _probs
+            ):
+                historical_authority_debt_only = True
+                repair_status = "OPERATOR_DEBT_BLOCKED"
+                _owners = sorted({str(_act_by_key[p.get("finding_key")]["owner"]) for p in _probs})
+                narrow_blocker = {
+                    "class": "HISTORICAL_AUTHORITY_DEBT",
+                    "scope": "ticket",
+                    "blocks_unrelated_work": False,
+                    "owners": _owners,
+                    "findings": [
+                        {
+                            "finding_key": p.get("finding_key"),
+                            "rule_id": p.get("rule_id"),
+                            "subject_id": p.get("subject_id"),
+                            "subject_ref": p.get("subject_ref"),
+                            "owner": _act_by_key[p.get("finding_key")]["owner"],
+                            "owner_blocker": _act_by_key[p.get("finding_key")]["owner_blocker"],
+                        }
+                        for p in _probs
+                    ],
+                }
+                diagnostic["kind"] = "HISTORICAL_AUTHORITY_DEBT"
+                diagnostic["blocks_unrelated_work"] = False
+                diagnostic["narrow_blocker"] = narrow_blocker
+                diagnostic["detail"] = (
+                    "CURRENT_FAIL is limited to sealed historical log provenance debt "
+                    f"owned by operator-blocked Work ({', '.join(_owners)}); unrelated "
+                    "engineering work is not blocked and no Decision B authority is fabricated."
+                )
+
     return {
         "status": kind,
         "gate": status.get("gate", gate),
@@ -2026,6 +2262,8 @@ def conformance_decision(
         else [],
         "primary_action": primary if repair_status == "ENGINEERING_REQUIRED" else None,
         "repair_status": repair_status,
+        "historical_authority_debt_only": historical_authority_debt_only,
+        "narrow_blocker": narrow_blocker,
         # The retry-proof condition, when there is one: `retry_blocked` false and
         # both detail fields empty for every recoverable status, so a consumer
         # that ignores them keeps the previous behaviour exactly.

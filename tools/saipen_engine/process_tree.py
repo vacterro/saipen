@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -132,6 +133,14 @@ class ProcessTree:
         self._guard_dir = None
         self._guard_info = None
         self._closed = False
+        # T-2243: the observation is not the outcome. `pids()` records what was
+        # alive at close time; `survivors` is what close() could still observe
+        # ALIVE AFTER terminate + wait, checked by pid AND creation time so a
+        # reused pid cannot be mistaken for a leaked child.
+        self._observed: dict[int, float | None] = {}
+        self.survivors: list[int] = []
+        self.cleanup_measured = False
+        self.cleanup_clean = False
 
     def start(self, *args, **kwargs):
         on_started = kwargs.pop("on_started", None)
@@ -203,6 +212,18 @@ class ProcessTree:
         return self.process
 
     def pids(self):
+        observed = self._pids()
+        self._remember(observed)
+        return observed
+
+    def _remember(self, pids) -> None:
+        from .inflight import _process_created
+
+        for pid in pids:
+            if pid not in self._observed:
+                self._observed[pid] = _process_created(int(pid))
+
+    def _pids(self):
         if self.job:
             return self.job.pids()
         if self.process is None:
@@ -248,18 +269,62 @@ class ProcessTree:
             return
         self._closed = True
         if self.job:
-            self.job.close()
+            # Explicit kill first so the observation below is a post-cleanup
+            # fact; closing the handle (KILL_ON_JOB_CLOSE) remains the final
+            # authority over anything the kill signal raced.
+            with contextlib.suppress(OSError):
+                self.job.terminate()
         else:
             self.terminate()
+        if self.process is not None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.process.wait(timeout=10)
+        if self.job:
+            self.job.close()
         if self._guard_pipe is not None:
             os.close(self._guard_pipe)
             self._guard_pipe = None
         if self._guard_dir is not None:
             self._guard_dir.cleanup()
             self._guard_dir = None
-        if self.process is not None:
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                self.process.wait(timeout=10)
+        # T-2243: the truthful post-cleanup answer. A pid observed at close is
+        # only a SURVIVOR when it is still alive now AND is the same process
+        # (creation time). TerminateJobObject is asynchronous, so drain briefly
+        # before measuring: a just-killed child is not a leak.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and self._survivors():
+            time.sleep(0.05)
+        self.survivors = self._survivors()
+        # `verified` means the measurement COMPLETED; `clean` means it found
+        # nothing. Keeping them separate stops "measured" from implying "zero".
+        self.cleanup_measured = True
+        self.cleanup_clean = not self.survivors
+
+    @staticmethod
+    def _is_zombie(pid: int) -> bool:
+        try:
+            fields = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+            return bool(fields) and fields[0] == "Z"
+        except (OSError, ValueError, IndexError):
+            return False
+
+    def _survivors(self) -> list[int]:
+        from .core_unit import pid_alive
+
+        found = []
+        for pid, created in self._observed.items():
+            if not pid_alive(pid):
+                continue
+            if os.name != "nt" and self._is_zombie(pid):
+                continue
+            if created is not None:
+                from .inflight import _process_created
+
+                observed = _process_created(pid)
+                if observed is None or abs(observed - created) > 2:
+                    continue
+            found.append(pid)
+        return sorted(found)
 
     def __enter__(self):
         return self

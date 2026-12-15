@@ -18,6 +18,7 @@ import audit_floor
 import audit_parity
 from saipen_engine.board import parse_board
 from saipen_engine.process_tree import ProcessTree
+from test_hermetic_env import force_rmtree
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -190,8 +191,9 @@ class PortableNeedsFields(unittest.TestCase):
     def run_floors(self, board: str, *, valid: bool, diagnostic: str = "") -> None:
         parsed = parse_board(board)
         self.assertEqual(parsed.get("errors"), [], parsed)
-        with tempfile.TemporaryDirectory(prefix="saipen-floor-field-") as tmp:
-            fixture = Path(tmp)
+        tmp = Path(tempfile.mkdtemp(prefix="saipen-floor-field-"))
+        try:
+            fixture = tmp
             memory = fixture / ".saipen"
             memory.mkdir()
             for name, text in (
@@ -225,6 +227,8 @@ class PortableNeedsFields(unittest.TestCase):
                             verdict["verdict"], self.VERIFIED_FAIL, verdict["output"]
                         )
                         self.assertIn(diagnostic, verdict["output"])
+        finally:
+            force_rmtree(tmp)
 
     def test_description_and_blocker_prose_do_not_create_dependencies(self) -> None:
         board = """# Board

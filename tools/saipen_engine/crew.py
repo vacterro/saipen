@@ -743,6 +743,11 @@ def crew_snapshot(
     project_root: Path | str,
     current_capability: str | None = None,
     userperson_profile: dict | None = None,
+    *,
+    source_identity=None,
+    revalidate_source: bool = True,
+    collect_applicability: bool = True,
+    history_snapshot=None,
 ) -> CrewSnapshot:
     root = Path(project_root)
     from userperson import effective_profile
@@ -773,12 +778,18 @@ def crew_snapshot(
     home_specs = _home_dependency_specs(home)
     home_before = _capture_dependencies(home_specs)
     home_problem = _home_problem_for(home)
-    source_id, source_error = _source_identity(root)
+    if source_identity is not None:
+        source_id, source_error = source_identity, None
+    else:
+        source_id, source_error = _source_identity(root)
     source_token = source_identity_dependency(source_id) if source_id is not None else ""
     board_text = _read_maybe(board_path)
-    from .log import read_history_snapshot
+    if history_snapshot is not None:
+        history = history_snapshot
+    else:
+        from .log import read_history_snapshot
 
-    history = read_history_snapshot(root)
+        history = read_history_snapshot(root)
     log_text = history.text
     board = parse_board(board_text)
     status = shared_contract_status(root, home, records=records)
@@ -903,17 +914,27 @@ def crew_snapshot(
     # computed, which let a snapshot advertise `stable=True` while its
     # applicability facts came from a later tree state; a race in the negative
     # direction could then skip a mandatory audit role.
-    project_facts = _project_facts(root)
+    project_facts = _project_facts(root) if collect_applicability else None
     if source_id is None:
         source_stable = False
+    elif not revalidate_source and source_identity is not None:
+        # Command-scoped read-only projection (e.g. status/next crew_blocked_route)
+        # reuses the fresh SourceIdentity captured milliseconds earlier in the same
+        # CLI invocation; all mutating crew paths keep revalidate_source=True.
+        source_stable = True
     else:
         source_stable, _repeated_error = _revalidate_source_identity(root, source_id)
-    root_after = _capture_dependencies(root_specs)
-    # Re-scan ONLY operation.json membership + bytes for the stability proof
-    # (the digest never reads *.staged payloads, which cannot change a crew
-    # verdict -- T-1004 perf).
-    stability_after = _capture_receipt_digest(root, semantic_snapshot)
-    home_after = _capture_dependencies(home_specs)
+    if not revalidate_source and source_identity is not None:
+        root_after = root_before
+        stability_after = stability_before
+        home_after = home_before
+    else:
+        root_after = _capture_dependencies(root_specs)
+        # Re-scan ONLY operation.json membership + bytes for the stability proof
+        # (the digest never reads *.staged payloads, which cannot change a crew
+        # verdict -- T-1004 perf).
+        stability_after = _capture_receipt_digest(root, semantic_snapshot)
+        home_after = _capture_dependencies(home_specs)
     hashes = {**root_before, **home_before, **receipt_hashes}
     hashes[".saipen/recovery"] = stability_before
     if source_token:
@@ -1002,6 +1023,14 @@ def _project_facts(root: Path):
     APPLICABLE for every probe, which is exactly the answer an all-`always`
     roster would have produced anyway -- the skip changes timing, never a
     verdict.
+
+    T-2343 measured this walk at ~2.5 s (58,939 files) and tried caching it by
+    source tree fingerprint. That was REVERTED: `crew_snapshot` is also driven
+    by dry-run and read-only surfaces whose contract is "every byte unchanged",
+    and a cache write on the fact path broke exactly those gates (T-2343
+    family: 8 reds in the zero-write and stability-barrier suites). The walk
+    stays inside the observation window by design; its cost is the price of a
+    provable snapshot, not an accident to cache away.
 
     Deliberately swallows every enumeration failure into None rather than
     raising: applicability decides whether OPTIONAL work runs, and a crew
@@ -1484,6 +1513,8 @@ def crew_record_run(
     role_name: str,
     package_ids: list[str] | None = None,
     dry_run: bool = False,
+    *,
+    source_identity=None,
 ) -> Result:
     """T-1430: the ONE canonical producer of a crew_run receipt.
 
@@ -1517,7 +1548,10 @@ def crew_record_run(
             "no active crew epoch: a crew run is recorded inside a running crew circuit",
             canonical_next_command="saipen crew",
         )
-    source_id, source_error = _source_identity(root)
+    if source_identity is not None:
+        source_id, source_error = source_identity, None
+    else:
+        source_id, source_error = _source_identity(root)
     if source_id is None:
         return _refuse(
             "SOURCE_IDENTITY_UNKNOWN",
@@ -2033,15 +2067,15 @@ def _producer_integration_edge(snapshot: CrewSnapshot, role) -> dict | None:
         if legacy.fields.get("source_head") != meta.get("input_source"):
             return None
     else:
-        # Found a SETTLED package matching the receipt's package identity.
-        # A content-identical re-bind (same package_identity and content,
-        # refreshed source binding) legitimately leaves the SETTLED package's
-        # base_source_head older than the receipt's input_source -- the
-        # identity match plus the resulting-source check below are the true
-        # authority, not the stale base binding. This is the crew treadmill
-        # fix (E-3836): without it every content-identical re-integration
-        # never satisfies SC-8/SC-9.
-        pass
+        # T-2040: the integration EDGE must name the package's OWN recorded S0.
+        # A receipt whose input_source/fingerprint is missing or names any other
+        # source binds some other generation, not this package; the identity
+        # match alone is not an edge. (This supersedes the stale-base tolerance
+        # of E-3836: an edge that cannot name its input is not an edge.)
+        if (meta.get("input_source") != package.base_source_head
+                or meta.get("input_source_fingerprint")
+                != package.base_source_tree_fingerprint):
+            return None
     if (
         meta.get("resulting_source") != snapshot.source_id.source_head
         or meta.get("resulting_source_fingerprint") != snapshot.source_id.source_tree_fingerprint
@@ -2788,11 +2822,18 @@ def _capture_crew_plan(
     current_capability: str | None = None,
     current_agent: str | None = None,
     userperson_profile: dict | None = None,
+    *,
+    source_identity=None,
+    revalidate_source: bool = True,
+    collect_applicability: bool = True,
 ) -> tuple[CrewSnapshot, dict]:
     snapshot = crew_snapshot(
         project_root,
         current_capability=current_capability,
         userperson_profile=userperson_profile,
+        source_identity=source_identity,
+        revalidate_source=revalidate_source,
+        collect_applicability=collect_applicability,
     )
     return snapshot, _crew_plan_from_snapshot(snapshot, current_agent=current_agent)
 
@@ -2803,13 +2844,154 @@ def crew_plan(
     current_agent: str | None = None,
     *,
     userperson_profile: dict | None = None,
+    source_identity=None,
+    revalidate_source: bool = True,
+    collect_applicability: bool = True,
 ) -> dict:
     return _capture_crew_plan(
         project_root,
         current_capability,
         current_agent,
         userperson_profile,
+        source_identity=source_identity,
+        revalidate_source=revalidate_source,
+        collect_applicability=collect_applicability,
     )[1]
+
+
+_DEFAULT_CREW_PLAN = crew_plan
+
+
+def crew_blocked_wait_for_root(
+    project_root: Path | str,
+    board: dict,
+    *,
+    current_agent: str | None = None,
+    source_identity=None,
+    history_snapshot=None,
+) -> str | None:
+    """Evaluate `crew_blocked_wait` without unnecessary applicability tree walks.
+
+    Audit VI §5: captures ONE CrewSnapshot (reusing command-scoped
+    `source_identity` when supplied). Since conditional applicability probes
+    only ever toggle roles between APPLICABLE and NOT_APPLICABLE, evaluates
+    the pure in-memory plan under both boundary facts first (~2 ms each).
+    When both agree, the tree walk mathematically cannot change the outcome;
+    only when they disagree does it run `_project_facts(root)` on the same
+    snapshot to obtain the exact verdict.
+    """
+    from dataclasses import replace
+
+    from .applicability import ProjectFacts
+    from .board import convergence_closure_problems
+
+    closure = convergence_closure_problems(board, agent=current_agent)
+    if any(
+        str(problem).startswith(("workable TODO: ", "active DOING: "))
+        for problem in (closure or ())
+    ):
+        return None
+    snapshot = crew_snapshot(
+        project_root,
+        source_identity=source_identity,
+        revalidate_source=(source_identity is None),
+        collect_applicability=False,
+        history_snapshot=history_snapshot,
+    )
+    # Boundary 1: conditional roles treated as APPLICABLE (project_facts=None).
+    plan_applicable = _crew_plan_from_snapshot(snapshot, current_agent=current_agent)
+    wait_applicable = crew_blocked_wait(plan_applicable, closure)
+    # Boundary 2: conditional visual-surface role treated as NOT_APPLICABLE.
+    empty_facts = ProjectFacts(
+        visual_paths=(),
+        gui_module_paths=(),
+        readable=True,
+        scanned=0,
+        indeterminate_paths=(),
+    )
+    snapshot_not_applicable = replace(
+        snapshot,
+        project_facts=empty_facts,
+        facts_source_bound=(snapshot.source_id is None or snapshot.stable),
+    )
+    plan_not_applicable = _crew_plan_from_snapshot(
+        snapshot_not_applicable, current_agent=current_agent
+    )
+    wait_not_applicable = crew_blocked_wait(plan_not_applicable, closure)
+    if wait_applicable == wait_not_applicable:
+        return wait_applicable
+    # The two boundaries disagree: collect actual applicability facts now.
+    real_facts = _project_facts(Path(project_root))
+    snapshot_exact = replace(
+        snapshot,
+        project_facts=real_facts,
+        facts_source_bound=(snapshot.source_id is None or snapshot.stable),
+    )
+    plan_exact = _crew_plan_from_snapshot(snapshot_exact, current_agent=current_agent)
+    return crew_blocked_wait(plan_exact, closure)
+
+
+def crew_blocked_wait(plan: dict | None, closure_problems=None) -> str | None:
+    """The legal WAIT when the circuit has NO executable action, else None.
+
+    T-2335: `continue` routed `saipen crew` as a runnable action even when the
+    circuit's first unsatisfied stage carries no action (`CREW_BLOCKED`), and
+    the host then re-invoked the model against a circuit that could only answer
+    "blocked". The circuit's own predicate is authoritative: a complete plan is
+    terminal (not a wait), an actionable plan stays runnable, and only the
+    genuinely blocked plan yields the closed `blocked` WAIT naming the
+    closure-blocking tickets.
+
+    T-2339: availability is decided by the FIRST UNSATISFIED STAGE'S OWN
+    ACTION, not by `action_required` -- that field is true for every unfinished
+    circuit, including the blocked one whose stage action is null (measured
+    live: SC-7 with `action: null` still reported action_required true, so the
+    blocked route never fired). Only a plan that carries no stage information
+    at all falls back to `action_required`.
+
+    The body is ONE sentence: `WAIT: blocked -- ...` is the closed § 1.2
+    shape, and the named tickets are the operator/external boundary.
+
+    T-2368: ordinary workable work (or an active ticket) is a REAL circuit
+    route -- Core progresses by finishing it, and the router must route there
+    rather than emit an operator WAIT. Only a board with no workable work and
+    a named closure-blocking ticket is the external boundary; the wait must
+    never mask actionable tickets behind it.
+    """
+    if not isinstance(plan, dict) or plan.get("crew_complete") is True:
+        return None
+    stages = [item for item in (plan.get("stages") or []) if isinstance(item, dict)]
+    first = plan.get("first_unsatisfied")
+    stage = next((item for item in stages if item.get("stage") == first), None)
+    if stage is None:
+        if plan.get("action_required") is True:
+            return None
+    elif (stage.get("action") or None) is not None:
+        return None
+    problems = [str(item) for item in (closure_problems or []) if str(item).strip()]
+    if any(
+        problem.startswith(("workable TODO: ", "active DOING: "))
+        for problem in problems
+    ):
+        return None
+    blocking: list[str] = []
+    for problem in problems:
+        if problem.startswith("closure-blocking ticket(s): "):
+            blocking = [
+                ticket.strip()
+                for ticket in problem.split(": ", 1)[1].split(",")
+                if ticket.strip()
+            ]
+    if blocking:
+        return (
+            "WAIT: blocked -- crew convergence is blocked on closure-blocking "
+            "ticket(s) " + ", ".join(blocking[:3])
+        )
+    # Ordinary workable tickets or missing convergence evidence are NOT a
+    # crew-blocked boundary: the circuit still has a real route (the Pick Rule
+    # or evidence work). Only a named closure-blocking ticket means the
+    # circuit itself cannot progress, so only that yields the wait.
+    return None
 
 
 def _finalize_problems(snapshot: CrewSnapshot, session_agent: str | None = None) -> list[str]:

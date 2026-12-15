@@ -448,17 +448,33 @@ class DiagnosisModeTests(unittest.TestCase):
     """Target I: a braked state is diagnosed read-only, never probed.
 
     A host that holds a refused consequential action must not spray
-    `stop`/`transition`/`goal`/`ticket`/Bash/Edit/Write to discover what is
-    admitted. The result carries an explicit mode token so that behaviour is
-    machine-enforced rather than left to prose.
+    `stop`/`transition`/`goal`/`ticket` probes to discover what is admitted.
+    T-2280 / SRC-461 SS5: the restriction is TARGET-AWARE -- the protocol's
+    protected surfaces and mutating verbs -- and NEVER bans the session's
+    general engineering tools. The old blanket listed Bash/Edit/Write and the
+    operator explicitly rejected it: an administrative ledger defect stopped
+    agents from touching product source entirely. The result carries an
+    explicit mode token so that behaviour is machine-enforced rather than
+    left to prose.
     """
 
-    def test_a_no_auto_repair_block_is_read_only_diagnosis(self):
+    def test_a_no_auto_repair_block_is_an_administrative_restriction(self):
         result = _result(CLASS_BLOCKED, reason_code="WAIT_BLOCKED", reason="x")
-        self.assertEqual(result["diagnosis"], "READ_ONLY_DIAGNOSIS_ONLY", result)
-        self.assertTrue(result["read_only_diagnosis_only"])
+        # T-2280 / SAIHANDOFF V F01: the diagnosis is the scoped
+        # administrative name; the global read-only flag is explicitly false
+        # (true only on genuinely read-only diagnostic surfaces).
+        self.assertEqual(result["diagnosis"], "ADMINISTRATIVE_RECOVERY_REQUIRED", result)
+        self.assertFalse(result["read_only_diagnosis_only"])
+        self.assertTrue(result["read_only"])
         self.assertIn("saipen stop", result["forbidden_probes"])
-        self.assertIn("Bash", result["forbidden_probes"])
+        # T-2280: target-aware scope, never a tool-name ban.
+        self.assertNotIn("Bash", result["forbidden_probes"])
+        self.assertNotIn("Edit", result["forbidden_probes"])
+        self.assertNotIn("Write", result["forbidden_probes"])
+        self.assertIn("manual edit of .saipen/LOG.md", result["forbidden_probes"])
+        self.assertTrue(result["independent_engineering_available"])
+        self.assertEqual(result["restriction_scope"], "protocol_surfaces")
+        self.assertIn("never bans Bash/Edit/Write", result["instruction"])
         self.assertIn("saipen recover", result["instruction"])
 
     def test_a_safe_auto_repair_is_not_read_only(self):
@@ -479,7 +495,7 @@ class DiagnosisModeTests(unittest.TestCase):
             CLASS_BLOCKED, reason_code="RECONCILE_REAUTH_REQUIRED", reason="x",
             snapshot={"state": {"phase": "SCOUT", "blocker": "BLOCKED_EXTERNAL"}},
         )
-        self.assertEqual(result["diagnosis"], "READ_ONLY_DIAGNOSIS_ONLY", result)
+        self.assertEqual(result["diagnosis"], "ADMINISTRATIVE_RECOVERY_REQUIRED", result)
         self.assertIn("resolve-blocker", result["instruction"])
 
 
@@ -1231,7 +1247,8 @@ class DeadlockReachabilityMatrixTests(unittest.TestCase):
                         )
                         self.assertTrue(result["canonical_next_command"], result)
                         self.assertIn(result["diagnosis"], (
-                            "RUN_CANONICAL_REPAIR", "READ_ONLY_DIAGNOSIS_ONLY",
+                            "RUN_CANONICAL_REPAIR",
+                            "ADMINISTRATIVE_RECOVERY_REQUIRED",
                         ), result)
                     else:
                         # An out-of-scope surface has no protocol repair (it is
@@ -1240,7 +1257,7 @@ class DeadlockReachabilityMatrixTests(unittest.TestCase):
                         # mode must forbid speculative probes.
                         self.assertFalse(result["needs_local_mutation"], result)
                         self.assertIn(result["diagnosis"], (
-                            "NONE", "READ_ONLY_DIAGNOSIS_ONLY",
+                            "NONE", "ADMINISTRATIVE_RECOVERY_REQUIRED",
                         ), result)
 
     def test_real_braked_surfaces_are_all_reachable(self):
@@ -1262,7 +1279,7 @@ class DeadlockReachabilityMatrixTests(unittest.TestCase):
                     self.assertEqual(result["diagnosis"], "RUN_CANONICAL_REPAIR", result)
                 else:
                     self.assertTrue(result["operator_decision_available"], result)
-                    self.assertEqual(result["diagnosis"], "READ_ONLY_DIAGNOSIS_ONLY", result)
+                    self.assertEqual(result["diagnosis"], "ADMINISTRATIVE_RECOVERY_REQUIRED", result)
                 self.assertEqual(result["canonical_next_command"].split()[1], "recover", result)
 
 

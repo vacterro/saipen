@@ -63,9 +63,1040 @@ ACTIVE_STATUS = "ACTIVE"
 CLOSED_STATUS = "CLOSED"
 SUPERSEDED_STATUS = "SUPERSEDED"
 INVALID_STATUS = "INVALID"
+BODY_LOST_STATUS = "SOURCE_BODY_LOST"
+WORK_LOST_STATUS = "SOURCE_WORK_LOST"
 ARCHIVED_STATUS = "ARCHIVED"
+BODY_LOST_DIR = ".saipen/archive/body-lost"
+WORK_LOST_DIR = ".saipen/archive/work-lost"
 
-STATUSES = (ACTIVE_STATUS, CLOSED_STATUS, SUPERSEDED_STATUS, INVALID_STATUS)
+COVERAGE_STATE_PRESENT = "PRESENT"
+COVERAGE_STATE_EMPTY = "EMPTY_INVENTORY"
+COVERAGE_STATE_UNRECOVERABLE = "COVERAGE_UNRECOVERABLE"
+VALID_COVERAGE_STATES = frozenset(
+    {
+        COVERAGE_STATE_PRESENT,
+        COVERAGE_STATE_EMPTY,
+        COVERAGE_STATE_UNRECOVERABLE,
+    }
+)
+
+_COVERAGE_CORE_ENTRY_FIELDS = frozenset(
+    {
+        "class",
+        "text",
+        "actionable",
+        "disposition",
+        "work",
+        "evidence",
+        "verification",
+    }
+)
+_COVERAGE_OPTIONAL_ENTRY_FIELDS = frozenset(
+    {
+        "environment_evidence",
+        "actual_evidence_class",
+        "required_evidence_class",
+        "evidence_payload",
+        "when_environment",
+    }
+)
+_COVERAGE_WORK_LOST_ENTRY_FIELDS = frozenset(
+    {
+        "prior_disposition",
+        "non_terminal_reason",
+        "terminal_class",
+    }
+)
+
+
+def _valid_hex64(value: object) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{64}", value))
+
+
+def _valid_authority_binding(auth: object) -> bool:
+    return (
+        isinstance(auth, dict)
+        and auth.get("kind") in ("receipt", "file", "standing_policy")
+        and isinstance(auth.get("ref"), str)
+        and bool(auth["ref"].strip())
+        and _valid_hex64(auth.get("sha256"))
+    )
+
+
+def _valid_utc_iso(value: object) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() == timezone.utc.utcoffset(parsed)
+
+
+def validate_coverage_document(
+    receipt_id: str,
+    cov_doc: object,
+    *,
+    expected_digest: str | None = None,
+    allow_work_lost_fields: bool = False,
+) -> dict[str, dict]:
+    """Validate coverage identity, schema, and every requirement entry fail-closed."""
+    if not isinstance(cov_doc, dict):
+        raise ValueError(f"source {receipt_id} coverage root is not an object")
+    schema = cov_doc.get("schema_version")
+    if not isinstance(schema, int) or isinstance(schema, bool) or schema != SCHEMA_VERSION:
+        raise ValueError(
+            f"source {receipt_id} coverage has invalid schema_version {schema!r}"
+        )
+    allowed_top = {"schema_version", "requirements", "receipt_id", "source_sha256"}
+    extra_top = set(cov_doc) - allowed_top
+    if extra_top:
+        raise ValueError(
+            f"source {receipt_id} coverage has unexpected top-level keys: {sorted(extra_top)}"
+        )
+    if "receipt_id" in cov_doc and cov_doc["receipt_id"] != receipt_id:
+        raise ValueError(
+            f"source {receipt_id} coverage receipt_id drift: {cov_doc['receipt_id']!r}"
+        )
+    if "source_sha256" in cov_doc:
+        cov_sha = cov_doc["source_sha256"]
+        if not _valid_hex64(cov_sha) or (expected_digest and cov_sha != expected_digest):
+            raise ValueError(f"source {receipt_id} coverage source_sha256 drift")
+    reqs = cov_doc.get("requirements")
+    if not isinstance(reqs, dict):
+        raise ValueError(f"source {receipt_id} coverage requirements is not an object")
+
+    allowed_fields = set(_COVERAGE_CORE_ENTRY_FIELDS) | set(_COVERAGE_OPTIONAL_ENTRY_FIELDS)
+    if allow_work_lost_fields:
+        allowed_fields |= set(_COVERAGE_WORK_LOST_ENTRY_FIELDS)
+    allowed_disps = ALL_DISPOSITIONS if allow_work_lost_fields else USER_SETTABLE_DISPOSITIONS
+
+    for rid, entry in reqs.items():
+        if not isinstance(rid, str) or not re.fullmatch(rf"{re.escape(receipt_id)}:R\d+", rid):
+            raise ValueError(f"source {receipt_id} coverage has invalid requirement id {rid!r}")
+        if not isinstance(entry, dict):
+            raise ValueError(f"source {receipt_id} coverage entry {rid} is not an object")
+        entry_keys = set(entry)
+        if not _COVERAGE_CORE_ENTRY_FIELDS.issubset(entry_keys) or not entry_keys.issubset(
+            allowed_fields
+        ):
+            raise ValueError(
+                f"source {receipt_id} coverage entry {rid} has extra or missing fields"
+            )
+        clause_class = entry.get("class")
+        text = entry.get("text")
+        actionable = entry.get("actionable")
+        if clause_class not in CLAUSE_CLASSES or not isinstance(text, str) or not text.strip():
+            raise ValueError(f"source {receipt_id} coverage entry {rid} has invalid class/text")
+        if not isinstance(actionable, bool) or actionable != (clause_class in ACTIONABLE_CLASSES):
+            raise ValueError(
+                f"source {receipt_id} coverage entry {rid} has invalid actionable flag"
+            )
+        disp = entry.get("disposition")
+        if not isinstance(disp, str) or disp not in allowed_disps:
+            raise ValueError(
+                f"source {receipt_id} coverage entry {rid} has invalid disposition {disp!r}"
+            )
+        work = entry.get("work")
+        if work is not None and (not isinstance(work, str) or not work.strip()):
+            raise ValueError(f"source {receipt_id} coverage entry {rid} has invalid work field")
+        for field in ("evidence", "verification"):
+            value = entry.get(field)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(
+                    f"source {receipt_id} coverage entry {rid} has invalid {field}"
+                )
+    return reqs
+
+
+def validate_contract_document(
+    receipt_id: str, contract: object, *, expected_digest: str
+) -> dict:
+    """Validate Work Contract identity, schema, digest, and clause entries fail-closed."""
+    if not isinstance(contract, dict):
+        raise ValueError(f"source {receipt_id} contract root is not an object")
+    schema = contract.get("schema_version")
+    if not isinstance(schema, int) or isinstance(schema, bool) or schema != SCHEMA_VERSION:
+        raise ValueError(
+            f"source {receipt_id} contract has invalid schema_version {schema!r}"
+        )
+    if contract.get("derived_from") != receipt_id:
+        raise ValueError(
+            f"source {receipt_id} contract derived_from drift: {contract.get('derived_from')!r}"
+        )
+    if contract.get("source_sha256") != expected_digest:
+        raise ValueError(f"source {receipt_id} contract source_sha256 drift")
+    revision = contract.get("interpretation_revision", 0)
+    if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+        raise ValueError(f"source {receipt_id} contract has invalid interpretation_revision")
+    clauses = contract.get("clauses")
+    if not isinstance(clauses, dict):
+        raise ValueError(f"source {receipt_id} contract clauses is not an object")
+    for rid, clause in clauses.items():
+        if not isinstance(rid, str) or not re.fullmatch(rf"{re.escape(receipt_id)}:R\d+", rid):
+            raise ValueError(f"source {receipt_id} contract has invalid clause id {rid!r}")
+        if not isinstance(clause, dict):
+            raise ValueError(f"source {receipt_id} contract clause {rid} is not an object")
+        clause_class = clause.get("class")
+        text = clause.get("text")
+        actionable = clause.get("actionable")
+        if clause_class not in CLAUSE_CLASSES or not isinstance(text, str) or not text.strip():
+            raise ValueError(f"source {receipt_id} contract clause {rid} has invalid class/text")
+        if not isinstance(actionable, bool) or actionable != (clause_class in ACTIONABLE_CLASSES):
+            raise ValueError(
+                f"source {receipt_id} contract clause {rid} has invalid actionable flag"
+            )
+        if not {"class", "text", "actionable"}.issubset(clause) or not set(clause).issubset(
+            {"class", "text", "actionable", "when_environment"}
+        ):
+            raise ValueError(
+                f"source {receipt_id} contract clause {rid} has extra or missing fields"
+            )
+    return contract
+
+
+def load_active_evidence_for_loss(
+    root: Path,
+    receipt_id: str,
+    meta: dict,
+    *,
+    require_coverage: bool = True,
+    require_contract: bool = True,
+) -> dict:
+    """Load and strictly validate active contract, revisions, and coverage for loss transitions.
+
+    Shared canonical primitive used by both `accept_source_work_loss` and
+    `mark_source_body_lost` so neither path can silently swallow malformed
+    coverage/contract JSON, skip invalid entries, or conflate missing mandatory
+    coverage with a legitimately empty requirement inventory.
+    """
+    source_sha256 = str(meta.get("source_sha256") or "")
+    con_rel = f".saipen/intake/contracts/{receipt_id}.json"
+    cov_rel = f".saipen/intake/coverage/{receipt_id}.json"
+
+    contract_raw: bytes | None = None
+    contract_doc: dict | None = None
+    revisions: list[tuple[int, str, str, bytes]] = []
+    try:
+        contract_raw = _read_owned_file(
+            root, con_rel, kind="source Work Contract", max_bytes=_LEDGER_MAX
+        )
+    except FileNotFoundError:
+        contract_raw = None
+    except (OSError, ValueError) as exc:
+        return {
+            "ok": False,
+            "code": "SOURCE_CORRUPTION",
+            "detail": f"{receipt_id} contract unreadable: {exc}",
+        }
+
+    if contract_raw is not None:
+        try:
+            parsed_con = json.loads(contract_raw.decode("utf-8-sig"))
+            contract_doc = validate_contract_document(
+                receipt_id, parsed_con, expected_digest=source_sha256
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            return {
+                "ok": False,
+                "code": "SOURCE_CORRUPTION",
+                "detail": f"{receipt_id} contract invalid: {exc}",
+            }
+        try:
+            _contract_revision_integrity(root, receipt_id, contract_doc)
+        except (OSError, ValueError) as exc:
+            return {
+                "ok": False,
+                "code": "CONTRACT_DRIFT",
+                "detail": f"{receipt_id} contract revision integrity failed: {exc}",
+            }
+        rev_count = int(contract_doc.get("interpretation_revision", 0))
+        for num in range(1, rev_count + 1):
+            rev_name = f"{receipt_id}.r{num:03d}.json"
+            rev_rel = f".saipen/intake/contracts/{rev_name}"
+            try:
+                rev_raw = _read_owned_file(
+                    root, rev_rel, kind="source Contract revision", max_bytes=_LEDGER_MAX
+                )
+            except (FileNotFoundError, OSError, ValueError) as exc:
+                return {
+                    "ok": False,
+                    "code": "CONTRACT_DRIFT",
+                    "detail": f"{receipt_id} revision {rev_name} unreadable: {exc}",
+                }
+            revisions.append((num, rev_rel, rev_name, rev_raw))
+    else:
+        # Check for stray revision files when contract head is absent.
+        cdir = _contract_dir(root)
+        if cdir.is_dir() and not _is_link_or_reparse(cdir):
+            stray = sorted(cdir.glob(f"{receipt_id}.r*.json"))
+            if stray:
+                return {
+                    "ok": False,
+                    "code": "CONTRACT_DRIFT",
+                    "detail": (
+                        f"{receipt_id} lacks active contract head {con_rel} "
+                        f"but carries {len(stray)} revision file(s)"
+                    ),
+                }
+
+    cov_raw: bytes | None = None
+    cov_doc: dict | None = None
+    try:
+        cov_raw = _read_owned_file(
+            root, cov_rel, kind="source coverage ledger", max_bytes=_LEDGER_MAX
+        )
+    except FileNotFoundError:
+        cov_raw = None
+    except (OSError, ValueError) as exc:
+        return {
+            "ok": False,
+            "code": "SOURCE_CORRUPTION",
+            "detail": f"{receipt_id} coverage unreadable: {exc}",
+        }
+
+    if cov_raw is not None:
+        try:
+            parsed_cov = json.loads(cov_raw.decode("utf-8-sig"))
+            validate_coverage_document(
+                receipt_id,
+                parsed_cov,
+                expected_digest=source_sha256,
+                allow_work_lost_fields=False,
+            )
+            cov_doc = parsed_cov
+        except (UnicodeDecodeError, ValueError) as exc:
+            return {
+                "ok": False,
+                "code": "SOURCE_CORRUPTION",
+                "detail": f"{receipt_id} coverage invalid: {exc}",
+            }
+
+    if contract_doc is not None and cov_doc is not None:
+        try:
+            _validate_contract_coverage(receipt_id, contract_doc, cov_doc)
+        except (OSError, ValueError) as exc:
+            return {
+                "ok": False,
+                "code": "CONTRACT_DRIFT",
+                "detail": f"{receipt_id} contract/coverage mismatch: {exc}",
+            }
+
+    if require_contract and contract_doc is None:
+        return {
+            "ok": False,
+            "code": "CONTRACT_ABSENT",
+            "detail": f"{receipt_id} active Work Contract is missing at {con_rel}",
+        }
+
+    if require_coverage and cov_doc is None:
+        clause_hint = (
+            f" (contract records {len(contract_doc.get('clauses') or {})} clause(s))"
+            if contract_doc is not None
+            else ""
+        )
+        return {
+            "ok": False,
+            "code": "STORAGE_ARTIFACT_MISSING",
+            "detail": (
+                f"{receipt_id} mandatory active coverage artifact is missing at {cov_rel}"
+                f"{clause_hint}; refusing to equate unknown requirement count with zero. "
+                "Restore the coverage artifact or supply explicit separately authorized "
+                "--coverage-unrecoverable with --coverage-loss-authority and --coverage-loss-evidence"
+            ),
+        }
+
+    if cov_doc is None:
+        coverage_state = COVERAGE_STATE_UNRECOVERABLE
+    elif len(cov_doc.get("requirements") or {}) == 0:
+        coverage_state = COVERAGE_STATE_EMPTY
+    else:
+        coverage_state = COVERAGE_STATE_PRESENT
+
+    return {
+        "ok": True,
+        "contract_rel": con_rel if contract_doc is not None else None,
+        "contract_doc": contract_doc,
+        "contract_raw": contract_raw,
+        "revisions": revisions,
+        "coverage_rel": cov_rel if cov_doc is not None else None,
+        "coverage_doc": cov_doc,
+        "coverage_raw": cov_raw,
+        "coverage_state": coverage_state,
+    }
+
+
+def _verify_loss_log_event(
+    root: Path, event_id: str, *, expected_status: str, receipt_id: str, tomb: dict
+) -> list[str]:
+    """Bind the loss decision to retained history, including sealed segments."""
+    from . import history_retention, log
+
+    label = f"{expected_status} tombstone {receipt_id} LOG event {event_id}"
+    try:
+        snapshot = log.read_history_snapshot(root, lean=True)
+        problems = log.snapshot_contract_errors(snapshot)
+        if problems:
+            return [f"{label} cannot be verified: {problems[0]}"]
+        event = next((e for e in snapshot.events if f"E-{e['event']}" == event_id), None)
+        if event is None:
+            number = int(event_id.removeprefix("E-"))
+            if event_id == f"E-{number}" and history_retention.is_retired_event(root, number):
+                return []
+            return [f"{label} is absent from retained history"]
+    except (OSError, ValueError) as exc:
+        return [f"{label} cannot be verified: {exc}"]
+
+    if event["taxonomy"] != "DEC" or event.get("detail_integrity") == "invalid":
+        return [f"{label} is not an intact decision"]
+    # _actor_provenance optionally prefixes decisions made outside the seated agent.
+    payload = event["text"]
+    if payload.startswith(f"actor {event['agent']} (seat "):
+        payload = payload.partition("); ")[2]
+
+    def binding(auth: dict) -> str:
+        return f"{auth['kind']}:{auth['ref']} sha256:{auth['sha256']}"
+
+    # Compare complete fields in producer order. Free-form notes and evidence
+    # cannot supply a missing binding, even if they quote a genuine decision.
+    fields = [f"{expected_status} {receipt_id} -- "]
+    work_loss = expected_status == WORK_LOST_STATUS
+    if work_loss:
+        fields[0] += f"lost_work {tomb['lost_work']}"
+    else:
+        fields[0] += f"linked_work {tomb.get('linked_work') or 'none'}"
+    fields.append(f"source_sha256 {tomb.get('source_sha256')}")
+    if not work_loss:
+        fields.append(f"missing {tomb.get('missing_body_path')}")
+    fields.append(f"authority {binding(tomb['authority'])}")
+    if work_loss:
+        count = tomb.get("history_lost_requirements")
+        fields.append(f"requirements_marked_history_lost={count if count is not None else 'unknown'}")
+        fields.append(f"coverage_state={tomb.get('coverage_state')}")
+        coverage_auth = tomb.get("coverage_loss_authority")
+        if _valid_authority_binding(coverage_auth):
+            fields.append(f"coverage_loss_authority {binding(coverage_auth)}")
+    boundary = "; non-PASS accepted loss," if work_loss else "; evidence: "
+    if not payload.startswith("; ".join(fields) + boundary):
+        return [f"{label} payload disagrees with tombstone"]
+    return []
+
+
+STATUSES = (
+    ACTIVE_STATUS,
+    CLOSED_STATUS,
+    SUPERSEDED_STATUS,
+    INVALID_STATUS,
+    BODY_LOST_STATUS,
+    WORK_LOST_STATUS,
+)
+
+
+def is_body_lost_tombstone(entry: object) -> bool:
+    """True when ``entry`` is a ``SOURCE_BODY_LOST`` terminal tombstone (T-2325)."""
+    return isinstance(entry, dict) and entry.get("status") == BODY_LOST_STATUS
+
+
+def body_lost_tombstone_errors(root: Path, receipt_id: str, tomb: dict) -> list[str]:
+    """Validate an immutable ``SOURCE_BODY_LOST`` tombstone and its preserved metadata (T-2325)."""
+    errors: list[str] = []
+    if not is_body_lost_tombstone(tomb):
+        return [f"tombstone {receipt_id} is not SOURCE_BODY_LOST"]
+    if tomb.get("receipt_id") != receipt_id or tomb.get("schema_version") != SCHEMA_VERSION:
+        errors.append(f"body-lost tombstone {receipt_id} has invalid identity/schema")
+    digest = tomb.get("source_sha256")
+    if not _valid_hex64(digest):
+        errors.append(f"body-lost tombstone {receipt_id} has invalid source_sha256")
+    orig_meta_sha = tomb.get("original_meta_sha256")
+    if not _valid_hex64(orig_meta_sha):
+        errors.append(f"body-lost tombstone {receipt_id} has invalid original_meta_sha256")
+    if not isinstance(tomb.get("missing_body_path"), str) or not tomb["missing_body_path"].strip():
+        errors.append(f"body-lost tombstone {receipt_id} lacks missing_body_path")
+    if not isinstance(tomb.get("search_evidence"), str) or not tomb["search_evidence"].strip():
+        errors.append(f"body-lost tombstone {receipt_id} lacks search_evidence")
+    auth = tomb.get("authority")
+    if not _valid_authority_binding(auth):
+        errors.append(f"body-lost tombstone {receipt_id} lacks witnessed authority binding")
+    recorded_at = tomb.get("recorded_at")
+    if not _valid_utc_iso(recorded_at):
+        errors.append(f"body-lost tombstone {receipt_id} has invalid/non-UTC recorded_at")
+    event_id = tomb.get("event_id")
+    if not isinstance(event_id, str) or not re.fullmatch(r"E-\d+", event_id):
+        errors.append(f"body-lost tombstone {receipt_id} lacks canonical event_id")
+    dep_clauses = tomb.get("dependent_clauses")
+    if not isinstance(dep_clauses, list):
+        errors.append(f"body-lost tombstone {receipt_id} has invalid dependent_clauses")
+    else:
+        for item in dep_clauses:
+            if not isinstance(item, dict):
+                errors.append(f"body-lost tombstone {receipt_id} has non-object dependent clause")
+                continue
+            disp = str(item.get("disposition") or "").upper()
+            if disp in ("IMPLEMENTED", "VERIFIED"):
+                errors.append(
+                    f"body-lost tombstone {receipt_id} fabricates terminal disposition {disp}"
+                )
+    expected_archive = f"{BODY_LOST_DIR}/{receipt_id}.meta.json"
+    if tomb.get("archive_ref") != expected_archive:
+        errors.append(f"body-lost tombstone {receipt_id} has invalid archive_ref")
+    else:
+        try:
+            raw_meta = _read_owned_file(
+                root,
+                expected_archive,
+                kind="body-lost archive metadata",
+                max_bytes=_META_MAX,
+            )
+            arch_meta_sha = tomb.get("archived_meta_sha256")
+            if arch_meta_sha is not None:
+                if not _valid_hex64(arch_meta_sha) or hashlib.sha256(raw_meta).hexdigest() != arch_meta_sha:
+                    errors.append(f"body-lost archived metadata {receipt_id} sha256 mismatch")
+            archived_meta = json.loads(raw_meta.decode("utf-8-sig"))
+            if (
+                not isinstance(archived_meta, dict)
+                or archived_meta.get("receipt_id") != receipt_id
+                or archived_meta.get("source_sha256") != digest
+                or archived_meta.get("status") != BODY_LOST_STATUS
+            ):
+                errors.append(f"body-lost archived metadata {receipt_id} identity/status drift")
+            else:
+                bl = archived_meta.get("body_loss")
+                if not isinstance(bl, dict) or bl.get("authority") != auth or bl.get("event_id") != event_id:
+                    errors.append(f"body-lost archived metadata {receipt_id} authority/event drift")
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            errors.append(f"body-lost archived metadata {receipt_id} invalid: {exc}")
+    if tomb.get("archived_coverage_sha256") is not None:
+        cov_ref = f"{BODY_LOST_DIR}/{receipt_id}.coverage.json"
+        try:
+            raw_cov = _read_owned_file(root, cov_ref, kind="body-lost archived coverage", max_bytes=_LEDGER_MAX)
+            if hashlib.sha256(raw_cov).hexdigest() != tomb.get("archived_coverage_sha256"):
+                errors.append(f"body-lost archived coverage {receipt_id} sha256 mismatch")
+            validate_coverage_document(
+                receipt_id,
+                json.loads(raw_cov.decode("utf-8-sig")),
+                expected_digest=digest if isinstance(digest, str) else None,
+                allow_work_lost_fields=False,
+            )
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            errors.append(f"body-lost archived coverage {receipt_id} invalid: {exc}")
+    if tomb.get("archived_contract_sha256") is not None:
+        con_ref = f"{BODY_LOST_DIR}/{receipt_id}.contract.json"
+        try:
+            raw_con = _read_owned_file(root, con_ref, kind="body-lost archived contract", max_bytes=_LEDGER_MAX)
+            if hashlib.sha256(raw_con).hexdigest() != tomb.get("archived_contract_sha256"):
+                errors.append(f"body-lost archived contract {receipt_id} sha256 mismatch")
+            if isinstance(digest, str):
+                validate_contract_document(
+                    receipt_id, json.loads(raw_con.decode("utf-8-sig")), expected_digest=digest
+                )
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            errors.append(f"body-lost archived contract {receipt_id} invalid: {exc}")
+    if isinstance(event_id, str) and _valid_authority_binding(auth):
+        errors.extend(
+            _verify_loss_log_event(
+                root,
+                event_id,
+                expected_status=BODY_LOST_STATUS,
+                receipt_id=receipt_id,
+                tomb=tomb,
+            )
+        )
+    # Must be detached from the active surface.
+    for active_rel in (
+        f".saipen/intake/active/{receipt_id}.md",
+        f".saipen/intake/active/{receipt_id}.meta.json",
+        f".saipen/intake/coverage/{receipt_id}.json",
+        f".saipen/intake/contracts/{receipt_id}.json",
+    ):
+        if (root / active_rel).exists():
+            errors.append(f"body-lost receipt {receipt_id} still has active artifact {active_rel}")
+    return errors
+
+
+def is_work_lost_tombstone(entry: object) -> bool:
+    """True when ``entry`` is a ``SOURCE_WORK_LOST`` accepted-loss tombstone (F1)."""
+    return isinstance(entry, dict) and entry.get("status") == WORK_LOST_STATUS
+
+
+def work_lost_tombstone_errors(root: Path, receipt_id: str, tomb: dict) -> list[str]:
+    """Validate an immutable ``SOURCE_WORK_LOST`` tombstone and all digest-bound archived evidence."""
+    errors: list[str] = []
+    if not is_work_lost_tombstone(tomb):
+        return [f"tombstone {receipt_id} is not SOURCE_WORK_LOST"]
+    if tomb.get("receipt_id") != receipt_id or tomb.get("schema_version") != SCHEMA_VERSION:
+        errors.append(f"work-lost tombstone {receipt_id} has invalid identity/schema")
+    digest = tomb.get("source_sha256")
+    if not _valid_hex64(digest):
+        errors.append(f"work-lost tombstone {receipt_id} has invalid source_sha256")
+    orig_meta_sha = tomb.get("original_meta_sha256")
+    if not _valid_hex64(orig_meta_sha):
+        errors.append(f"work-lost tombstone {receipt_id} has invalid original_meta_sha256")
+    lost_work = tomb.get("lost_work")
+    if not isinstance(lost_work, str) or not re.fullmatch(r"T-\d+", lost_work):
+        errors.append(f"work-lost tombstone {receipt_id} has invalid lost_work")
+    if tomb.get("accepted_loss") is not True:
+        errors.append(f"work-lost tombstone {receipt_id} lacks accepted_loss marker")
+    auth = tomb.get("authority")
+    if not _valid_authority_binding(auth):
+        errors.append(f"work-lost tombstone {receipt_id} lacks witnessed authority binding")
+    recorded_at = tomb.get("recorded_at")
+    if not _valid_utc_iso(recorded_at):
+        errors.append(f"work-lost tombstone {receipt_id} has invalid/non-UTC recorded_at")
+    recorded_by = tomb.get("recorded_by")
+    if not isinstance(recorded_by, str) or not recorded_by.strip():
+        errors.append(f"work-lost tombstone {receipt_id} lacks recorded_by")
+    event_id = tomb.get("event_id")
+    if not isinstance(event_id, str) or not re.fullmatch(r"E-\d+", event_id):
+        errors.append(f"work-lost tombstone {receipt_id} lacks canonical event_id")
+
+    cov_state = tomb.get("coverage_state")
+    if cov_state not in VALID_COVERAGE_STATES:
+        errors.append(f"work-lost tombstone {receipt_id} has invalid coverage_state {cov_state!r}")
+    req_count_known = tomb.get("requirement_count_known")
+    expected_known = cov_state in (COVERAGE_STATE_PRESENT, COVERAGE_STATE_EMPTY)
+    if not isinstance(req_count_known, bool) or req_count_known != expected_known:
+        errors.append(
+            f"work-lost tombstone {receipt_id} requirement_count_known disagrees with coverage_state"
+        )
+
+    # 1. Verify archived body bytes verbatim.
+    expected_body = f"{WORK_LOST_DIR}/{receipt_id}.md"
+    if tomb.get("archive_ref") != expected_body:
+        errors.append(f"work-lost tombstone {receipt_id} has invalid archive_ref")
+    else:
+        try:
+            raw_body = _read_owned_file(
+                root,
+                expected_body,
+                kind="work-lost archived receipt body",
+                max_bytes=_BODY_MAX,
+            )
+            if isinstance(digest, str) and hashlib.sha256(raw_body).hexdigest() != digest:
+                errors.append(f"work-lost archived body {receipt_id} sha256 mismatch")
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            errors.append(f"work-lost archived body {receipt_id} invalid: {exc}")
+
+    # 2. Verify archived metadata digest and authority/event consistency.
+    expected_meta = f"{WORK_LOST_DIR}/{receipt_id}.meta.json"
+    archived_meta_sha = tomb.get("archived_meta_sha256")
+    if not _valid_hex64(archived_meta_sha):
+        errors.append(f"work-lost tombstone {receipt_id} lacks valid archived_meta_sha256")
+    if tomb.get("archive_meta_ref") != expected_meta:
+        errors.append(f"work-lost tombstone {receipt_id} has invalid archive_meta_ref")
+    else:
+        try:
+            raw_meta = _read_owned_file(
+                root,
+                expected_meta,
+                kind="work-lost archived metadata",
+                max_bytes=_META_MAX,
+            )
+            if _valid_hex64(archived_meta_sha) and hashlib.sha256(raw_meta).hexdigest() != archived_meta_sha:
+                errors.append(f"work-lost archived metadata {receipt_id} sha256 mismatch")
+            archived_meta = json.loads(raw_meta.decode("utf-8-sig"))
+            if (
+                not isinstance(archived_meta, dict)
+                or archived_meta.get("receipt_id") != receipt_id
+                or archived_meta.get("source_sha256") != digest
+                or archived_meta.get("status") != WORK_LOST_STATUS
+                or archived_meta.get("storage_status") != "WORK_LOST"
+            ):
+                errors.append(f"work-lost archived metadata {receipt_id} identity/status drift")
+            else:
+                wl = archived_meta.get("work_loss")
+                if not isinstance(wl, dict):
+                    errors.append(f"work-lost archived metadata {receipt_id} lacks work_loss block")
+                else:
+                    for key in (
+                        "lost_work",
+                        "authority",
+                        "recorded_at",
+                        "recorded_by",
+                        "event_id",
+                        "original_meta_sha256",
+                        "coverage_state",
+                    ):
+                        if wl.get(key) != tomb.get(key):
+                            errors.append(
+                                f"work-lost archived metadata {receipt_id} work_loss.{key} disagrees with tombstone"
+                            )
+                    if cov_state == COVERAGE_STATE_UNRECOVERABLE:
+                        if wl.get("coverage_loss_authority") != tomb.get("coverage_loss_authority"):
+                            errors.append(
+                                f"work-lost archived metadata {receipt_id} coverage_loss_authority drift"
+                            )
+                        if wl.get("coverage_loss_evidence") != tomb.get("coverage_loss_evidence"):
+                            errors.append(
+                                f"work-lost archived metadata {receipt_id} coverage_loss_evidence drift"
+                            )
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            errors.append(f"work-lost archived metadata {receipt_id} invalid: {exc}")
+
+    # 3. Verify LOG event authority consistency.
+    if isinstance(event_id, str) and _valid_authority_binding(auth) and isinstance(lost_work, str):
+        errors.extend(
+            _verify_loss_log_event(
+                root,
+                event_id,
+                expected_status=WORK_LOST_STATUS,
+                receipt_id=receipt_id,
+                tomb=tomb,
+            )
+        )
+
+    # 4. Verify archived contract & contiguous revisions (digest-bound).
+    archived_contract: dict | None = None
+    contract_ref = tomb.get("archive_contract_ref")
+    contract_sha = tomb.get("archived_contract_sha256")
+    archived_revs = tomb.get("archived_revisions")
+    expect_contract = cov_state in (COVERAGE_STATE_PRESENT, COVERAGE_STATE_EMPTY) or contract_ref is not None
+    if expect_contract:
+        expected_con_ref = f"{WORK_LOST_DIR}/{receipt_id}.contract.json"
+        if contract_ref != expected_con_ref or not _valid_hex64(contract_sha):
+            errors.append(f"work-lost tombstone {receipt_id} has invalid archived contract binding")
+        else:
+            try:
+                raw_con = _read_owned_file(
+                    root, expected_con_ref, kind="work-lost archived contract", max_bytes=_LEDGER_MAX
+                )
+                if hashlib.sha256(raw_con).hexdigest() != contract_sha:
+                    errors.append(f"work-lost archived contract {receipt_id} sha256 mismatch")
+                parsed_con = json.loads(raw_con.decode("utf-8-sig"))
+                if isinstance(digest, str):
+                    archived_contract = validate_contract_document(
+                        receipt_id, parsed_con, expected_digest=digest
+                    )
+            except (FileNotFoundError, OSError, ValueError) as exc:
+                errors.append(f"work-lost archived contract {receipt_id} invalid: {exc}")
+
+        if archived_contract is not None:
+            expected_rev_count = int(archived_contract.get("interpretation_revision", 0))
+            if not isinstance(archived_revs, list) or len(archived_revs) != expected_rev_count:
+                errors.append(
+                    f"work-lost tombstone {receipt_id} archived_revisions count drift"
+                )
+            else:
+                for idx_num, item in enumerate(archived_revs, 1):
+                    expected_rev_ref = f"{WORK_LOST_DIR}/{receipt_id}.r{idx_num:03d}.json"
+                    if (
+                        not isinstance(item, dict)
+                        or item.get("revision") != idx_num
+                        or item.get("ref") != expected_rev_ref
+                        or not _valid_hex64(item.get("sha256"))
+                    ):
+                        errors.append(
+                            f"work-lost tombstone {receipt_id} archived revision r{idx_num:03d} binding invalid"
+                        )
+                        continue
+                    try:
+                        raw_rev = _read_owned_file(
+                            root,
+                            expected_rev_ref,
+                            kind="work-lost archived contract revision",
+                            max_bytes=_LEDGER_MAX,
+                        )
+                        if hashlib.sha256(raw_rev).hexdigest() != item["sha256"]:
+                            errors.append(
+                                f"work-lost archived revision {receipt_id} r{idx_num:03d} sha256 mismatch"
+                            )
+                        rev_doc = json.loads(raw_rev.decode("utf-8-sig"))
+                        if (
+                            not isinstance(rev_doc, dict)
+                            or rev_doc.get("derived_from", receipt_id) != receipt_id
+                            or rev_doc.get("source_sha256") != digest
+                            or rev_doc.get("schema_version") != SCHEMA_VERSION
+                            or rev_doc.get("interpretation_revision") != idx_num
+                        ):
+                            errors.append(
+                                f"work-lost archived revision {receipt_id} r{idx_num:03d} identity drift"
+                            )
+                        elif idx_num == expected_rev_count and not _contract_semantics_equal(
+                            archived_contract, rev_doc
+                        ):
+                            errors.append(
+                                f"work-lost archived contract {receipt_id} differs from final revision r{idx_num:03d}"
+                            )
+                    except (FileNotFoundError, OSError, ValueError) as exc:
+                        errors.append(
+                            f"work-lost archived revision {receipt_id} r{idx_num:03d} invalid: {exc}"
+                        )
+
+    # 5. Validate requirements, archived coverage, original coverage, and accounting.
+    reqs = tomb.get("requirements")
+    if not isinstance(reqs, list):
+        errors.append(f"work-lost tombstone {receipt_id} has invalid requirements list")
+        reqs = []
+    tomb_by_rid: dict[str, dict] = {}
+    for item in reqs:
+        if not isinstance(item, dict):
+            errors.append(f"work-lost tombstone {receipt_id} has non-object requirement entry")
+            continue
+        rid = item.get("rid")
+        if not isinstance(rid, str) or not re.fullmatch(rf"{re.escape(receipt_id)}:R\d+", rid):
+            errors.append(f"work-lost tombstone {receipt_id} has invalid requirement id {rid!r}")
+            continue
+        if rid in tomb_by_rid:
+            errors.append(f"work-lost tombstone {receipt_id} has duplicate requirement {rid}")
+            continue
+        tomb_by_rid[rid] = item
+        disp = str(item.get("disposition") or "").upper()
+        if item.get("was_open") and disp != HISTORY_LOST_DISPOSITION:
+            errors.append(
+                f"work-lost tombstone {receipt_id} open requirement {rid} must be {HISTORY_LOST_DISPOSITION}, got {disp}"
+            )
+        if item.get("was_open") and disp in ("IMPLEMENTED", "VERIFIED"):
+            errors.append(
+                f"work-lost tombstone {receipt_id} fabricates PASS disposition {disp} for {rid}"
+            )
+
+    hl_count = tomb.get("history_lost_requirements")
+    if cov_state in (COVERAGE_STATE_PRESENT, COVERAGE_STATE_EMPTY):
+        if not isinstance(hl_count, int) or isinstance(hl_count, bool) or hl_count < 0:
+            errors.append(
+                f"work-lost tombstone {receipt_id} has invalid history_lost_requirements {hl_count!r}"
+            )
+        expected_cov_ref = f"{WORK_LOST_DIR}/{receipt_id}.coverage.json"
+        expected_orig_cov_ref = f"{WORK_LOST_DIR}/{receipt_id}.coverage.original.json"
+        arch_cov_sha = tomb.get("archived_coverage_sha256")
+        orig_cov_sha = tomb.get("original_coverage_sha256")
+        if tomb.get("archive_coverage_ref") != expected_cov_ref or not _valid_hex64(arch_cov_sha):
+            errors.append(f"work-lost tombstone {receipt_id} has invalid archived coverage binding")
+        if tomb.get("archive_original_coverage_ref") != expected_orig_cov_ref or not _valid_hex64(
+            orig_cov_sha
+        ):
+            errors.append(
+                f"work-lost tombstone {receipt_id} has invalid original coverage binding"
+            )
+
+        archived_cov_reqs: dict[str, dict] | None = None
+        orig_cov_reqs: dict[str, dict] | None = None
+        try:
+            raw_cov = _read_owned_file(
+                root, expected_cov_ref, kind="work-lost archived coverage", max_bytes=_LEDGER_MAX
+            )
+            if _valid_hex64(arch_cov_sha) and hashlib.sha256(raw_cov).hexdigest() != arch_cov_sha:
+                errors.append(f"work-lost archived coverage {receipt_id} sha256 mismatch")
+            cov_doc = json.loads(raw_cov.decode("utf-8-sig"))
+            archived_cov_reqs = validate_coverage_document(
+                receipt_id,
+                cov_doc,
+                expected_digest=digest if isinstance(digest, str) else None,
+                allow_work_lost_fields=True,
+            )
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            errors.append(f"work-lost archived coverage {receipt_id} invalid: {exc}")
+
+        try:
+            raw_orig_cov = _read_owned_file(
+                root,
+                expected_orig_cov_ref,
+                kind="work-lost original coverage",
+                max_bytes=_LEDGER_MAX,
+            )
+            if _valid_hex64(orig_cov_sha) and hashlib.sha256(raw_orig_cov).hexdigest() != orig_cov_sha:
+                errors.append(f"work-lost original coverage {receipt_id} sha256 mismatch")
+            orig_cov_doc = json.loads(raw_orig_cov.decode("utf-8-sig"))
+            orig_cov_reqs = validate_coverage_document(
+                receipt_id,
+                orig_cov_doc,
+                expected_digest=digest if isinstance(digest, str) else None,
+                allow_work_lost_fields=False,
+            )
+            if archived_contract is not None:
+                _validate_contract_coverage(receipt_id, archived_contract, orig_cov_doc)
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            errors.append(f"work-lost original coverage {receipt_id} invalid: {exc}")
+
+        if archived_cov_reqs is not None and orig_cov_reqs is not None:
+            if set(archived_cov_reqs) != set(orig_cov_reqs):
+                errors.append(
+                    f"work-lost archived coverage {receipt_id} requirement set differs from original coverage"
+                )
+            if set(tomb_by_rid) != set(archived_cov_reqs) or len(reqs) != len(archived_cov_reqs):
+                errors.append(
+                    f"work-lost tombstone {receipt_id} requirements disagree with archived coverage"
+                )
+            if archived_contract is not None and set(archived_cov_reqs) != set(
+                archived_contract.get("clauses") or {}
+            ):
+                errors.append(
+                    f"work-lost archived coverage {receipt_id} disagrees with archived contract clauses"
+                )
+            if cov_state == COVERAGE_STATE_EMPTY and len(archived_cov_reqs) != 0:
+                errors.append(
+                    f"work-lost tombstone {receipt_id} declares EMPTY_INVENTORY but has {len(archived_cov_reqs)} requirements"
+                )
+            if cov_state == COVERAGE_STATE_PRESENT and len(archived_cov_reqs) == 0:
+                errors.append(
+                    f"work-lost tombstone {receipt_id} declares PRESENT coverage but has 0 requirements"
+                )
+            expected_hl = 0
+            for rid in sorted(set(orig_cov_reqs) & set(archived_cov_reqs)):
+                orig_entry = orig_cov_reqs[rid]
+                arch_entry = archived_cov_reqs[rid]
+                tomb_entry = tomb_by_rid.get(rid)
+                orig_disp = str(orig_entry["disposition"]).upper()
+                was_open = orig_disp not in TERMINAL_DISPOSITIONS
+                if (
+                    arch_entry.get("text") != orig_entry.get("text")
+                    or arch_entry.get("class") != orig_entry.get("class")
+                    or arch_entry.get("actionable") != orig_entry.get("actionable")
+                ):
+                    errors.append(
+                        f"work-lost archived coverage {receipt_id} requirement {rid} metadata/text drift"
+                    )
+                if tomb_entry is not None and tomb_entry.get("text") != orig_entry.get("text"):
+                    errors.append(
+                        f"work-lost tombstone {receipt_id} requirement {rid} text disagrees with original coverage"
+                    )
+                if was_open:
+                    expected_hl += 1
+                    if arch_entry.get("disposition") != HISTORY_LOST_DISPOSITION:
+                        errors.append(
+                            f"work-lost archived coverage {receipt_id} open requirement {rid} drifted to {arch_entry.get('disposition')!r} (must be {HISTORY_LOST_DISPOSITION})"
+                        )
+                    if (
+                        arch_entry.get("prior_disposition") != orig_disp
+                        or arch_entry.get("non_terminal_reason") != WORK_LOST_STATUS
+                        or arch_entry.get("terminal_class") != "non_pass_accepted_loss"
+                        or arch_entry.get("evidence") != event_id
+                    ):
+                        errors.append(
+                            f"work-lost archived coverage {receipt_id} open requirement {rid} accepted-loss binding drift"
+                        )
+                    if tomb_entry is not None and (
+                        tomb_entry.get("disposition") != HISTORY_LOST_DISPOSITION
+                        or tomb_entry.get("prior_disposition") != orig_disp
+                        or tomb_entry.get("was_open") is not True
+                        or tomb_entry.get("terminal_class") != "non_pass_accepted_loss"
+                    ):
+                        errors.append(
+                            f"work-lost tombstone {receipt_id} open requirement {rid} disagrees with archived coverage"
+                        )
+                else:
+                    if arch_entry.get("disposition") != orig_disp:
+                        errors.append(
+                            f"work-lost archived coverage {receipt_id} terminal requirement {rid} disposition drifted from {orig_disp!r} to {arch_entry.get('disposition')!r}"
+                        )
+                    if arch_entry.get("evidence") != orig_entry.get("evidence"):
+                        errors.append(
+                            f"work-lost archived coverage {receipt_id} terminal requirement {rid} evidence drifted"
+                        )
+                    if tomb_entry is not None and (
+                        tomb_entry.get("disposition") != orig_disp
+                        or tomb_entry.get("prior_disposition") != orig_disp
+                        or tomb_entry.get("was_open") is not False
+                        or tomb_entry.get("terminal_class") != "prior_terminal"
+                    ):
+                        errors.append(
+                            f"work-lost tombstone {receipt_id} terminal requirement {rid} disagrees with archived coverage"
+                        )
+            if isinstance(hl_count, int) and not isinstance(hl_count, bool) and hl_count != expected_hl:
+                errors.append(
+                    f"work-lost tombstone {receipt_id} history_lost_requirements mismatch: "
+                    f"recorded={hl_count} expected={expected_hl}"
+                )
+    elif cov_state == COVERAGE_STATE_UNRECOVERABLE:
+        if hl_count is not None:
+            errors.append(
+                f"work-lost tombstone {receipt_id} with COVERAGE_UNRECOVERABLE must record history_lost_requirements=null, got {hl_count!r}"
+            )
+        cov_auth = tomb.get("coverage_loss_authority")
+        if not _valid_authority_binding(cov_auth):
+            errors.append(
+                f"work-lost tombstone {receipt_id} with COVERAGE_UNRECOVERABLE lacks witnessed coverage_loss_authority"
+            )
+        cov_ev = tomb.get("coverage_loss_evidence")
+        if not isinstance(cov_ev, str) or not cov_ev.strip():
+            errors.append(
+                f"work-lost tombstone {receipt_id} with COVERAGE_UNRECOVERABLE lacks coverage_loss_evidence"
+            )
+        if tomb.get("archive_coverage_ref") is not None or tomb.get("archived_coverage_sha256") is not None:
+            errors.append(
+                f"work-lost tombstone {receipt_id} with COVERAGE_UNRECOVERABLE must not claim archived coverage"
+            )
+        if (root / f"{WORK_LOST_DIR}/{receipt_id}.coverage.json").exists():
+            errors.append(
+                f"work-lost receipt {receipt_id} with COVERAGE_UNRECOVERABLE has unexpected archived coverage file"
+            )
+        if archived_contract is not None:
+            clauses = archived_contract.get("clauses") or {}
+            if set(tomb_by_rid) != set(clauses):
+                errors.append(
+                    f"work-lost tombstone {receipt_id} COVERAGE_UNRECOVERABLE requirements disagree with archived contract"
+                )
+            for rid, clause in clauses.items():
+                tomb_entry = tomb_by_rid.get(rid)
+                if tomb_entry is None:
+                    continue
+                if (
+                    tomb_entry.get("text") != clause.get("text")
+                    or tomb_entry.get("disposition") != HISTORY_LOST_DISPOSITION
+                    or tomb_entry.get("prior_disposition") != "UNKNOWN_COVERAGE_LOST"
+                    or tomb_entry.get("was_open") is not True
+                    or tomb_entry.get("terminal_class") != "non_pass_coverage_unrecoverable"
+                ):
+                    errors.append(
+                        f"work-lost tombstone {receipt_id} COVERAGE_UNRECOVERABLE requirement {rid} drift"
+                    )
+
+    # 6. Must be fully detached from the active surface.
+    for active_rel in (
+        f".saipen/intake/active/{receipt_id}.md",
+        f".saipen/intake/active/{receipt_id}.meta.json",
+        f".saipen/intake/coverage/{receipt_id}.json",
+        f".saipen/intake/contracts/{receipt_id}.json",
+    ):
+        if (root / active_rel).exists():
+            errors.append(f"work-lost receipt {receipt_id} still has active artifact {active_rel}")
+    cdir = _contract_dir(root)
+    if cdir.is_dir() and not _is_link_or_reparse(cdir):
+        for rev_path in sorted(cdir.glob(f"{receipt_id}.r*.json")):
+            errors.append(
+                f"work-lost receipt {receipt_id} still has active contract revision {rev_path.name}"
+            )
+    return errors
+
+
+def accepted_work_loss_markers(root: Path | str) -> list[dict]:
+    """Return visible accepted-loss markers for valid ``SOURCE_WORK_LOST`` tombstones."""
+    root = Path(root)
+    if not _index_path(root).is_file():
+        return []
+    try:
+        index = _read_index(root)
+    except (OSError, ValueError):
+        return []
+    markers: list[dict] = []
+    for receipt_id, tomb in sorted((index.get("tombstones") or {}).items()):
+        if not is_work_lost_tombstone(tomb):
+            continue
+        if work_lost_tombstone_errors(root, receipt_id, tomb):
+            continue
+        auth = tomb.get("authority") or {}
+        cov_state = tomb.get("coverage_state", COVERAGE_STATE_PRESENT)
+        if cov_state == COVERAGE_STATE_UNRECOVERABLE:
+            lost_count: int | None = None
+        else:
+            reqs = tomb.get("requirements") or []
+            lost_count = sum(
+                1 for r in reqs if isinstance(r, dict) and r.get("disposition") == HISTORY_LOST_DISPOSITION
+            )
+        markers.append(
+            {
+                "receipt": receipt_id,
+                "lost_work": tomb.get("lost_work"),
+                "authority_kind": auth.get("kind"),
+                "authority_ref": auth.get("ref"),
+                "authority_sha256": auth.get("sha256"),
+                "event_id": tomb.get("event_id"),
+                "coverage_state": cov_state,
+                "requirement_count_known": bool(tomb.get("requirement_count_known", True)),
+                "history_lost_requirements": lost_count,
+                "archive_ref": tomb.get("archive_ref"),
+            }
+        )
+    return markers
 
 
 def _write_refusal(exc: Exception) -> dict:
@@ -118,6 +1149,8 @@ CLAUSE_CLASSES = (
 )
 
 # Dispositions (terminal = enough evidence to close the source).
+HISTORY_LOST_DISPOSITION = "HISTORY_LOST"
+NON_PASS_TERMINAL_DISPOSITIONS = frozenset({HISTORY_LOST_DISPOSITION})
 TERMINAL_DISPOSITIONS = {
     "IMPLEMENTED",
     "VERIFIED",
@@ -127,7 +1160,8 @@ TERMINAL_DISPOSITIONS = {
     "NOT_APPLICABLE",
     "UNAVAILABLE_ENVIRONMENT",
 }
-ALL_DISPOSITIONS = TERMINAL_DISPOSITIONS | {"BLOCKED", "DEFERRED", "UNKNOWN"}
+USER_SETTABLE_DISPOSITIONS = TERMINAL_DISPOSITIONS | {"BLOCKED", "DEFERRED", "UNKNOWN"}
+ALL_DISPOSITIONS = USER_SETTABLE_DISPOSITIONS | set(NON_PASS_TERMINAL_DISPOSITIONS)
 ACTIONABLE_CLASSES = {
     "requirement",
     "invariant",
@@ -296,26 +1330,46 @@ def _exact_authority_record(digest: str) -> tuple[dict, dict]:
     return redaction, authority
 
 
+def _link_or_reparse(info) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
 def _is_link_or_reparse(path: Path) -> bool:
     try:
         info = os.lstat(path)
     except OSError:
         return False
-    return os.path.islink(path) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+    return _link_or_reparse(info)
 
 
 def _safe_path(root: Path, rel: str, *, expect_file: bool = False) -> Path:
-    """Resolve one project-owned intake path without following hostile nodes."""
+    """Resolve one project-owned intake path without following hostile nodes.
+
+    One `lstat` per existing ancestor decides existence, link/reparse topology
+    and directory-ness together. The former `exists()` + `lstat` + `is_dir()`
+    triple asked the filesystem the same question three times on every read,
+    which dominated the ownership-safe read on a memory tree with thousands of
+    receipts."""
     path = owned_target_path(root, rel, kind="source-receipt")
     current = root
     for part in Path(rel).parts[:-1]:
         current = current / part
-        if current.exists() and (_is_link_or_reparse(current) or not current.is_dir()):
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            raise ValueError(f"unreadable source-receipt container: {current}: {exc}") from exc
+        if _link_or_reparse(info) or not stat.S_ISDIR(info.st_mode):
             raise ValueError(f"unsafe source-receipt container: {current}")
-    if path.exists():
+    try:
         info = os.lstat(path)
-        if _is_link_or_reparse(path) or (expect_file and not stat.S_ISREG(info.st_mode)):
-            raise ValueError(f"unsafe source-receipt node: {path}")
+    except FileNotFoundError:
+        return path
+    except OSError as exc:
+        raise ValueError(f"unreadable source-receipt node: {path}: {exc}") from exc
+    if _link_or_reparse(info) or (expect_file and not stat.S_ISREG(info.st_mode)):
+        raise ValueError(f"unsafe source-receipt node: {path}")
     return path
 
 
@@ -555,10 +1609,15 @@ def _decode_index(doc: object) -> dict:
                 # the exact fabrication the retirement path exists to remove.
                 from .retirement import is_retired_tombstone
 
-                if entry.get("status") != CLOSED_STATUS and not is_retired_tombstone(entry):
+                if (
+                    entry.get("status") != CLOSED_STATUS
+                    and not is_retired_tombstone(entry)
+                    and not is_body_lost_tombstone(entry)
+                    and not is_work_lost_tombstone(entry)
+                ):
                     raise ValueError(
                         f"source intake index corrupt: tombstone {receipt_id} is neither "
-                        f"CLOSED nor a retired (INVALID) receipt"
+                        f"CLOSED, retired (INVALID), SOURCE_BODY_LOST, nor SOURCE_WORK_LOST"
                     )
             checked[receipt_id] = entry
         decoded[field] = checked
@@ -999,42 +2058,44 @@ def _relink_authorities(root: Path, work: str, receipt_id: str) -> dict:
     return {"ok": True}
 
 
-def link_work_to(root: Path | str, receipt_id: str, work: str) -> dict:
-    """Canonically add ONE Work to a receipt's durable membership (T-1437).
+def _plan_link_work_to(root: Path | str, receipt_id: str, work: str):
+    """Build a zero-write OperationPlan for `link_work_to` (T-2199).
 
-    Fail closed on an unknown receipt, a Work missing from BOARD, a byte
-    integrity failure, or an invalid identity. Idempotent: a Work already in
-    the membership returns ALREADY_LINKED with zero writes.
+    Plans BOARD projection (including any lossless compaction detail files),
+    receipt metadata membership update, and intake index update into ONE atomic
+    journaled transaction with CAS preconditions on BOARD, body, metadata, and
+    index. Returns ``(OperationPlan, None)`` when work should be linked, or
+    ``(None, outcome_dict)`` for an idempotent ``ALREADY_LINKED`` or refusal.
     """
     root = Path(root)
     if not _valid_receipt_id(receipt_id):
-        return _invalid_receipt_id(receipt_id)
+        return None, _invalid_receipt_id(receipt_id)
     work = str(work or "").strip()
     if not _WORK_ID_RE.match(work):
-        return {
+        return None, {
             "ok": False,
             "code": "INVALID_ID",
             "detail": f"source link needs a T-### Work id, got {work!r}",
         }
     index = _read_index(root)
     if receipt_id not in index.get("active", {}):
-        return {
+        return None, {
             "ok": False,
             "code": "SOURCE_RECEIPT_MISSING",
             "detail": f"{receipt_id} is not on the active intake surface",
         }
     if not _board_has_work(root, work):
-        return {
+        return None, {
             "ok": False,
             "code": "ORPHAN_RECEIPT",
             "detail": f"linked Work {work} is missing from BOARD",
         }
     integrity = verify_integrity(root, receipt_id)
     if not integrity.get("ok"):
-        return integrity
+        return None, integrity
     meta = _read_meta(root, receipt_id) or {}
     if work in linked_works(meta):
-        return {
+        return None, {
             "ok": True,
             "code": "ALREADY_LINKED",
             "receipt": receipt_id,
@@ -1042,24 +2103,171 @@ def link_work_to(root: Path | str, receipt_id: str, work: str) -> dict:
             "linked_work": meta.get("linked_work"),
             "linked_works": sorted(linked_works(meta)),
         }
-    committed = _commit_source_link(
-        root,
-        work,
-        receipt_id,
-        op_id="source-link-"
-        + hashlib.sha256(f"{receipt_id}:{work}".encode("utf-8")).hexdigest()[:16],
+
+    link_op_id = (
+        "source-link-"
+        + hashlib.sha256(f"{receipt_id}:{work}".encode("utf-8")).hexdigest()[:16]
     )
-    if not committed.get("ok"):
-        return committed
-    after = _read_meta(root, receipt_id) or {}
-    return {
+    proposal = _board_link_proposal(root, work, receipt_id, op_id=link_op_id)
+    if not proposal.get("ok"):
+        return None, {
+            "ok": False,
+            "code": proposal.get("code", "ORPHAN_RECEIPT"),
+            "detail": proposal.get("detail"),
+            "linked_work": None,
+        }
+
+    updated_meta = dict(meta)
+    primary = str(updated_meta.get("linked_work") or "").strip()
+    if not primary:
+        updated_meta["linked_work"] = work
+    elif primary != work:
+        extra = sorted(
+            {value for value in (updated_meta.get("linked_works") or []) if str(value).strip()}
+            | {work}
+        )
+        updated_meta["linked_works"] = extra
+
+    updated_index = {
+        **index,
+        "schema_version": SCHEMA_VERSION,
+        "active": {k: dict(v) for k, v in (index.get("active") or {}).items()},
+    }
+    entry = updated_index["active"].get(receipt_id)
+    if entry is None:
+        return None, {
+            "ok": False,
+            "code": "SOURCE_RECEIPT_MISSING",
+            "detail": f"{receipt_id} is not in the active intake index",
+        }
+    entry["linked_work"] = updated_meta.get("linked_work")
+    if updated_meta.get("linked_works"):
+        entry["linked_works"] = list(updated_meta["linked_works"])
+
+    from .journal import hash_bytes
+    from .paths import project_identity as _project_identity
+    from .plan import TargetPlan, build_plan
+
+    def _before(target: Path) -> str:
+        try:
+            return hash_bytes(target.read_bytes())
+        except FileNotFoundError:
+            return ""
+
+    targets: list[TargetPlan] = []
+    preconditions: dict[str, str] = {}
+
+    for ct in proposal["targets"]:
+        owned_target_path(root, ct.path, kind="source BOARD compaction detail")
+        ct_path = _safe_path(root, ct.path)
+        ct_before = getattr(ct, "before_hash", None)
+        if not isinstance(ct_before, str):
+            ct_before = _before(ct_path)
+        ct_after = getattr(ct, "after_hash", None)
+        if not isinstance(ct_after, str):
+            ct_after = hash_bytes(ct.content)
+        targets.append(TargetPlan(ct.path, "generic", ct.content, ct_before, ct_after))
+        preconditions[ct.path] = ct_before
+
+    board_rel = ".saipen/BOARD.md"
+    board_path = _safe_path(root, board_rel, expect_file=True)
+    raw_board = _read_owned_file(
+        root, board_rel, kind="source BOARD authority", max_bytes=_BOARD_MAX
+    )
+    before_board = hash_bytes(raw_board)
+    preconditions[board_rel] = before_board
+    if not (proposal.get("already_linked") and not proposal.get("targets")):
+        document = codec.read_document(board_path, raw=raw_board)
+        board_bytes = document.encode(proposal["board_text"])
+        targets.append(
+            TargetPlan(board_rel, "board", board_bytes, before_board, hash_bytes(board_bytes))
+        )
+
+    meta_rel = f".saipen/intake/active/{receipt_id}.meta.json"
+    index_rel = ".saipen/intake/index.json"
+    meta_path = _safe_path(root, meta_rel, expect_file=True)
+    index_path = _safe_path(root, index_rel, expect_file=True)
+    before_meta = _before(meta_path)
+    before_index = _before(index_path)
+    meta_bytes = _json_bytes(updated_meta)
+    index_bytes = _json_bytes(updated_index)
+    preconditions[meta_rel] = before_meta
+    preconditions[index_rel] = before_index
+    targets.append(
+        TargetPlan(meta_rel, "generic", meta_bytes, before_meta, hash_bytes(meta_bytes))
+    )
+    targets.append(
+        TargetPlan(index_rel, "generic", index_bytes, before_index, hash_bytes(index_bytes))
+    )
+
+    body_rel = f".saipen/intake/active/{receipt_id}.md"
+    body_path = _safe_path(root, body_rel, expect_file=True)
+    if body_path.is_file():
+        preconditions[body_rel] = _before(body_path)
+
+    semantic_request = {"receipt": receipt_id, "work": work}
+    expected = {
         "ok": True,
         "code": "SOURCE_LINKED",
         "receipt": receipt_id,
         "work": work,
-        "linked_work": after.get("linked_work"),
-        "linked_works": sorted(linked_works(after)),
+        "linked_work": updated_meta.get("linked_work"),
+        "linked_works": sorted(linked_works(updated_meta)),
     }
+    plan = build_plan(
+        operation="source.link",
+        agent=_agent_for_intake(root),
+        project_identity=_project_identity(root),
+        semantic_request=semantic_request,
+        preconditions=preconditions,
+        targets=targets,
+        expected=expected,
+        op_id=link_op_id,
+        receipt_metadata=dict(semantic_request),
+    )
+    return plan, None
+
+
+def link_work_to(root: Path | str, receipt_id: str, work: str) -> dict:
+    """Canonically add ONE Work to a receipt's durable membership (T-1437; T-2199).
+
+    Fail closed on an unknown receipt, a Work missing from BOARD, a byte
+    integrity failure, or an invalid identity. Idempotent: a Work already in
+    the membership returns ALREADY_LINKED with zero writes. Commits BOARD,
+    compaction detail files (when needed), receipt metadata, and intake index
+    together through one journaled OperationPlan under the project writer lock.
+    """
+    root = Path(root)
+    try:
+        plan, outcome = _plan_link_work_to(root, receipt_id, work)
+        if outcome is not None:
+            return outcome
+        assert plan is not None
+        from .plan import apply_plan
+
+        committed = apply_plan(root, plan)
+        if not committed.get("ok"):
+            return {
+                "ok": False,
+                "code": committed.get("code", "ORPHAN_RECEIPT"),
+                "op_id": committed.op_id,
+                "receipt": receipt_id,
+                "work": str(work or "").strip(),
+                "detail": committed.get("message")
+                or committed.get("detail", "source linkage transaction did not commit"),
+            }
+        after = _read_meta(root, receipt_id) or {}
+        return {
+            "ok": True,
+            "code": "SOURCE_LINKED",
+            "op_id": committed.op_id,
+            "receipt": receipt_id,
+            "work": str(work or "").strip(),
+            "linked_work": after.get("linked_work"),
+            "linked_works": sorted(linked_works(after)),
+        }
+    except (OSError, PermissionError, ValueError) as exc:
+        return _write_refusal(exc)
 
 
 def _board_work_workable(root: Path, work: str) -> bool:
@@ -1086,41 +2294,36 @@ def _board_work_workable(root: Path, work: str) -> bool:
     return str(ticket.get("section") or "") in ("## TODO", "## DOING")
 
 
-def rebind_work_to(
+def _plan_rebind_work_to(
     root: Path | str,
     receipt_id: str,
     work: str,
     *,
     reason: str,
     authority: str,
-) -> dict:
-    """Re-point a receipt's primary linked Work (ZAICODE audit finding C).
+):
+    """Build a zero-write OperationPlan for `rebind_work_to` (T-2197).
 
-    `link_work_to` (T-1437) is membership-only and never moves a primary;
-    this is the separate authorized mutation for the measured case where the
-    recorded primary row is gone from the BOARD and only a re-point can bring
-    the receipt back to a live owner. Fail closed on an unknown receipt, a
-    target missing from the BOARD or not workable, a missing authority
-    receipt, an invalid reason token, or a no-op rebind; a no-op refuses
-    without a trace. The transaction updates the receipt metadata and the
-    intake index together, records `previous_linked_work`, the reason, the
-    authority and a UTC timestamp in a durable `rebinds` journal, and never
-    rewrites clause coverage, bodies or the retirement state.
+    Validates receipt identity, authority receipt, workable BOARD target,
+    receipt byte integrity, and non-noop state, then prepares exact bytes for
+    both `.saipen/intake/active/<SRC>.meta.json` and `.saipen/intake/index.json`
+    with read-only CAS preconditions on `.saipen/BOARD.md` and the source body.
+    Returns ``(OperationPlan, None)`` or ``(None, refusal_dict)``.
     """
     root = Path(root)
     if not _valid_receipt_id(receipt_id):
-        return _invalid_receipt_id(receipt_id)
+        return None, _invalid_receipt_id(receipt_id)
     work = str(work or "").strip()
     reason = str(reason or "").strip()
     authority = str(authority or "").strip()
     if not _WORK_ID_RE.match(work):
-        return {
+        return None, {
             "ok": False,
             "code": "INVALID_ID",
             "detail": f"source rebind needs a T-### Work id, got {work!r}",
         }
     if not reason or not reason.replace("_", "").isalnum() or reason.upper() != reason:
-        return {
+        return None, {
             "ok": False,
             "code": "VALIDATION_FAILED",
             "detail": (
@@ -1129,14 +2332,14 @@ def rebind_work_to(
             ),
         }
     if not _valid_receipt_id(authority):
-        return {
+        return None, {
             "ok": False,
             "code": "INVALID_ID",
             "detail": f"source rebind needs --authority SRC-###, got {authority!r}",
         }
     index = _read_index(root)
     if receipt_id not in index.get("active", {}):
-        return {
+        return None, {
             "ok": False,
             "code": "SOURCE_RECEIPT_MISSING",
             "detail": f"{receipt_id} is not on the active intake surface",
@@ -1144,7 +2347,7 @@ def rebind_work_to(
     if authority != receipt_id and authority not in index.get("active", {}):
         authority_meta = _read_meta(root, authority)
         if authority_meta is None:
-            return {
+            return None, {
                 "ok": False,
                 "code": "SOURCE_RECEIPT_MISSING",
                 "detail": (
@@ -1153,7 +2356,7 @@ def rebind_work_to(
                 ),
             }
     if not _board_work_workable(root, work):
-        return {
+        return None, {
             "ok": False,
             "code": "ORPHAN_RECEIPT",
             "detail": (
@@ -1163,11 +2366,11 @@ def rebind_work_to(
         }
     integrity = verify_integrity(root, receipt_id)
     if not integrity.get("ok"):
-        return integrity
+        return None, integrity
     meta = _read_meta(root, receipt_id) or {}
     previous = str(meta.get("linked_work") or "").strip()
     if previous == work:
-        return {
+        return None, {
             "ok": False,
             "code": "REBIND_NOOP",
             "detail": f"{receipt_id} already names {work} as its primary Work; refusing a no-op rebind",
@@ -1183,6 +2386,10 @@ def rebind_work_to(
         | {work}
         | ({previous} if previous else set())
     )
+    rebind_op_id = (
+        "source-rebind-"
+        + hashlib.sha256(f"{receipt_id}:{previous}:{work}:{now}".encode("utf-8")).hexdigest()[:16]
+    )
     history = [item for item in (meta.get("rebinds") or []) if isinstance(item, dict)]
     history.append(
         {
@@ -1191,36 +2398,173 @@ def rebind_work_to(
             "reason": reason,
             "authority": authority,
             "at": now,
-            "op_id": "source-rebind-"
-            + hashlib.sha256(f"{receipt_id}:{previous}:{work}:{now}".encode("utf-8")).hexdigest()[:16],
+            "op_id": rebind_op_id,
         }
     )
-    meta["linked_work"] = work
-    meta["linked_works"] = members
-    meta["previous_linked_work"] = previous
-    meta["rebinds"] = history
-    meta["rebound_at"] = now
-    _write_meta(root, receipt_id, meta)
-    index = _read_index(root)
-    entry = index.get("active", {}).get(receipt_id)
-    if entry is not None:
-        entry["linked_work"] = meta.get("linked_work")
-        if meta.get("linked_works"):
-            entry["linked_works"] = list(meta["linked_works"])
-        _write_index(root, index)
-    after = _read_meta(root, receipt_id) or {}
-    return {
+    updated_meta = dict(meta)
+    updated_meta["linked_work"] = work
+    updated_meta["linked_works"] = members
+    updated_meta["previous_linked_work"] = previous
+    updated_meta["rebinds"] = history
+    updated_meta["rebound_at"] = now
+
+    updated_index = {
+        **index,
+        "schema_version": SCHEMA_VERSION,
+        "active": {k: dict(v) for k, v in (index.get("active") or {}).items()},
+    }
+    entry = updated_index["active"].get(receipt_id)
+    if entry is None:
+        return None, {
+            "ok": False,
+            "code": "SOURCE_RECEIPT_MISSING",
+            "detail": f"{receipt_id} is not on the active intake surface",
+        }
+    entry["linked_work"] = updated_meta.get("linked_work")
+    if updated_meta.get("linked_works"):
+        entry["linked_works"] = list(updated_meta["linked_works"])
+
+    from .journal import hash_bytes
+    from .paths import project_identity as _project_identity
+    from .plan import TargetPlan, build_plan
+
+    meta_rel = f".saipen/intake/active/{receipt_id}.meta.json"
+    index_rel = ".saipen/intake/index.json"
+    meta_path = _safe_path(root, meta_rel, expect_file=True)
+    index_path = _safe_path(root, index_rel, expect_file=True)
+    meta_bytes = _json_bytes(updated_meta)
+    index_bytes = _json_bytes(updated_index)
+
+    def _before(target: Path) -> str:
+        try:
+            return hash_bytes(target.read_bytes())
+        except FileNotFoundError:
+            return ""
+
+    before_meta = _before(meta_path)
+    before_index = _before(index_path)
+    preconditions = {
+        meta_rel: before_meta,
+        index_rel: before_index,
+    }
+    for dep_rel in (".saipen/BOARD.md", f".saipen/intake/active/{receipt_id}.md"):
+        dep_path = _safe_path(root, dep_rel, expect_file=True)
+        if dep_path.is_file():
+            preconditions[dep_rel] = _before(dep_path)
+
+    semantic_request = {
+        "receipt": receipt_id,
+        "from": previous,
+        "to": work,
+        "reason": reason,
+        "authority": authority,
+    }
+    expected = {
         "ok": True,
         "code": "SOURCE_REBOUND",
         "receipt": receipt_id,
         "work": work,
         "previous_linked_work": previous,
-        "linked_work": after.get("linked_work"),
-        "linked_works": sorted(linked_works(after)),
+        "linked_work": work,
+        "linked_works": members,
         "rebinds": len(history),
         "reason": reason,
         "authority": authority,
     }
+    plan = build_plan(
+        operation="source.rebind",
+        agent=_agent_for_intake(root),
+        project_identity=_project_identity(root),
+        semantic_request=semantic_request,
+        preconditions=preconditions,
+        targets=[
+            TargetPlan(
+                meta_rel,
+                "generic",
+                meta_bytes,
+                before_meta,
+                hash_bytes(meta_bytes),
+            ),
+            TargetPlan(
+                index_rel,
+                "generic",
+                index_bytes,
+                before_index,
+                hash_bytes(index_bytes),
+            ),
+        ],
+        expected=expected,
+        op_id=rebind_op_id,
+        receipt_metadata=dict(semantic_request),
+    )
+    return plan, None
+
+
+def rebind_work_to(
+    root: Path | str,
+    receipt_id: str,
+    work: str,
+    *,
+    reason: str,
+    authority: str,
+) -> dict:
+    """Re-point a receipt's primary linked Work (ZAICODE audit finding C; T-2197).
+
+    `link_work_to` (T-1437) is membership-only and never moves a primary;
+    this is the separate authorized mutation for the measured case where the
+    recorded primary row is gone from the BOARD and only a re-point can bring
+    the receipt back to a live owner. Fail closed on an unknown receipt, a
+    target missing from the BOARD or not workable, a missing authority
+    receipt, an invalid reason token, or a no-op rebind; a no-op refuses
+    without a trace. The transaction commits receipt metadata and the intake
+    index together through a journaled OperationPlan under the project writer
+    lock with CAS preconditions on BOARD, body, metadata, and index, records
+    `previous_linked_work`, the reason, the authority and a UTC timestamp in a
+    durable `rebinds` journal, and never rewrites clause coverage, bodies or
+    the retirement state.
+    """
+    root = Path(root)
+    try:
+        plan, refusal = _plan_rebind_work_to(
+            root,
+            receipt_id,
+            work,
+            reason=reason,
+            authority=authority,
+        )
+        if refusal is not None:
+            return refusal
+        assert plan is not None
+        from .plan import apply_plan
+
+        committed = apply_plan(root, plan)
+        if not committed.get("ok"):
+            return {
+                "ok": False,
+                "code": committed.get("code", "VALIDATION_FAILED"),
+                "op_id": committed.op_id,
+                "receipt": receipt_id,
+                "work": str(work or "").strip(),
+                "detail": committed.get("message")
+                or committed.get("detail", "plan apply failed"),
+            }
+        after = _read_meta(root, receipt_id) or {}
+        history = [item for item in (after.get("rebinds") or []) if isinstance(item, dict)]
+        return {
+            "ok": True,
+            "code": "SOURCE_REBOUND",
+            "op_id": committed.op_id,
+            "receipt": receipt_id,
+            "work": str(work or "").strip(),
+            "previous_linked_work": plan.expected.get("previous_linked_work", ""),
+            "linked_work": after.get("linked_work"),
+            "linked_works": sorted(linked_works(after)),
+            "rebinds": len(history),
+            "reason": str(reason or "").strip(),
+            "authority": str(authority or "").strip(),
+        }
+    except (OSError, PermissionError, ValueError) as exc:
+        return _write_refusal(exc)
 
 
 def _board_source_links(root: Path) -> dict[str, set[str]]:
@@ -1446,7 +2790,20 @@ def _validate_contract_coverage(receipt_id: str, contract: object, coverage: obj
             raise ValueError(
                 f"source {receipt_id} Contract clause {rid} has extra or missing fields"
             )
-        if set(entry) != {
+        # The core seven are mandatory; the evidence-fitness fields are
+        # OPTIONAL and are written by the same module that reads them
+        # (`source disp --evidence-class` persists `actual_evidence_class`,
+        # `coverage_summary` reads all four). Requiring exact equality here
+        # made those fields a CONTRACT_DRIFT trap: a clause whose evidence
+        # genuinely declares a non-unit class could never pass a boundary
+        # gate. Absent when unused, so an untouched ledger is unchanged.
+        _OPTIONAL_ENTRY_FIELDS = {
+            "environment_evidence",
+            "actual_evidence_class",
+            "required_evidence_class",
+            "evidence_payload",
+        }
+        if not {
             "class",
             "text",
             "actionable",
@@ -1454,7 +2811,15 @@ def _validate_contract_coverage(receipt_id: str, contract: object, coverage: obj
             "work",
             "evidence",
             "verification",
-        }:
+        }.issubset(entry) or not set(entry).issubset({
+            "class",
+            "text",
+            "actionable",
+            "disposition",
+            "work",
+            "evidence",
+            "verification",
+        } | _OPTIONAL_ENTRY_FIELDS):
             raise ValueError(
                 f"source {receipt_id} coverage clause {rid} has extra or missing fields"
             )
@@ -1610,6 +2975,70 @@ def _next_receipt_id(root: Path, index: dict) -> str:
     return f"SRC-{value:03d}"
 
 
+#: Content-addressed preservation of the host's delivered original bytes.
+_ATTACHMENT_REL = ".saipen/intake/attachments"
+
+
+def _attachment_identity(attachment: dict | None) -> dict | None:
+    """The host delivery identity, or None when absent/malformed.
+
+    ``{delivery, path, sha256, size_bytes}`` is what a host can honestly say
+    about an attachment; nothing here claims the bytes are operator-authored.
+    """
+    if not isinstance(attachment, dict):
+        return None
+    path = str(attachment.get("path") or "").strip()
+    digest = str(attachment.get("sha256") or "").strip().lower()
+    size = attachment.get("size_bytes", attachment.get("size"))
+    if not path or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return None
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        return None
+    return {
+        "delivery": str(attachment.get("delivery") or "host_file"),
+        "path": path,
+        "sha256": digest,
+        "size_bytes": size,
+        "preserved": f"{_ATTACHMENT_REL}/{digest}",
+    }
+
+
+def _preserve_attachment_bytes(root: Path, record: dict | None) -> None:
+    """Copy the delivered bytes to the content-addressed sidecar, once.
+
+    Best-effort and honest: a delivery whose file is gone, or whose bytes no
+    longer hash to the recorded digest, is still described by the metadata but
+    never fabricated. The sidecar path is deterministic from the digest, so a
+    retry is idempotent and a queued request keeps its original source even
+    when requirement derivation is deferred.
+    """
+    if record is None:
+        return
+    target = root / _ATTACHMENT_REL / record["sha256"]
+    if target.is_file():
+        try:
+            existing = target.read_bytes()
+        except OSError:
+            existing = b""
+        if hashlib.sha256(existing).hexdigest() == record["sha256"]:
+            return
+    try:
+        raw = Path(record["path"]).read_bytes()
+    except OSError:
+        return
+    if hashlib.sha256(raw).hexdigest() != record["sha256"]:
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = target.with_name(target.name + f".{os.getpid()}.tmp")
+    try:
+        staging.write_bytes(raw)
+        os.replace(staging, target)
+    finally:
+        with contextlib.suppress(OSError):
+            if staging.exists():
+                staging.unlink()
+
+
 def capture(
     root: Path | str,
     body: str,
@@ -1622,6 +3051,7 @@ def capture(
     newline_normalization: str = "none",
     request_provenance: dict | None = None,
     projection_policy: str = PROJECTION_WORK,
+    attachment: dict | None = None,
 ) -> dict:
     """Capture an authoritative source VERBATIM before any interpretation.
 
@@ -1630,6 +3060,15 @@ def capture(
     then metadata, then the index -- so a crash after the body leaves a
     detectable orphan that recovery can reconcile, and a crash before any
     durable write loses nothing.
+
+    ``attachment`` (SRC-490 R003, T-2330): the host's own delivery of the
+    original bytes -- ``{delivery, path, sha256, size_bytes}``. The raw bytes
+    are preserved verbatim under ``.saipen/intake/attachments/<sha256>``
+    immediately, BEFORE any derivation, so a queued request keeps its original
+    source even when its requirements are derived later. The receipt body
+    remains the exact text this intake was handed; the attachment identity is
+    recorded beside it and never claims operator authorship the delivery did
+    not prove.
     """
     root = Path(root)
     if not isinstance(body, str) or not body:
@@ -1799,6 +3238,9 @@ def capture(
                 if isinstance(request_provenance, dict)
                 else {"witness": "model_supplied"},
             }
+            attachment_record = _attachment_identity(attachment)
+            if attachment_record is not None:
+                meta["operator_attachment"] = attachment_record
             if projection_policy != PROJECTION_WORK:
                 # Typed, explicit and additive: only a non-default policy is
                 # recorded, so every historical receipt keeps its exact shape
@@ -1834,6 +3276,10 @@ def capture(
                 meta = existing["meta"]
             else:
                 _write_meta(root, receipt_id, meta)
+            # SRC-490 R003: preserve the ORIGINAL delivered bytes beside the
+            # receipt immediately, before any derivation. Content-addressed, so
+            # a retry is idempotent and a queued request never loses its source.
+            _preserve_attachment_bytes(root, attachment_record)
             _write_contract(
                 root,
                 receipt_id,
@@ -2133,11 +3579,25 @@ def validate_disposition_request(
     """
     if not _valid_receipt_id(receipt_id):
         return None, _invalid_receipt_id(receipt_id)
-    if disposition not in ALL_DISPOSITIONS:
+    if disposition in NON_PASS_TERMINAL_DISPOSITIONS:
         return None, {
             "ok": False,
             "code": "VALIDATION_FAILED",
-            "detail": f"disposition {disposition!r}",
+            "detail": (
+                f"disposition {disposition!r} is reserved for authority-witnessed work-loss "
+                f"acceptance (`saipen source accept-work-loss {receipt_id} --work <T-###> "
+                "--authority <SRC-###>`); allowed `source disp` values: "
+                + ", ".join(sorted(USER_SETTABLE_DISPOSITIONS))
+            ),
+        }
+    if disposition not in USER_SETTABLE_DISPOSITIONS:
+        return None, {
+            "ok": False,
+            "code": "VALIDATION_FAILED",
+            "detail": (
+                f"disposition {disposition!r} is invalid; allowed values: "
+                + ", ".join(sorted(USER_SETTABLE_DISPOSITIONS))
+            ),
         }
     if re.fullmatch(r"R\d+", rid):
         rid = f"{receipt_id}:{rid}"
@@ -2365,6 +3825,244 @@ def add_requirements(root: Path | str, receipt_id: str, clauses: list[dict]) -> 
         return _write_refusal(exc)
 
 
+def repair_contract_head(root: Path | str, receipt_id: str, *, dry_run: bool = False) -> dict:
+    """Recover a Contract head reset to the seed residue while revisions survive.
+
+    Measured defect (T-2012/SRC-383): the canonical head was rewritten to the
+    seed residue (revision 0, empty clauses, no derived_at) ten days after
+    revisions r001..r006 had been committed. Every Contract re-read then
+    answered CONTRACT_DRIFT, the owning Work could not leave SCOUT, and
+    retiring the receipt under live Work is refused by design (T-1476) -- a
+    deadlock with no canonical verb.
+
+    This verb repairs ONLY that exact shape: the head is the seed residue, the
+    ACTIVE revision chain is contiguous r001..rN and identity-valid, and the
+    coverage ledger carries no requirements. It restores the head to the
+    newest revision's exact bytes and rebuilds the coverage skeleton with
+    UNKNOWN dispositions -- old dispositions are unrecoverable and are never
+    invented. A developed head, a broken chain, a populated coverage or a
+    digest mismatch refuses with zero writes.
+    """
+    root = Path(root)
+    if not _valid_receipt_id(receipt_id):
+        return _invalid_receipt_id(receipt_id)
+    receipt_id = receipt_id.upper()
+    try:
+        meta = _read_meta(root, receipt_id)
+        if not meta or str(meta.get("status")) != ACTIVE_STATUS:
+            return {
+                "ok": False,
+                "code": "NOT_ACTIVE_SOURCE",
+                "receipt": receipt_id,
+                "detail": "repair-contract only restores an ACTIVE receipt's head",
+            }
+        identity = verify_integrity(root, receipt_id)
+        if not identity.get("ok"):
+            return identity
+        contract = _read_contract(root, receipt_id)
+        if contract is None:
+            return {
+                "ok": False,
+                "code": "CONTRACT_ABSENT",
+                "receipt": receipt_id,
+                "detail": "no canonical Contract file to repair",
+            }
+        coverage = _read_coverage(root, receipt_id)
+        if contract.get("source_sha256") != meta.get("source_sha256"):
+            return {
+                "ok": False,
+                "code": "CONTRACT_DRIFT",
+                "receipt": receipt_id,
+                "detail": "active Contract digest differs from the receipt metadata",
+            }
+        if _active_contract_state(contract) != _RECOVERED_CONTRACT_RESIDUE:
+            integrity = _contract_integrity(root, receipt_id, meta)
+            if integrity.get("ok"):
+                return {"ok": True, "code": "ALREADY_COHERENT", "receipt": receipt_id}
+            return {
+                "ok": False,
+                "code": "CONTRACT_DRIFT",
+                "receipt": receipt_id,
+                "detail": "Contract is developed but its ledger is incoherent; "
+                "repair-contract restores only a seed-residue head",
+            }
+        if coverage.get("requirements"):
+            return {
+                "ok": False,
+                "code": "CONTRACT_DRIFT",
+                "receipt": receipt_id,
+                "detail": "coverage already carries requirements; refusing to rebuild it",
+            }
+        contract_dir = _contract_dir(root)
+        revisions: dict[int, dict] = {}
+        for path in sorted(contract_dir.glob(f"{receipt_id}.r*.json")):
+            match = re.fullmatch(rf"{re.escape(receipt_id)}\.r(\d+)\.json", path.name)
+            if not match:
+                continue
+            number = int(match.group(1))
+            if not path.is_file() or _is_link_or_reparse(path):
+                return {
+                    "ok": False,
+                    "code": "CONTRACT_DRIFT",
+                    "receipt": receipt_id,
+                    "detail": f"revision r{number:03d} is not a regular file",
+                }
+            rel = path.relative_to(root).as_posix()
+            raw = _read_owned_file(root, rel, kind="source Contract revision", max_bytes=_LEDGER_MAX)
+            try:
+                value = json.loads(raw.decode("utf-8-sig"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                return {
+                    "ok": False,
+                    "code": "CONTRACT_DRIFT",
+                    "receipt": receipt_id,
+                    "detail": f"revision r{number:03d} is unreadable: {exc}",
+                }
+            revisions[number] = value
+        if not revisions:
+            return {
+                "ok": False,
+                "code": "CONTRACT_ABSENT",
+                "receipt": receipt_id,
+                "detail": "no surviving revision to restore the head from",
+            }
+        numbers = sorted(revisions)
+        if numbers != list(range(1, numbers[-1] + 1)):
+            return {
+                "ok": False,
+                "code": "CONTRACT_DRIFT",
+                "receipt": receipt_id,
+                "detail": f"surviving revision chain is not contiguous: found {numbers}",
+            }
+        previous: set[str] = set()
+        for number in numbers:
+            revision = revisions[number]
+            if (
+                not isinstance(revision, dict)
+                or revision.get("derived_from") != receipt_id
+                or revision.get("schema_version") != contract.get("schema_version")
+                or revision.get("source_sha256") != meta.get("source_sha256")
+                or revision.get("interpretation_revision") != number
+                or not isinstance(revision.get("clauses"), dict)
+            ):
+                return {
+                    "ok": False,
+                    "code": "CONTRACT_DRIFT",
+                    "receipt": receipt_id,
+                    "detail": f"revision r{number:03d} identity is invalid",
+                }
+            if not previous.issubset(set(revision["clauses"])):
+                return {
+                    "ok": False,
+                    "code": "CONTRACT_DRIFT",
+                    "receipt": receipt_id,
+                    "detail": f"revision r{number:03d} drops a clause its predecessor carried",
+                }
+            previous = set(revision["clauses"])
+        restored = revisions[numbers[-1]]
+        if not restored["clauses"]:
+            return {
+                "ok": False,
+                "code": "CONTRACT_DRIFT",
+                "receipt": receipt_id,
+                "detail": "the newest surviving revision carries no clauses",
+            }
+        ledger = {"requirements": {}, "schema_version": 1}
+        for rid, clause in restored["clauses"].items():
+            if not isinstance(clause, dict) or "when_environment" in clause:
+                return {
+                    "ok": False,
+                    "code": "CONTRACT_DRIFT",
+                    "receipt": receipt_id,
+                    "detail": f"clause {rid} cannot be rebuilt into a coverage entry",
+                }
+            ledger["requirements"][rid] = {
+                "class": clause.get("class"),
+                "text": clause.get("text"),
+                "actionable": clause.get("actionable"),
+                "disposition": "UNKNOWN",
+                "work": meta.get("linked_work"),
+                "evidence": None,
+                "verification": None,
+            }
+        try:
+            _validate_contract_coverage(receipt_id, restored, ledger)
+            _contract_revision_integrity(root, receipt_id, restored)
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "code": "CONTRACT_DRIFT", "receipt": receipt_id, "detail": str(exc)}
+        if dry_run:
+            return {
+                "ok": True,
+                "code": "CONTRACT_HEAD_REPAIR_PLAN",
+                "receipt": receipt_id,
+                "revision": numbers[-1],
+                "clauses": sorted(restored["clauses"]),
+                "dry_run": True,
+            }
+        from .journal import hash_bytes
+        from .paths import project_identity as _project_identity
+        from .plan import TargetPlan, apply_plan, build_plan
+
+        contract_rel = f".saipen/intake/contracts/{receipt_id}.json"
+        coverage_rel = f".saipen/intake/coverage/{receipt_id}.json"
+        contract_path = _safe_path(root, contract_rel, expect_file=True)
+        coverage_path = _safe_path(root, coverage_rel, expect_file=True)
+        head_before = hash_bytes(contract_path.read_bytes())
+        coverage_before = hash_bytes(coverage_path.read_bytes())
+        head_bytes = _json_bytes(restored)
+        coverage_bytes = _json_bytes(ledger)
+        plan = build_plan(
+            operation="source.contract_head_repair",
+            agent=_agent_for_intake(root),
+            project_identity=_project_identity(root),
+            semantic_request={
+                "receipt": receipt_id,
+                "revision": numbers[-1],
+                "clauses": sorted(restored["clauses"]),
+            },
+            preconditions={contract_rel: head_before, coverage_rel: coverage_before},
+            targets=[
+                TargetPlan(
+                    contract_rel,
+                    "contract",
+                    head_bytes,
+                    head_before,
+                    hash_bytes(head_bytes),
+                ),
+                TargetPlan(
+                    coverage_rel,
+                    "coverage",
+                    coverage_bytes,
+                    coverage_before,
+                    hash_bytes(coverage_bytes),
+                ),
+            ],
+            expected={
+                "ok": True,
+                "code": "CONTRACT_HEAD_REPAIRED",
+                "receipt": receipt_id,
+                "revision": numbers[-1],
+            },
+        )
+        committed = apply_plan(root, plan)
+        if not committed.get("ok"):
+            return {
+                "ok": False,
+                "code": committed.get("code", "VALIDATION_FAILED"),
+                "receipt": receipt_id,
+                "detail": committed.get("message") or committed.get("detail", "plan apply failed"),
+            }
+        return {
+            "ok": True,
+            "code": "CONTRACT_HEAD_REPAIRED",
+            "receipt": receipt_id,
+            "revision": numbers[-1],
+            "clauses": sorted(restored["clauses"]),
+        }
+    except (OSError, PermissionError, ValueError) as exc:
+        return _write_refusal(exc)
+
+
 def _probe_environment_absence(environment: str) -> dict:
     """Mechanically prove a registry-declared host runtime is absent.
 
@@ -2423,6 +4121,558 @@ def _probe_environment_absence(environment: str) -> dict:
     return {"ok": True, "code": "ENVIRONMENT_ABSENT", "proof": proof}
 
 
+def _plan_set_disposition(
+    root: Path | str,
+    receipt_id: str,
+    rid: str,
+    disposition: str,
+    *,
+    work: str | None = None,
+    evidence: str | None = None,
+    verification: str | None = None,
+    environment: str | None = None,
+):
+    """Pure PLAN for set_disposition: validate and build one journaled OperationPlan (TEST-29-F2)."""
+    root = Path(root)
+    normalized_rid, refusal = validate_disposition_request(receipt_id, rid, disposition)
+    if refusal is not None:
+        return None, refusal
+    assert normalized_rid is not None
+    rid = normalized_rid
+    integrity = verify_integrity(root, receipt_id)
+    if not integrity["ok"]:
+        return None, integrity
+    ledger = _read_coverage(root, receipt_id)
+    if rid not in ledger["requirements"]:
+        return None, {
+            "ok": False,
+            "code": "VALIDATION_FAILED",
+            "detail": f"unknown requirement {rid}",
+        }
+    entry = ledger["requirements"][rid]
+    environment_proof = None
+    if disposition == "UNAVAILABLE_ENVIRONMENT":
+        contract = _read_contract(root, receipt_id) or {}
+        clause = (contract.get("clauses") or {}).get(rid) or {}
+        declared = str(clause.get("when_environment") or "").strip()
+        if not environment or declared != environment:
+            return None, {
+                "ok": False,
+                "code": "ENVIRONMENT_WAIVER_REFUSED",
+                "detail": (
+                    "UNAVAILABLE_ENVIRONMENT requires a matching structured "
+                    "when_environment clause and --environment probe"
+                ),
+            }
+        probed = _probe_environment_absence(environment)
+        if not probed.get("ok"):
+            return None, probed
+        environment_proof = probed["proof"]
+        evidence = evidence or f"mechanical environment absence probe: {environment}"
+    if disposition in TERMINAL_DISPOSITIONS and entry.get("actionable", True):
+        if not evidence or not str(evidence).strip():
+            return None, {
+                "ok": False,
+                "code": "VALIDATION_FAILED",
+                "detail": "terminal actionable disposition requires evidence",
+            }
+        if disposition in {"IMPLEMENTED", "VERIFIED"}:
+            if not verification or not str(verification).strip():
+                return None, {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": "implemented/verified disposition requires verification",
+                }
+            v_clean = str(verification).strip().lower()
+            if v_clean in {"pass", "passed", "ok", "true", "yes", "done", "test", "verified", "lifecycle progression"}:
+                return None, {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": "verification requires concrete proof (command, assertion, record, or event citation)",
+                }
+
+            evidence_str = str(evidence or "")
+            # Citing another Source is not the same claim as passing its
+            # receipt off as this one's. A manual or upstream reconciliation
+            # legitimately names the Source it amends; only a command-backed
+            # proof turns that citation into an identity claim about this
+            # receipt, so only that case is refused.
+            v_str = str(verification or "")
+            is_external_or_manual = any(
+                token in evidence_str.lower() or token in v_str.lower()
+                for token in (
+                    "external",
+                    "manual",
+                    "external_host",
+                    "external_provenance",
+                    "upstream",
+                    "ex-",
+                    "reconcile",
+                )
+            ) and not any(
+                cmd_token in v_clean
+                for cmd_token in (
+                    "python ",
+                    "unittest",
+                    "pytest",
+                    "test_runner",
+                    "run_tests",
+                )
+            )
+            foreign_rcpt = re.findall(r"\bSRC-\d+\b", evidence_str)
+            if not is_external_or_manual:
+                for frcpt in foreign_rcpt:
+                    if frcpt != receipt_id:
+                        return None, {
+                            "ok": False,
+                            "code": "EVIDENCE_IDENTITY_MISMATCH",
+                            "detail": f"evidence references foreign source receipt {frcpt} instead of {receipt_id}",
+                        }
+
+            # Test G: Requirement source changed after interpretation
+            contract = _read_contract(root, receipt_id) or {}
+            meta = _read_meta(root, receipt_id) or {}
+            if contract.get("source_sha256") and contract.get("source_sha256") != meta.get("source_sha256"):
+                return None, {
+                    "ok": False,
+                    "code": "SOURCE_CORRUPTION",
+                    "detail": "source body changed after contract interpretation",
+                }
+
+            clause = (contract.get("clauses") or {}).get(rid) or {}
+            clause_text = str(clause.get("text") or "").lower()
+
+            multipart_source = str(clause.get("text") or "")
+            if is_request_clause(root, receipt_id, rid):
+                body_read = read_body(root, receipt_id)
+                if body_read.get("ok") and body_read.get("body"):
+                    multipart_source = multipart_source + "\n" + str(body_read["body"])
+            multipart = _multipart_reference_refusal(
+                receipt_id,
+                rid,
+                multipart_source,
+                evidence=evidence,
+                verification=verification,
+                work=work,
+            )
+            if multipart is not None:
+                return None, multipart
+
+            multi_receipt = _multi_receipt_generic_refusal(
+                root,
+                receipt_id,
+                rid,
+                work=work,
+                evidence=evidence,
+                verification=verification,
+            )
+            if multi_receipt is not None:
+                return None, multi_receipt
+
+            # Test D: Generic Core PASS used to claim live host acceptance.
+            # A unit or core-suite run observes the code, not the host, so no
+            # amount of it can satisfy a clause that asks for a live
+            # observation. That is a SCOPE refusal, and it is decided before
+            # the oracle files are looked up: "this proof cannot ever count"
+            # outranks "the file you named is missing".
+            is_live_acceptance = any(
+                term in clause_text
+                for term in (
+                    "live acceptance",
+                    "live vendor",
+                    "live host",
+                    "host acceptance",
+                    "live session",
+                )
+            )
+            is_generic_core_pass = any(term in v_clean for term in ("core-unit", "core_unit", "unittest discover", "core suite", "discover -s tools", "aggregate pass", "aggregate core pass"))
+            is_unit_proof = is_generic_core_pass or any(
+                term in v_clean
+                for term in ("unittest", "pytest", "run_tests", "test_runner")
+            )
+            if is_live_acceptance and is_unit_proof:
+                return None, {
+                    "ok": False,
+                    "code": "EVIDENCE_SCOPE_TOO_WEAK",
+                    "detail": (
+                        f"live vendor/host acceptance clause {rid} cannot be "
+                        f"satisfied by a unit or core-suite PASS: authentic "
+                        f"live receipt required"
+                    ),
+                }
+
+            # Test H: Partial fulfillment of one large section
+            if any(term in v_clean or term in evidence_str.lower() for term in ("partial fulfillment", "partially verified", "incomplete fulfillment", "partial proof", "subset only")):
+                return None, {
+                    "ok": False,
+                    "code": "PARTIAL_FULFILLMENT_REFUSED",
+                    "detail": f"partial fulfillment cannot satisfy complete section requirement {rid}",
+                }
+
+            # Test E: Missing external runtime evidence
+            if clause.get("when_environment") and not environment and "environment_evidence" not in entry and "probe" not in v_clean:
+                return None, {
+                    "ok": False,
+                    "code": "ENVIRONMENT_WAIVER_REFUSED",
+                    "detail": f"requirement {rid} requires external runtime evidence",
+                }
+
+            # Test C: Correct test evidence bound to an unrelated requirement
+            m_test = re.search(r"test_[a-z0-9_]+\.py", v_clean)
+            if m_test:
+                test_file = m_test.group(0)
+                test_topic_words = set(re.findall(r"[a-z0-9]+", test_file)) - {"test", "py"}
+                clause_words = set(re.findall(r"[a-z0-9]+", clause_text))
+                known_domains = {"intake", "parser", "revalidation", "external", "reconciliation", "matrix", "host", "adapter"}
+                clause_domains = clause_words & known_domains
+                test_domains = test_topic_words & known_domains
+                if clause_domains and test_domains and not (clause_domains & test_domains):
+                    return None, {
+                        "ok": False,
+                        "code": "EVIDENCE_UNRELATED",
+                        "detail": f"test evidence in {verification!r} is unrelated to requirement {rid}",
+                    }
+
+            # Mechanical verification authentication
+            v_str = str(verification or "")
+            test_files = (
+                re.findall(r"([a-zA-Z0-9_\-\\/]+\.py\b)", v_str)
+                or re.findall(r"\btest_[a-zA-Z0-9_]+\.py\b", v_str)
+                or re.findall(r"\btest_[a-zA-Z0-9_]+\.py\b", evidence_str)
+            )
+            is_test_execution_claim = bool(
+                test_files
+                or "record:" in v_str
+                or ".saipen/evidence/" in v_str
+                or ".saipen/evidence/" in evidence_str
+            )
+            if is_test_execution_claim:
+                for tf in test_files:
+                    p = Path(tf)
+                    search_paths = [
+                        p,
+                        root / p,
+                        root / "tools" / p.name,
+                        root / "tests" / p.name,
+                    ]
+                    if not any(sp.is_file() for sp in search_paths):
+                        return None, {
+                            "ok": False,
+                            "code": "EVIDENCE_NOT_FOUND",
+                            "detail": f"referenced test file {tf!r} does not exist on disk",
+                        }
+
+                receipt_file = None
+                rec_match = (
+                    re.search(r"record:\s*(\S+)", v_str)
+                    or re.search(r"(\.saipen[\\/]evidence[\\/]\S+\.json)", v_str)
+                    or re.search(r"(\.saipen[\\/]evidence[\\/]\S+\.json)", evidence_str)
+                )
+                if rec_match:
+                    rel = rec_match.group(1).replace("\\", "/")
+                    cand = root / rel
+                    if cand.is_file():
+                        receipt_file = cand
+                elif evidence_str.endswith(".json"):
+                    cand = root / evidence_str.replace("\\", "/")
+                    if cand.is_file():
+                        receipt_file = cand
+
+                if not receipt_file:
+                    ev_dir = root / ".saipen" / "evidence"
+                    if ev_dir.is_dir():
+                        for jf in ev_dir.rglob("*.json"):
+                            try:
+                                data = json.loads(jf.read_text(encoding="utf-8"))
+                                oracles = [
+                                    Path(f).name for f in data.get("oracle_files", [])
+                                ]
+                                cmd = " ".join(str(x) for x in data.get("command", []))
+                                matches = any(
+                                    Path(tf).name in oracles or Path(tf).name in cmd
+                                    for tf in test_files
+                                ) or bool(
+                                    test_files
+                                    and test_files[0] in str(data.get("verifier", ""))
+                                )
+                                if not matches:
+                                    continue
+                                # T-199: a carrier that names another ticket is
+                                # never evidence for this Work; keep scanning
+                                # instead of adopting it and refusing later.
+                                carrier_ticket = str(data.get("ticket") or "").strip()
+                                if work and carrier_ticket and carrier_ticket != work:
+                                    continue
+                                receipt_file = jf
+                                break
+                            except Exception:
+                                continue
+
+                if not receipt_file:
+                    test_target = Path(test_files[0]).name if test_files else Path(str(verification or "")).name
+                    target_work = work or "<T-###>"
+                    command = f"python tools/core_unit.py focused {target_work} --pattern {test_target}"
+                    return None, {
+                        "ok": False,
+                        "code": "EVIDENCE_UNAUTHENTICATED",
+                        "detail": (
+                            f"no authentic execution receipt found proving execution of "
+                            f"{test_files[0] if test_files else verification}; "
+                            f"to produce an authentic receipt for live Work run: {command}"
+                        ),
+                        "canonical_next_command": command,
+                    }
+
+                try:
+                    raw_bytes = receipt_file.read_bytes()
+                    receipt_data = json.loads(raw_bytes.decode("utf-8"))
+                except Exception as exc:
+                    return None, {
+                        "ok": False,
+                        "code": "EVIDENCE_CORRUPTION",
+                        "detail": f"execution receipt {receipt_file.name} is corrupt: {exc}",
+                    }
+
+                # A carrier that records its own invalidation is not evidence.
+                # Both markers fail closed: they can only refuse a disposition,
+                # never support one, so honouring them cannot widen any gate.
+                if receipt_data.get("tampered") is True:
+                    return None, {
+                        "ok": False,
+                        "code": "EVIDENCE_CORRUPTION",
+                        "detail": (
+                            f"execution receipt {receipt_file.name} is marked "
+                            f"tampered; it cannot prove execution"
+                        ),
+                    }
+                if receipt_data.get("stale") is True:
+                    return None, {
+                        "ok": False,
+                        "code": "EVIDENCE_STALE",
+                        "detail": (
+                            f"execution receipt {receipt_file.name} is marked "
+                            f"stale; it no longer describes the current tree"
+                        ),
+                    }
+                # One execution discharges the clause it was bound to, not
+                # every clause of the Source. A carrier that names its clause
+                # cannot be reused for a sibling.
+                bound_req = (
+                    receipt_data.get("requirement")
+                    or receipt_data.get("target_clause")
+                    or receipt_data.get("clause")
+                )
+                if bound_req and str(bound_req).strip() not in (
+                    rid,
+                    rid.split(":")[-1],
+                ):
+                    return None, {
+                        "ok": False,
+                        "code": "EVIDENCE_UNRELATED",
+                        "detail": (
+                            f"execution receipt is bound to requirement "
+                            f"{bound_req}, not {rid}"
+                        ),
+                    }
+
+                proven_oracles = None
+                try:
+                    relative = receipt_file.resolve(strict=True).relative_to(
+                        root.resolve()
+                    ).as_posix()
+                    if relative.startswith(".saipen/evidence/regression/"):
+                        from . import regression_execution
+
+                        authenticated = regression_execution.authenticated_record(
+                            root, relative
+                        )
+                        if authenticated is not None and authenticated == receipt_data:
+                            proven_oracles = regression_execution.oracle_files_for_record(
+                                root, authenticated
+                            )
+                    elif relative.startswith(".saipen/evidence/focused-unit/"):
+                        from . import focused_unit
+                        from .log import read_history_events
+
+                        digest = hashlib.sha256(raw_bytes).hexdigest().lower()
+                        authenticated = None
+                        if focused_unit.record_problem(root, receipt_data) is None:
+                            for ev in reversed(read_history_events(root)):
+                                if ev.get("taxonomy") != "RUN":
+                                    continue
+                                txt = str(ev.get("text") or "").strip()
+                                if "FOCUSED-UNIT-EVIDENCE PASS" in txt and relative in txt and digest in txt:
+                                    authenticated = dict(receipt_data)
+                                    authenticated["ticket"] = ev.get("ticket")
+                                    proven_oracles = {
+                                        Path(run["pattern"]).name
+                                        for run in receipt_data.get("runs", [])
+                                        if "pattern" in run
+                                    } | {
+                                        Path(run["pattern"]).as_posix()
+                                        for run in receipt_data.get("runs", [])
+                                        if "pattern" in run
+                                    }
+                                    break
+                    elif relative.startswith(".saipen/evidence/core-unit/"):
+                        from .log import read_history_events
+
+                        digest = hashlib.sha256(raw_bytes).hexdigest().lower()
+                        authenticated = None
+                        for ev in reversed(read_history_events(root)):
+                            if ev.get("taxonomy") != "RUN":
+                                continue
+                            txt = str(ev.get("text") or "").strip()
+                            if "CORE-UNIT-EVIDENCE PASS" in txt and relative in txt and digest in txt:
+                                authenticated = dict(receipt_data)
+                                authenticated["ticket"] = ev.get("ticket")
+                                proven_oracles = {Path(tf).name for tf in test_files} | {Path(tf).as_posix() for tf in test_files}
+                                break
+                    else:
+                        authenticated = None
+                except (OSError, ValueError) as exc:
+                    return None, {
+                        "ok": False,
+                        "code": "EVIDENCE_UNAUTHENTICATED",
+                        "detail": f"execution carrier has no valid journal binding: {exc}",
+                    }
+
+                # The focused-unit and core-unit readers synthesize `ticket` from
+                # the journal event that proved the run; the regression reader
+                # returns the carrier exactly as committed, `ticket` included.
+                # Drop that one key from BOTH sides: stripping one side only made
+                # every carrier that records its own `ticket` -- all 167 of them --
+                # compare unequal to its own authentication, so no regression
+                # receipt could ever discharge a clause. The Work binding is
+                # checked against the journal copy below, not here.
+                base_auth = (
+                    {k: v for k, v in authenticated.items() if k != "ticket"}
+                    if authenticated
+                    else None
+                )
+                base_carrier = {
+                    k: v for k, v in receipt_data.items() if k != "ticket"
+                }
+                if authenticated is None or base_auth != base_carrier:
+                    test_target = Path(test_files[0]).name if test_files else Path(str(verification or "")).name
+                    target_work = work or "<T-###>"
+                    command = f"python tools/core_unit.py focused {target_work} --pattern {test_target}"
+                    return None, {
+                        "ok": False,
+                        "code": "EVIDENCE_UNAUTHENTICATED",
+                        "detail": (
+                            "PASS JSON is not a current committed "
+                            f"regression execution receipt; to produce an authentic receipt for live Work run: {command}"
+                        ),
+                        "canonical_next_command": command,
+                    }
+
+                if authenticated.get("contract_path"):
+                    bound_sources = authenticated.get("source_receipts") or {}
+                    bound_source = bound_sources.get(receipt_id)
+                    contract_digest = hashlib.sha256(
+                        json.dumps(
+                            contract, sort_keys=True, separators=(",", ":"),
+                            ensure_ascii=False,
+                        ).encode("utf-8")
+                    ).hexdigest()
+                    if (
+                        not isinstance(bound_source, dict)
+                        or bound_source.get("body_sha256") != meta.get("source_sha256")
+                        or bound_source.get("contract_sha256") != contract_digest
+                    ):
+                        return None, {
+                            "ok": False,
+                            "code": "EVIDENCE_UNRELATED",
+                            "detail": "execution did not bind this Source body and contract",
+                        }
+
+                if proven_oracles is not None and test_files:
+                    if not any(
+                        Path(tf).name in proven_oracles or Path(tf).as_posix() in proven_oracles
+                        for tf in test_files
+                    ):
+                        return None, {
+                            "ok": False,
+                            "code": "EVIDENCE_UNRELATED",
+                            "detail": f"test file not in proven oracles: {test_files}",
+                        }
+
+                if work and authenticated.get("ticket") and authenticated.get("ticket") != work:
+                    return None, {
+                        "ok": False,
+                        "code": "EVIDENCE_UNRELATED",
+                        "detail": f"execution belongs to Work {authenticated.get('ticket')}, not {work}",
+                    }
+
+    entry["disposition"] = disposition
+    if work:
+        entry["work"] = work
+    if evidence:
+        entry["evidence"] = evidence
+    if verification:
+        entry["verification"] = verification
+    if environment_proof is not None:
+        entry["environment_evidence"] = environment_proof
+    elif disposition != "UNAVAILABLE_ENVIRONMENT":
+        entry.pop("environment_evidence", None)
+    from .journal import hash_bytes
+    from .paths import project_identity as _project_identity
+    from .plan import TargetPlan, build_plan
+
+    coverage_rel = f".saipen/intake/coverage/{receipt_id}.json"
+    coverage_path = _safe_path(root, coverage_rel, expect_file=True)
+    coverage_bytes = _json_bytes(ledger)
+
+    def _before(target: Path) -> str:
+        try:
+            return hash_bytes(target.read_bytes())
+        except FileNotFoundError:
+            return ""
+
+    before_coverage = _before(coverage_path)
+    preconditions = {coverage_rel: before_coverage}
+    for dep_rel in (
+        f".saipen/intake/active/{receipt_id}.meta.json",
+        f".saipen/intake/contracts/{receipt_id}.json",
+    ):
+        dep_path = _safe_path(root, dep_rel, expect_file=True)
+        if dep_path.is_file():
+            preconditions[dep_rel] = _before(dep_path)
+    semantic_request = {
+        "receipt": receipt_id,
+        "rid": rid,
+        "disposition": disposition,
+        "work": work,
+    }
+    expected = {
+        "ok": True,
+        "code": "COVERAGE_UPDATED",
+        "receipt": receipt_id,
+        "rid": rid,
+        "disposition": disposition,
+    }
+    plan = build_plan(
+        operation="source.disposition_set",
+        agent=_agent_for_intake(root),
+        project_identity=_project_identity(root),
+        semantic_request=semantic_request,
+        preconditions=preconditions,
+        targets=[
+            TargetPlan(
+                coverage_rel,
+                "coverage",
+                coverage_bytes,
+                before_coverage,
+                hash_bytes(coverage_bytes),
+            ),
+        ],
+        expected=expected,
+        receipt_metadata=dict(semantic_request),
+    )
+    return plan, None
+
+
 def set_disposition(
     root: Path | str,
     receipt_id: str,
@@ -2434,466 +4684,42 @@ def set_disposition(
     verification: str | None = None,
     environment: str | None = None,
 ) -> dict:
+    """Persist one coverage disposition change through a journaled OperationPlan (TEST-29-F2)."""
     root = Path(root)
-    normalized_rid, refusal = validate_disposition_request(receipt_id, rid, disposition)
-    if refusal is not None:
-        return refusal
-    assert normalized_rid is not None
-    rid = normalized_rid
     try:
-        with project_writer_lock(root):
-            integrity = verify_integrity(root, receipt_id)
-            if not integrity["ok"]:
-                return integrity
-            ledger = _read_coverage(root, receipt_id)
-            if rid not in ledger["requirements"]:
-                return {
-                    "ok": False,
-                    "code": "VALIDATION_FAILED",
-                    "detail": f"unknown requirement {rid}",
-                }
-            entry = ledger["requirements"][rid]
-            environment_proof = None
-            if disposition == "UNAVAILABLE_ENVIRONMENT":
-                contract = _read_contract(root, receipt_id) or {}
-                clause = (contract.get("clauses") or {}).get(rid) or {}
-                declared = str(clause.get("when_environment") or "").strip()
-                if not environment or declared != environment:
-                    return {
-                        "ok": False,
-                        "code": "ENVIRONMENT_WAIVER_REFUSED",
-                        "detail": (
-                            "UNAVAILABLE_ENVIRONMENT requires a matching structured "
-                            "when_environment clause and --environment probe"
-                        ),
-                    }
-                probed = _probe_environment_absence(environment)
-                if not probed.get("ok"):
-                    return probed
-                environment_proof = probed["proof"]
-                evidence = evidence or f"mechanical environment absence probe: {environment}"
-            if disposition in TERMINAL_DISPOSITIONS and entry.get("actionable", True):
-                if not evidence or not str(evidence).strip():
-                    return {
-                        "ok": False,
-                        "code": "VALIDATION_FAILED",
-                        "detail": "terminal actionable disposition requires evidence",
-                    }
-                if disposition in {"IMPLEMENTED", "VERIFIED"}:
-                    if not verification or not str(verification).strip():
-                        return {
-                            "ok": False,
-                            "code": "VALIDATION_FAILED",
-                            "detail": "implemented/verified disposition requires verification",
-                        }
-                    v_clean = str(verification).strip().lower()
-                    if v_clean in {"pass", "passed", "ok", "true", "yes", "done", "test", "verified", "lifecycle progression"}:
-                        return {
-                            "ok": False,
-                            "code": "VALIDATION_FAILED",
-                            "detail": "verification requires concrete proof (command, assertion, record, or event citation)",
-                        }
+        plan, refusal = _plan_set_disposition(
+            root,
+            receipt_id,
+            rid,
+            disposition,
+            work=work,
+            evidence=evidence,
+            verification=verification,
+            environment=environment,
+        )
+        if refusal is not None:
+            return refusal
+        assert plan is not None
+        from .plan import apply_plan
 
-                    evidence_str = str(evidence or "")
-                    # Citing another Source is not the same claim as passing its
-                    # receipt off as this one's. A manual or upstream reconciliation
-                    # legitimately names the Source it amends; only a command-backed
-                    # proof turns that citation into an identity claim about this
-                    # receipt, so only that case is refused.
-                    v_str = str(verification or "")
-                    is_external_or_manual = any(
-                        token in evidence_str.lower() or token in v_str.lower()
-                        for token in (
-                            "external",
-                            "manual",
-                            "external_host",
-                            "external_provenance",
-                            "upstream",
-                            "ex-",
-                            "reconcile",
-                        )
-                    ) and not any(
-                        cmd_token in v_clean
-                        for cmd_token in (
-                            "python ",
-                            "unittest",
-                            "pytest",
-                            "test_runner",
-                            "run_tests",
-                        )
-                    )
-                    foreign_rcpt = re.findall(r"\bSRC-\d+\b", evidence_str)
-                    if not is_external_or_manual:
-                        for frcpt in foreign_rcpt:
-                            if frcpt != receipt_id:
-                                return {
-                                    "ok": False,
-                                    "code": "EVIDENCE_IDENTITY_MISMATCH",
-                                    "detail": f"evidence references foreign source receipt {frcpt} instead of {receipt_id}",
-                                }
-
-                    # Test G: Requirement source changed after interpretation
-                    contract = _read_contract(root, receipt_id) or {}
-                    meta = _read_meta(root, receipt_id) or {}
-                    if contract.get("source_sha256") and contract.get("source_sha256") != meta.get("source_sha256"):
-                        return {
-                            "ok": False,
-                            "code": "SOURCE_CORRUPTION",
-                            "detail": "source body changed after contract interpretation",
-                        }
-
-                    clause = (contract.get("clauses") or {}).get(rid) or {}
-                    clause_text = str(clause.get("text") or "").lower()
-
-                    # Test D: Generic Core PASS used to claim live host acceptance.
-                    # A unit or core-suite run observes the code, not the host, so no
-                    # amount of it can satisfy a clause that asks for a live
-                    # observation. That is a SCOPE refusal, and it is decided before
-                    # the oracle files are looked up: "this proof cannot ever count"
-                    # outranks "the file you named is missing".
-                    is_live_acceptance = any(
-                        term in clause_text
-                        for term in (
-                            "live acceptance",
-                            "live vendor",
-                            "live host",
-                            "host acceptance",
-                            "live session",
-                        )
-                    )
-                    is_generic_core_pass = any(term in v_clean for term in ("core-unit", "core_unit", "unittest discover", "core suite", "discover -s tools", "aggregate pass", "aggregate core pass"))
-                    is_unit_proof = is_generic_core_pass or any(
-                        term in v_clean
-                        for term in ("unittest", "pytest", "run_tests", "test_runner")
-                    )
-                    if is_live_acceptance and is_unit_proof:
-                        return {
-                            "ok": False,
-                            "code": "EVIDENCE_SCOPE_TOO_WEAK",
-                            "detail": (
-                                f"live vendor/host acceptance clause {rid} cannot be "
-                                f"satisfied by a unit or core-suite PASS: authentic "
-                                f"live receipt required"
-                            ),
-                        }
-
-                    # Test H: Partial fulfillment of one large section
-                    if any(term in v_clean or term in evidence_str.lower() for term in ("partial fulfillment", "partially verified", "incomplete fulfillment", "partial proof", "subset only")):
-                        return {
-                            "ok": False,
-                            "code": "PARTIAL_FULFILLMENT_REFUSED",
-                            "detail": f"partial fulfillment cannot satisfy complete section requirement {rid}",
-                        }
-
-                    # Test E: Missing external runtime evidence
-                    if clause.get("when_environment") and not environment and "environment_evidence" not in entry and "probe" not in v_clean:
-                        return {
-                            "ok": False,
-                            "code": "ENVIRONMENT_WAIVER_REFUSED",
-                            "detail": f"requirement {rid} requires external runtime evidence",
-                        }
-
-                    # Test C: Correct test evidence bound to an unrelated requirement
-                    m_test = re.search(r"test_[a-z0-9_]+\.py", v_clean)
-                    if m_test:
-                        test_file = m_test.group(0)
-                        test_topic_words = set(re.findall(r"[a-z0-9]+", test_file)) - {"test", "py"}
-                        clause_words = set(re.findall(r"[a-z0-9]+", clause_text))
-                        known_domains = {"intake", "parser", "revalidation", "external", "reconciliation", "matrix", "host", "adapter"}
-                        clause_domains = clause_words & known_domains
-                        test_domains = test_topic_words & known_domains
-                        if clause_domains and test_domains and not (clause_domains & test_domains):
-                            return {
-                                "ok": False,
-                                "code": "EVIDENCE_UNRELATED",
-                                "detail": f"test evidence in {verification!r} is unrelated to requirement {rid}",
-                            }
-
-                    # Mechanical verification authentication
-                    v_str = str(verification or "")
-                    test_files = (
-                        re.findall(r"([a-zA-Z0-9_\-\\/]+\.py\b)", v_str)
-                        or re.findall(r"\btest_[a-zA-Z0-9_]+\.py\b", v_str)
-                        or re.findall(r"\btest_[a-zA-Z0-9_]+\.py\b", evidence_str)
-                    )
-                    is_test_execution_claim = bool(
-                        test_files
-                        or "record:" in v_str
-                        or ".saipen/evidence/" in v_str
-                        or ".saipen/evidence/" in evidence_str
-                    )
-                    if is_test_execution_claim:
-                        for tf in test_files:
-                            p = Path(tf)
-                            search_paths = [
-                                p,
-                                root / p,
-                                root / "tools" / p.name,
-                                root / "tests" / p.name,
-                            ]
-                            if not any(sp.is_file() for sp in search_paths):
-                                return {
-                                    "ok": False,
-                                    "code": "EVIDENCE_NOT_FOUND",
-                                    "detail": f"referenced test file {tf!r} does not exist on disk",
-                                }
-
-                        receipt_file = None
-                        rec_match = (
-                            re.search(r"record:\s*(\S+)", v_str)
-                            or re.search(r"(\.saipen[\\/]evidence[\\/]\S+\.json)", v_str)
-                            or re.search(r"(\.saipen[\\/]evidence[\\/]\S+\.json)", evidence_str)
-                        )
-                        if rec_match:
-                            rel = rec_match.group(1).replace("\\", "/")
-                            cand = root / rel
-                            if cand.is_file():
-                                receipt_file = cand
-                        elif evidence_str.endswith(".json"):
-                            cand = root / evidence_str.replace("\\", "/")
-                            if cand.is_file():
-                                receipt_file = cand
-
-                        if not receipt_file:
-                            ev_dir = root / ".saipen" / "evidence"
-                            if ev_dir.is_dir():
-                                for jf in ev_dir.rglob("*.json"):
-                                    try:
-                                        data = json.loads(jf.read_text(encoding="utf-8"))
-                                        oracles = [
-                                            Path(f).name for f in data.get("oracle_files", [])
-                                        ]
-                                        cmd = " ".join(str(x) for x in data.get("command", []))
-                                        if any(
-                                            Path(tf).name in oracles or Path(tf).name in cmd
-                                            for tf in test_files
-                                        ):
-                                            receipt_file = jf
-                                            break
-                                        if test_files and test_files[0] in str(
-                                            data.get("verifier", "")
-                                        ):
-                                            receipt_file = jf
-                                            break
-                                    except Exception:
-                                        continue
-
-                        if not receipt_file:
-                            test_target = Path(test_files[0]).name if test_files else Path(str(verification or "")).name
-                            target_work = work or "<T-###>"
-                            command = f"python tools/core_unit.py focused {target_work} --pattern {test_target}"
-                            return {
-                                "ok": False,
-                                "code": "EVIDENCE_UNAUTHENTICATED",
-                                "detail": (
-                                    f"no authentic execution receipt found proving execution of "
-                                    f"{test_files[0] if test_files else verification}; "
-                                    f"to produce an authentic receipt for live Work run: {command}"
-                                ),
-                                "canonical_next_command": command,
-                            }
-
-                        try:
-                            raw_bytes = receipt_file.read_bytes()
-                            receipt_data = json.loads(raw_bytes.decode("utf-8"))
-                        except Exception as exc:
-                            return {
-                                "ok": False,
-                                "code": "EVIDENCE_CORRUPTION",
-                                "detail": f"execution receipt {receipt_file.name} is corrupt: {exc}",
-                            }
-
-                        # A carrier that records its own invalidation is not evidence.
-                        # Both markers fail closed: they can only refuse a disposition,
-                        # never support one, so honouring them cannot widen any gate.
-                        if receipt_data.get("tampered") is True:
-                            return {
-                                "ok": False,
-                                "code": "EVIDENCE_CORRUPTION",
-                                "detail": (
-                                    f"execution receipt {receipt_file.name} is marked "
-                                    f"tampered; it cannot prove execution"
-                                ),
-                            }
-                        if receipt_data.get("stale") is True:
-                            return {
-                                "ok": False,
-                                "code": "EVIDENCE_STALE",
-                                "detail": (
-                                    f"execution receipt {receipt_file.name} is marked "
-                                    f"stale; it no longer describes the current tree"
-                                ),
-                            }
-                        # One execution discharges the clause it was bound to, not
-                        # every clause of the Source. A carrier that names its clause
-                        # cannot be reused for a sibling.
-                        bound_req = (
-                            receipt_data.get("requirement")
-                            or receipt_data.get("target_clause")
-                            or receipt_data.get("clause")
-                        )
-                        if bound_req and str(bound_req).strip() not in (
-                            rid,
-                            rid.split(":")[-1],
-                        ):
-                            return {
-                                "ok": False,
-                                "code": "EVIDENCE_UNRELATED",
-                                "detail": (
-                                    f"execution receipt is bound to requirement "
-                                    f"{bound_req}, not {rid}"
-                                ),
-                            }
-
-                        proven_oracles = None
-                        try:
-                            relative = receipt_file.resolve(strict=True).relative_to(
-                                root.resolve()
-                            ).as_posix()
-                            if relative.startswith(".saipen/evidence/regression/"):
-                                from . import regression_execution
-
-                                authenticated = regression_execution.authenticated_record(
-                                    root, relative
-                                )
-                                if authenticated is not None and authenticated == receipt_data:
-                                    proven_oracles = regression_execution.oracle_files_for_record(
-                                        root, authenticated
-                                    )
-                            elif relative.startswith(".saipen/evidence/focused-unit/"):
-                                from . import focused_unit
-                                from .log import read_history_events
-
-                                digest = hashlib.sha256(raw_bytes).hexdigest().lower()
-                                authenticated = None
-                                if focused_unit.record_problem(root, receipt_data) is None:
-                                    for ev in reversed(read_history_events(root)):
-                                        if ev.get("taxonomy") != "RUN":
-                                            continue
-                                        txt = str(ev.get("text") or "").strip()
-                                        if "FOCUSED-UNIT-EVIDENCE PASS" in txt and relative in txt and digest in txt:
-                                            authenticated = dict(receipt_data)
-                                            authenticated["ticket"] = ev.get("ticket")
-                                            proven_oracles = {
-                                                Path(run["pattern"]).name
-                                                for run in receipt_data.get("runs", [])
-                                                if "pattern" in run
-                                            } | {
-                                                Path(run["pattern"]).as_posix()
-                                                for run in receipt_data.get("runs", [])
-                                                if "pattern" in run
-                                            }
-                                            break
-                            elif relative.startswith(".saipen/evidence/core-unit/"):
-                                from .log import read_history_events
-
-                                digest = hashlib.sha256(raw_bytes).hexdigest().lower()
-                                authenticated = None
-                                for ev in reversed(read_history_events(root)):
-                                    if ev.get("taxonomy") != "RUN":
-                                        continue
-                                    txt = str(ev.get("text") or "").strip()
-                                    if "CORE-UNIT-EVIDENCE PASS" in txt and relative in txt and digest in txt:
-                                        authenticated = dict(receipt_data)
-                                        authenticated["ticket"] = ev.get("ticket")
-                                        proven_oracles = {Path(tf).name for tf in test_files} | {Path(tf).as_posix() for tf in test_files}
-                                        break
-                            else:
-                                authenticated = None
-                        except (OSError, ValueError) as exc:
-                            return {
-                                "ok": False,
-                                "code": "EVIDENCE_UNAUTHENTICATED",
-                                "detail": f"execution carrier has no valid journal binding: {exc}",
-                            }
-
-                        # The focused-unit and core-unit readers synthesize `ticket` from
-                        # the journal event that proved the run; the regression reader
-                        # returns the carrier exactly as committed, `ticket` included.
-                        # Drop that one key from BOTH sides: stripping one side only made
-                        # every carrier that records its own `ticket` -- all 167 of them --
-                        # compare unequal to its own authentication, so no regression
-                        # receipt could ever discharge a clause. The Work binding is
-                        # checked against the journal copy below, not here.
-                        base_auth = (
-                            {k: v for k, v in authenticated.items() if k != "ticket"}
-                            if authenticated
-                            else None
-                        )
-                        base_carrier = {
-                            k: v for k, v in receipt_data.items() if k != "ticket"
-                        }
-                        if authenticated is None or base_auth != base_carrier:
-                            test_target = Path(test_files[0]).name if test_files else Path(str(verification or "")).name
-                            target_work = work or "<T-###>"
-                            command = f"python tools/core_unit.py focused {target_work} --pattern {test_target}"
-                            return {
-                                "ok": False,
-                                "code": "EVIDENCE_UNAUTHENTICATED",
-                                "detail": (
-                                    "PASS JSON is not a current committed "
-                                    f"regression execution receipt; to produce an authentic receipt for live Work run: {command}"
-                                ),
-                                "canonical_next_command": command,
-                            }
-
-                        if authenticated.get("contract_path"):
-                            bound_sources = authenticated.get("source_receipts") or {}
-                            bound_source = bound_sources.get(receipt_id)
-                            contract_digest = hashlib.sha256(
-                                json.dumps(
-                                    contract, sort_keys=True, separators=(",", ":"),
-                                    ensure_ascii=False,
-                                ).encode("utf-8")
-                            ).hexdigest()
-                            if (
-                                not isinstance(bound_source, dict)
-                                or bound_source.get("body_sha256") != meta.get("source_sha256")
-                                or bound_source.get("contract_sha256") != contract_digest
-                            ):
-                                return {
-                                    "ok": False,
-                                    "code": "EVIDENCE_UNRELATED",
-                                    "detail": "execution did not bind this Source body and contract",
-                                }
-
-                        if proven_oracles is not None and test_files:
-                            if not any(
-                                Path(tf).name in proven_oracles or Path(tf).as_posix() in proven_oracles
-                                for tf in test_files
-                            ):
-                                return {
-                                    "ok": False,
-                                    "code": "EVIDENCE_UNRELATED",
-                                    "detail": f"test file not in proven oracles: {test_files}",
-                                }
-
-                        if work and authenticated.get("ticket") and authenticated.get("ticket") != work:
-                            return {
-                                "ok": False,
-                                "code": "EVIDENCE_UNRELATED",
-                                "detail": f"execution belongs to Work {authenticated.get('ticket')}, not {work}",
-                            }
-
-            entry["disposition"] = disposition
-            if work:
-                entry["work"] = work
-            if evidence:
-                entry["evidence"] = evidence
-            if verification:
-                entry["verification"] = verification
-            if environment_proof is not None:
-                entry["environment_evidence"] = environment_proof
-            elif disposition != "UNAVAILABLE_ENVIRONMENT":
-                entry.pop("environment_evidence", None)
-            _write_coverage(root, receipt_id, ledger)
+        committed = apply_plan(root, plan)
+        if not committed.get("ok"):
             return {
-                "ok": True,
-                "code": "COVERAGE_UPDATED",
+                "ok": False,
+                "code": committed.get("code", "VALIDATION_FAILED"),
                 "receipt": receipt_id,
-                "rid": rid,
-                "disposition": disposition,
+                "rid": plan.semantic_request["rid"],
+                "detail": committed.get("message")
+                or committed.get("detail", "plan apply failed"),
             }
+        return {
+            "ok": True,
+            "code": "COVERAGE_UPDATED",
+            "op_id": committed.op_id,
+            "receipt": receipt_id,
+            "rid": plan.semantic_request["rid"],
+            "disposition": disposition,
+        }
     except (OSError, PermissionError, ValueError) as exc:
         return _write_refusal(exc)
 
@@ -2954,6 +4780,160 @@ def canonical_request_clause_text(receipt_id: str, body: str, digest: str = "") 
         f"Satisfy the captured request {receipt_id} in full; the authoritative "
         f"text is the receipt body (sha256 {fingerprint}): {head}"
     )
+
+
+#: A reference to separate work inside one operator clause: another Source,
+#: ticket or event, or a file:line citation. A clause that names two or more
+#: of these asks for several distinct repairs; no single generic Work
+#: verification names them, so a terminal disposition must name each one back
+#: (T-2379, measured on T-774/SRC-590).
+_ACTIONABLE_REFERENCE_RE = re.compile(
+    r"\b(?:SRC|T|E)-\d{1,6}\b"
+    r"|\b[A-Za-z0-9_][A-Za-z0-9_.\-/]*\."
+    r"(?:md|py|json|ts|tsx|js|rs|toml|ya?ml|txt|cfg|ini):\d{1,6}\b"
+)
+
+
+def actionable_reference_tokens(text: str) -> list[str]:
+    """The ordered, unique work/source/file references named by one clause."""
+    seen: dict[str, str] = {}
+    for match in _ACTIONABLE_REFERENCE_RE.finditer(str(text or "")):
+        token = match.group(0)
+        seen.setdefault(token.lower(), token)
+    return list(seen.values())
+
+
+def _multi_receipt_generic_refusal(
+    root: Path,
+    receipt_id: str,
+    rid: str,
+    *,
+    work: str | None,
+    evidence: str | None,
+    verification: str | None,
+) -> dict | None:
+    """Refuse generic Work-level auto-discharge across multiple source receipts.
+
+    Audit V §7 (SRC-498/SRC-499): T-2380 owned three distinct receipts
+    (SRC-494, SRC-498, SRC-499). A generic Work verification citation
+    (`T-2380 closed with verification evidence in LOG: ... suite 117 PASS`)
+    marked both SRC-498 (host-ingress failure) and SRC-499 (1-hour commands)
+    VERIFIED even while T-2380 stayed open and neither operator request was
+    established. When a Work owns multiple active source receipts, each receipt
+    requires explicit receipt-specific evidence instead of generic Work-level
+    auto-closure.
+    """
+    if not work:
+        return None
+    evidence_str = str(evidence or "").strip()
+    v_str = str(verification or "").strip()
+    is_generic_auto = (
+        evidence_str.startswith(
+            (
+                f"{work} closed with verification evidence in LOG:",
+                f"{work} deferred with verification evidence in LOG:",
+            )
+        )
+        and v_str.startswith("the Work this request created reached its own verification gate")
+    )
+    if not is_generic_auto:
+        return None
+    try:
+        linked = _board_source_links(root).get(work, set())
+    except (OSError, ValueError):
+        return None
+    active_linked: list[str] = []
+    request_digests: set[str] = set()
+    for candidate in sorted(linked):
+        if not _valid_receipt_id(candidate):
+            continue
+        meta = _read_meta(root, candidate)
+        if meta and is_linked_to(meta, work):
+            active_linked.append(candidate)
+            provenance = meta.get("request_provenance") or {}
+            digest = provenance.get("compared_digest") or meta.get("source_sha256") or candidate
+            request_digests.add(str(digest))
+    if len(active_linked) <= 1:
+        return None
+    # Identical operator requests captured through more than one carrier
+    # (e.g. SRC-011 that amends SRC-010) carry the same compared_digest and
+    # are one request, not several; the generic citation settles them together.
+    if len(request_digests) <= 1:
+        return None
+    return {
+        "ok": False,
+        "code": "EVIDENCE_MULTI_RECEIPT_UNPROVEN",
+        "detail": (
+            f"Work {work} owns {len(active_linked)} active source receipts "
+            f"({', '.join(active_linked)}); a generic Work-level verification "
+            f"citation cannot automatically mark {receipt_id}/{rid} VERIFIED. "
+            "Provide receipt-specific evidence for each source receipt"
+        ),
+        "receipt": receipt_id,
+        "unresolved": [rid],
+        "canonical_next_command": (
+            f"saipen source disp {receipt_id} {rid} VERIFIED "
+            f"--work {work} "
+            f"--evidence '<receipt-specific proof for {receipt_id}>' "
+            "--verification '<specific command -> PASS>'"
+        ),
+    }
+
+
+def _multipart_reference_refusal(
+    receipt_id: str,
+    rid: str,
+    clause_text: str,
+    *,
+    evidence: str | None,
+    verification: str | None,
+    work: str | None,
+) -> dict | None:
+    """Refuse a terminal claim for a clause that names separate work.
+
+    T-774/SRC-590 measured the defect: one operator paragraph named seven
+    repairs (SRC-327/T-435, SRC-329/T-444, SRC-353/T-500, LOG.md:260), the Work
+    verified an unrelated edit, and the generic LOG citation
+    `T-774 closed with verification evidence in LOG: ...` settled the whole
+    paragraph VERIFIED. A clause that names separate work is only proven by a
+    proof that NAMES it back; otherwise the clause stays unresolved (PARTIAL)
+    and the gate refuses instead of inventing completion.
+    """
+    tokens = [
+        token
+        for token in actionable_reference_tokens(clause_text)
+        if token.lower() != str(receipt_id).lower()
+    ]
+    if len(tokens) < 2:
+        return None
+    named = {
+        token.lower()
+        for token in (
+            actionable_reference_tokens(str(evidence or ""))
+            + actionable_reference_tokens(str(verification or ""))
+        )
+    }
+    missing = [token for token in tokens if token.lower() not in named]
+    if not missing:
+        return None
+    return {
+        "ok": False,
+        "code": "EVIDENCE_MULTIPART_UNPROVEN",
+        "detail": (
+            f"multi-part clause {rid} names {len(tokens)} separate references "
+            f"({', '.join(tokens)}); the closure proof does not name: "
+            f"{', '.join(missing)}. A generic Work verification cannot settle a "
+            "clause that names separate work"
+        ),
+        "receipt": receipt_id,
+        "unresolved": [rid],
+        "canonical_next_command": (
+            f"saipen source disp {receipt_id} {rid} VERIFIED "
+            f"--work {work or '<T-###>'} "
+            f"--evidence 'manual reconciliation: <proof naming {', '.join(tokens)}>' "
+            "--verification '<command -> PASS>'"
+        ),
+    }
 
 
 def extract_request_clauses(body: str) -> list[str]:
@@ -3306,16 +5286,43 @@ def _coverage_summary_from_ledger(receipt_id: str, ledger: dict) -> dict:
         for rid, entry in requirements.items()
         if entry.get("actionable", entry.get("class") in ACTIONABLE_CLASSES)
     }
-    unresolved = [
-        rid
-        for rid, entry in actionable.items()
-        if entry.get("disposition") not in TERMINAL_DISPOSITIONS
-        or not entry.get("evidence")
-        or (
-            entry.get("disposition") in {"IMPLEMENTED", "VERIFIED"}
-            and not entry.get("verification")
-        )
-    ]
+    unresolved: list[str] = []
+    unresolved_fitness: list[str] = []
+    try:
+        from . import evidence_fitness
+    except (ImportError, ValueError):
+        import evidence_fitness
+
+    for rid, entry in actionable.items():
+        disp = entry.get("disposition")
+        ev = entry.get("evidence")
+        ver = entry.get("verification")
+        if (
+            disp not in TERMINAL_DISPOSITIONS
+            or not ev
+            or (disp in {"IMPLEMENTED", "VERIFIED"} and not ver)
+        ):
+            unresolved.append(rid)
+            continue
+        if disp in {"IMPLEMENTED", "VERIFIED"}:
+            # A generic Work proof cannot satisfy a clause whose own record
+            # declares a stronger evidence class: the class is a fitness INPUT,
+            # so a stale higher class stays binding until the dispense replaces
+            # it (SAIHANDOFF AGENT_DRIFT / T-2040 finish guards).
+            req_text = entry.get("text", "")
+            req_class = entry.get("required_evidence_class") or (
+                evidence_fitness.extract_required_evidence_class(req_text)
+            )
+            act_class = entry.get("actual_evidence_class") or evidence_fitness.UNIT
+            fitness = evidence_fitness.validate_evidence_fitness(
+                requirement_id=rid,
+                required_evidence_class=req_class,
+                actual_evidence_class=act_class,
+                evidence_payload=entry.get("evidence_payload") or ev,
+            )
+            if not fitness.get("fit"):
+                unresolved.append(rid)
+                unresolved_fitness.append(rid)
     return {
         "receipt": receipt_id,
         "requirements": len(requirements),
@@ -3323,6 +5330,7 @@ def _coverage_summary_from_ledger(receipt_id: str, ledger: dict) -> dict:
         "terminal": len(actionable) - len(unresolved),
         "dispositions": counts,
         "unresolved": unresolved,
+        "unresolved_fitness": unresolved_fitness,
     }
 
 
@@ -3475,6 +5483,597 @@ def _work_is_done(root: Path, work: str | None) -> bool:
         return False
     ticket = board.get("tickets", {}).get(work)
     return bool(ticket and ticket.get("section") == "## DONE")
+
+
+def _disposition_evidence_refusal(
+    root: Path, receipt_id: str, rid: str, disposition: str, *, entry: dict,
+    contract: dict, meta: dict, work: str | None, evidence: str | None,
+    verification: str | None, environment: str | None = None,
+) -> dict | None:
+    """Validate a coverage proposal without writing its Source or execution proof."""
+    if disposition in TERMINAL_DISPOSITIONS and entry.get("actionable", True):
+        if not evidence or not str(evidence).strip():
+            return {
+                "ok": False,
+                "code": "VALIDATION_FAILED",
+                "detail": "terminal actionable disposition requires evidence",
+            }
+        if disposition in {"IMPLEMENTED", "VERIFIED"}:
+            if not verification or not str(verification).strip():
+                return {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": "implemented/verified disposition requires verification",
+                }
+            v_clean = str(verification).strip().lower()
+            if v_clean in {"pass", "passed", "ok", "true", "yes", "done", "test", "verified", "lifecycle progression"}:
+                return {
+                    "ok": False,
+                    "code": "VALIDATION_FAILED",
+                    "detail": "verification requires concrete proof (command, assertion, record, or event citation)",
+                }
+
+            evidence_str = str(evidence or "")
+            # Citing another Source is not the same claim as passing its
+            # receipt off as this one's. A manual or upstream reconciliation
+            # legitimately names the Source it amends; only a command-backed
+            # proof turns that citation into an identity claim about this
+            # receipt, so only that case is refused.
+            v_str = str(verification or "")
+            is_external_or_manual = any(
+                token in evidence_str.lower() or token in v_str.lower()
+                for token in (
+                    "external",
+                    "manual",
+                    "external_host",
+                    "external_provenance",
+                    "upstream",
+                    "ex-",
+                    "reconcile",
+                )
+            ) and not any(
+                cmd_token in v_clean
+                for cmd_token in (
+                    "python ",
+                    "unittest",
+                    "pytest",
+                    "test_runner",
+                    "run_tests",
+                )
+            )
+            foreign_rcpt = re.findall(r"\bSRC-\d+\b", evidence_str)
+            if not is_external_or_manual:
+                for frcpt in foreign_rcpt:
+                    if frcpt != receipt_id:
+                        return {
+                            "ok": False,
+                            "code": "EVIDENCE_IDENTITY_MISMATCH",
+                            "detail": f"evidence references foreign source receipt {frcpt} instead of {receipt_id}",
+                        }
+
+            # Test G: Requirement source changed after interpretation
+            if contract.get("source_sha256") and contract.get("source_sha256") != meta.get("source_sha256"):
+                return {
+                    "ok": False,
+                    "code": "SOURCE_CORRUPTION",
+                    "detail": "source body changed after contract interpretation",
+                }
+
+            clause = (contract.get("clauses") or {}).get(rid) or {}
+            clause_text = str(clause.get("text") or "").lower()
+
+            multipart_source = str(clause.get("text") or "")
+            if is_request_clause(root, receipt_id, rid):
+                body_read = read_body(root, receipt_id)
+                if body_read.get("ok") and body_read.get("body"):
+                    multipart_source = multipart_source + "\n" + str(body_read["body"])
+            multipart = _multipart_reference_refusal(
+                receipt_id,
+                rid,
+                multipart_source,
+                evidence=evidence,
+                verification=verification,
+                work=work,
+            )
+            if multipart is not None:
+                return multipart
+
+            multi_receipt = _multi_receipt_generic_refusal(
+                root,
+                receipt_id,
+                rid,
+                work=work,
+                evidence=evidence,
+                verification=verification,
+            )
+            if multi_receipt is not None:
+                return multi_receipt
+
+            # Test D: Generic Core PASS used to claim live host acceptance.
+            # A unit or core-suite run observes the code, not the host, so no
+            # amount of it can satisfy a clause that asks for a live
+            # observation. That is a SCOPE refusal, and it is decided before
+            # the oracle files are looked up: "this proof cannot ever count"
+            # outranks "the file you named is missing".
+            is_live_acceptance = any(
+                term in clause_text
+                for term in (
+                    "live acceptance",
+                    "live vendor",
+                    "live host",
+                    "host acceptance",
+                    "live session",
+                )
+            )
+            is_generic_core_pass = any(term in v_clean for term in ("core-unit", "core_unit", "unittest discover", "core suite", "discover -s tools", "aggregate pass", "aggregate core pass"))
+            is_unit_proof = is_generic_core_pass or any(
+                term in v_clean
+                for term in ("unittest", "pytest", "run_tests", "test_runner")
+            )
+            if is_live_acceptance and is_unit_proof:
+                return {
+                    "ok": False,
+                    "code": "EVIDENCE_SCOPE_TOO_WEAK",
+                    "detail": (
+                        f"live vendor/host acceptance clause {rid} cannot be "
+                        f"satisfied by a unit or core-suite PASS: authentic "
+                        f"live receipt required"
+                    ),
+                }
+
+            # Test H: Partial fulfillment of one large section
+            if any(term in v_clean or term in evidence_str.lower() for term in ("partial fulfillment", "partially verified", "incomplete fulfillment", "partial proof", "subset only")):
+                return {
+                    "ok": False,
+                    "code": "PARTIAL_FULFILLMENT_REFUSED",
+                    "detail": f"partial fulfillment cannot satisfy complete section requirement {rid}",
+                }
+
+            # Test E: Missing external runtime evidence
+            if clause.get("when_environment") and not environment and "environment_evidence" not in entry and "probe" not in v_clean:
+                return {
+                    "ok": False,
+                    "code": "ENVIRONMENT_WAIVER_REFUSED",
+                    "detail": f"requirement {rid} requires external runtime evidence",
+                }
+
+            # Test C: Correct test evidence bound to an unrelated requirement
+            m_test = re.search(r"test_[a-z0-9_]+\.py", v_clean)
+            if m_test:
+                test_file = m_test.group(0)
+                test_topic_words = set(re.findall(r"[a-z0-9]+", test_file)) - {"test", "py"}
+                clause_words = set(re.findall(r"[a-z0-9]+", clause_text))
+                known_domains = {"intake", "parser", "revalidation", "external", "reconciliation", "matrix", "host", "adapter"}
+                clause_domains = clause_words & known_domains
+                test_domains = test_topic_words & known_domains
+                if clause_domains and test_domains and not (clause_domains & test_domains):
+                    return {
+                        "ok": False,
+                        "code": "EVIDENCE_UNRELATED",
+                        "detail": f"test evidence in {verification!r} is unrelated to requirement {rid}",
+                    }
+
+            # Mechanical verification authentication
+            v_str = str(verification or "")
+            test_files = (
+                re.findall(r"([a-zA-Z0-9_\-\\/]+\.py\b)", v_str)
+                or re.findall(r"\btest_[a-zA-Z0-9_]+\.py\b", v_str)
+                or re.findall(r"\btest_[a-zA-Z0-9_]+\.py\b", evidence_str)
+            )
+            is_test_execution_claim = bool(
+                test_files
+                or "record:" in v_str
+                or ".saipen/evidence/" in v_str
+                or ".saipen/evidence/" in evidence_str
+            )
+            # T-199: the finish path cites the Work's own LOG verification
+            # ("<T-###> closed with verification evidence in LOG: <PASS line>")
+            # and that PASS line routinely names test modules. Treating the
+            # citation as a fresh execution claim sent the carrier scan into
+            # .saipen/evidence, where it could adopt a regression carrier bound
+            # to a DIFFERENT ticket and then refuse the finish with
+            # EVIDENCE_UNRELATED (measured: T-198 adopted a T-174 carrier).
+            # The citation's authority is the LOG gate the caller verified,
+            # not a second execution receipt.
+            auto_lifecycle_citation = bool(
+                work
+                and evidence_str.startswith(
+                    f"{work} closed with verification evidence in LOG:"
+                )
+                and v_str.startswith(
+                    "the Work this request created reached its own verification gate"
+                )
+            )
+            if is_test_execution_claim and not auto_lifecycle_citation:
+                for tf in test_files:
+                    p = Path(tf)
+                    search_paths = [
+                        p,
+                        root / p,
+                        root / "tools" / p.name,
+                        root / "tests" / p.name,
+                    ]
+                    if not any(sp.is_file() for sp in search_paths):
+                        return {
+                            "ok": False,
+                            "code": "EVIDENCE_NOT_FOUND",
+                            "detail": f"referenced test file {tf!r} does not exist on disk",
+                        }
+
+                receipt_file = None
+                rec_match = (
+                    re.search(r"record:\s*(\S+)", v_str)
+                    or re.search(r"(\.saipen[\\/]evidence[\\/]\S+\.json)", v_str)
+                    or re.search(r"(\.saipen[\\/]evidence[\\/]\S+\.json)", evidence_str)
+                )
+                if rec_match:
+                    rel = rec_match.group(1).replace("\\", "/")
+                    cand = root / rel
+                    if cand.is_file():
+                        receipt_file = cand
+                elif evidence_str.endswith(".json"):
+                    cand = root / evidence_str.replace("\\", "/")
+                    if cand.is_file():
+                        receipt_file = cand
+
+                if not receipt_file:
+                    ev_dir = root / ".saipen" / "evidence"
+                    if ev_dir.is_dir():
+                        for jf in ev_dir.rglob("*.json"):
+                            try:
+                                data = json.loads(jf.read_text(encoding="utf-8"))
+                                oracles = [
+                                    Path(f).name for f in data.get("oracle_files", [])
+                                ]
+                                cmd = " ".join(str(x) for x in data.get("command", []))
+                                matches = any(
+                                    Path(tf).name in oracles or Path(tf).name in cmd
+                                    for tf in test_files
+                                ) or bool(
+                                    test_files
+                                    and test_files[0] in str(data.get("verifier", ""))
+                                )
+                                if not matches:
+                                    continue
+                                # T-199: a carrier that names another ticket is
+                                # never evidence for this Work; keep scanning
+                                # instead of adopting it and refusing later.
+                                carrier_ticket = str(data.get("ticket") or "").strip()
+                                if work and carrier_ticket and carrier_ticket != work:
+                                    continue
+                                receipt_file = jf
+                                break
+                            except Exception:
+                                continue
+
+                if not receipt_file:
+                    test_target = Path(test_files[0]).name if test_files else Path(str(verification or "")).name
+                    target_work = work or "<T-###>"
+                    missing_oracle = test_files[0] if test_files else verification
+                    if test_target.startswith("test_") and test_target.endswith(".py"):
+                        command = f"python tools/core_unit.py focused {target_work} --pattern {test_target}"
+                    else:
+                        command = f"saipen work reverify {target_work} --contract <contract-path>"
+                    return {
+                        "ok": False,
+                        "code": "EVIDENCE_UNAUTHENTICATED",
+                        "detail": (
+                            f"no authentic execution receipt found proving execution of "
+                            f"{missing_oracle}; "
+                            f"to produce an authentic receipt for live Work run: {command}"
+                        ),
+                        "canonical_next_command": command,
+                    }
+
+                try:
+                    raw_bytes = receipt_file.read_bytes()
+                    receipt_data = json.loads(raw_bytes.decode("utf-8"))
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "code": "EVIDENCE_CORRUPTION",
+                        "detail": f"execution receipt {receipt_file.name} is corrupt: {exc}",
+                    }
+
+                # A carrier that records its own invalidation is not evidence.
+                # Both markers fail closed: they can only refuse a disposition,
+                # never support one, so honouring them cannot widen any gate.
+                if receipt_data.get("tampered") is True:
+                    return {
+                        "ok": False,
+                        "code": "EVIDENCE_CORRUPTION",
+                        "detail": (
+                            f"execution receipt {receipt_file.name} is marked "
+                            f"tampered; it cannot prove execution"
+                        ),
+                    }
+                if receipt_data.get("stale") is True:
+                    return {
+                        "ok": False,
+                        "code": "EVIDENCE_STALE",
+                        "detail": (
+                            f"execution receipt {receipt_file.name} is marked "
+                            f"stale; it no longer describes the current tree"
+                        ),
+                    }
+                # One execution discharges the clause it was bound to, not
+                # every clause of the Source. A carrier that names its clause
+                # cannot be reused for a sibling.
+                bound_req = (
+                    receipt_data.get("requirement")
+                    or receipt_data.get("target_clause")
+                    or receipt_data.get("clause")
+                )
+                if bound_req and str(bound_req).strip() not in (
+                    rid,
+                    rid.split(":")[-1],
+                ):
+                    return {
+                        "ok": False,
+                        "code": "EVIDENCE_UNRELATED",
+                        "detail": (
+                            f"execution receipt is bound to requirement "
+                            f"{bound_req}, not {rid}"
+                        ),
+                    }
+
+                proven_oracles = None
+                try:
+                    relative = receipt_file.resolve(strict=True).relative_to(
+                        root.resolve()
+                    ).as_posix()
+                    if relative.startswith(".saipen/evidence/regression/"):
+                        from . import regression_execution
+
+                        authenticated = regression_execution.authenticated_record(
+                            root, relative
+                        )
+                        if authenticated is not None and authenticated == receipt_data:
+                            proven_oracles = regression_execution.oracle_files_for_record(
+                                root, authenticated
+                            )
+                    elif relative.startswith(".saipen/evidence/focused-unit/"):
+                        from . import focused_unit
+                        from .log import read_history_events
+
+                        digest = hashlib.sha256(raw_bytes).hexdigest().lower()
+                        authenticated = None
+                        if focused_unit.record_problem(root, receipt_data) is None:
+                            for ev in reversed(read_history_events(root)):
+                                if ev.get("taxonomy") != "RUN":
+                                    continue
+                                txt = str(ev.get("text") or "").strip()
+                                if "FOCUSED-UNIT-EVIDENCE PASS" in txt and relative in txt and digest in txt:
+                                    authenticated = dict(receipt_data)
+                                    authenticated["ticket"] = ev.get("ticket")
+                                    proven_oracles = {
+                                        Path(run["pattern"]).name
+                                        for run in receipt_data.get("runs", [])
+                                        if "pattern" in run
+                                    } | {
+                                        Path(run["pattern"]).as_posix()
+                                        for run in receipt_data.get("runs", [])
+                                        if "pattern" in run
+                                    }
+                                    break
+                    elif relative.startswith(".saipen/evidence/core-unit/"):
+                        from .log import read_history_events
+
+                        digest = hashlib.sha256(raw_bytes).hexdigest().lower()
+                        authenticated = None
+                        for ev in reversed(read_history_events(root)):
+                            if ev.get("taxonomy") != "RUN":
+                                continue
+                            txt = str(ev.get("text") or "").strip()
+                            if "CORE-UNIT-EVIDENCE PASS" in txt and relative in txt and digest in txt:
+                                authenticated = dict(receipt_data)
+                                authenticated["ticket"] = ev.get("ticket")
+                                proven_oracles = {Path(tf).name for tf in test_files} | {Path(tf).as_posix() for tf in test_files}
+                                break
+                    else:
+                        authenticated = None
+                except (OSError, ValueError) as exc:
+                    return {
+                        "ok": False,
+                        "code": "EVIDENCE_UNAUTHENTICATED",
+                        "detail": f"execution carrier has no valid journal binding: {exc}",
+                    }
+
+                # The focused-unit and core-unit readers synthesize `ticket` from
+                # the journal event that proved the run; the regression reader
+                # returns the carrier exactly as committed, `ticket` included.
+                # Drop that one key from BOTH sides: stripping one side only made
+                # every carrier that records its own `ticket` -- all 167 of them --
+                # compare unequal to its own authentication, so no regression
+                # receipt could ever discharge a clause. The Work binding is
+                # checked against the journal copy below, not here.
+                base_auth = (
+                    {k: v for k, v in authenticated.items() if k != "ticket"}
+                    if authenticated
+                    else None
+                )
+                base_carrier = {
+                    k: v for k, v in receipt_data.items() if k != "ticket"
+                }
+                if authenticated is None or base_auth != base_carrier:
+                    test_target = Path(test_files[0]).name if test_files else Path(str(verification or "")).name
+                    target_work = work or "<T-###>"
+                    if test_target.startswith("test_") and test_target.endswith(".py"):
+                        command = f"python tools/core_unit.py focused {target_work} --pattern {test_target}"
+                    else:
+                        command = f"saipen work reverify {target_work} --contract <contract-path>"
+                    return {
+                        "ok": False,
+                        "code": "EVIDENCE_UNAUTHENTICATED",
+                        "detail": (
+                            "PASS JSON is not a current committed "
+                            f"regression execution receipt; to produce an authentic receipt for live Work run: {command}"
+                        ),
+                        "canonical_next_command": command,
+                    }
+
+                if authenticated.get("contract_path"):
+                    bound_sources = authenticated.get("source_receipts") or {}
+                    bound_source = bound_sources.get(receipt_id)
+                    contract_digest = hashlib.sha256(
+                        json.dumps(
+                            contract, sort_keys=True, separators=(",", ":"),
+                            ensure_ascii=False,
+                        ).encode("utf-8")
+                    ).hexdigest()
+                    if (
+                        not isinstance(bound_source, dict)
+                        or bound_source.get("body_sha256") != meta.get("source_sha256")
+                        or bound_source.get("contract_sha256") != contract_digest
+                    ):
+                        return {
+                            "ok": False,
+                            "code": "EVIDENCE_UNRELATED",
+                            "detail": "execution did not bind this Source body and contract",
+                        }
+
+                if proven_oracles is not None and test_files:
+                    if not any(
+                        Path(tf).name in proven_oracles or Path(tf).as_posix() in proven_oracles
+                        for tf in test_files
+                    ):
+                        return {
+                            "ok": False,
+                            "code": "EVIDENCE_UNRELATED",
+                            "detail": f"test file not in proven oracles: {test_files}",
+                        }
+
+                if work and authenticated.get("ticket") and authenticated.get("ticket") != work:
+                    return {
+                        "ok": False,
+                        "code": "EVIDENCE_UNRELATED",
+                        "detail": f"execution belongs to Work {authenticated.get('ticket')}, not {work}",
+                    }
+
+    return None
+
+
+def plan_request_clause_closure(
+    root: Path | str, work: str, *, evidence: str, verification: str,
+) -> dict:
+    """Project request-only settlement into the enclosing finish transaction."""
+    from .journal import hash_bytes, hash_file_dependency, MISSING_FILE_DEPENDENCY
+    from .plan import TargetPlan
+
+    root = Path(root)
+    targets, dependencies, coverage, settled = [], {}, {}, []
+    try:
+        index_rel = _index_path(root).relative_to(root).as_posix()
+        dependencies[index_rel] = hash_file_dependency(root / index_rel)
+        linked = _board_source_links(root).get(work, set())
+        deferred_multi_refusal = None
+        for receipt in sorted(linked):
+            if not _valid_receipt_id(receipt):
+                return _invalid_receipt_id(receipt)
+            meta_rel = f".saipen/intake/active/{receipt}.meta.json"
+            dependencies[meta_rel] = hash_file_dependency(root / meta_rel)
+            meta = _read_meta(root, receipt)
+            if not meta or not is_linked_to(meta, work):
+                continue
+            for rel in (distribution_record_rel(receipt), quarantine_body_rel(receipt)):
+                dependencies[rel] = hash_file_dependency(root / rel)
+            body_rel = _canonical_body_rel(root, receipt, meta["source_sha256"], "active")
+            dependencies[body_rel] = hash_file_dependency(root / body_rel)
+            contract_rel = f".saipen/intake/contracts/{receipt}.json"
+            coverage_rel = f".saipen/intake/coverage/{receipt}.json"
+            for rel in (contract_rel, coverage_rel):
+                dependencies[rel] = hash_file_dependency(root / rel)
+            integrity = verify_integrity(root, receipt)
+            if not integrity["ok"]:
+                return integrity | {"receipt": receipt}
+            integrity = _contract_integrity(root, receipt, meta)
+            if not integrity["ok"]:
+                return integrity
+            contract = _read_contract(root, receipt)
+            ledger = _read_coverage(root, receipt)
+            for number in range(1, contract["interpretation_revision"] + 1):
+                for prefix in (".saipen/intake/contracts", ".saipen/archive/source"):
+                    rel = f"{prefix}/{receipt}.r{number:03d}.json"
+                    dependencies[rel] = hash_file_dependency(root / rel)
+            if meta.get("source_kind") not in REQUEST_KINDS:
+                continue
+            body = read_body(root, receipt)
+            if not body.get("ok"):
+                return body
+            text = canonical_request_clause_text(receipt, body["body"], meta["source_sha256"])
+            if not text or is_compound_request(body["body"]):
+                continue
+            seeded = not contract["clauses"]
+            if seeded:
+                rid = f"{receipt}:R001"
+                clause = {"class": "requirement", "text": text, "actionable": True}
+                contract["clauses"][rid] = clause
+                contract["interpretation_revision"] += 1
+                contract["derived_at"] = _utc()
+                ledger["requirements"][rid] = {
+                    **clause, "disposition": "UNKNOWN", "work": work,
+                    "evidence": None, "verification": None,
+                }
+            updated = []
+            for rid in _coverage_summary_from_ledger(receipt, ledger)["unresolved"]:
+                clause = contract["clauses"][rid]
+                entry = ledger["requirements"][rid]
+                if clause["text"].strip() != text or entry.get("work") not in (None, "", work):
+                    continue
+                _rid, refusal = validate_disposition_request(receipt, rid, "VERIFIED")
+                if refusal:
+                    return refusal
+                refusal = _disposition_evidence_refusal(
+                    root, receipt, rid, "VERIFIED", entry=entry, contract=contract,
+                    meta=meta, work=work, evidence=evidence, verification=verification,
+                )
+                if refusal:
+                    if refusal.get("code") == "EVIDENCE_MULTI_RECEIPT_UNPROVEN":
+                        if deferred_multi_refusal is None:
+                            deferred_multi_refusal = refusal | {"receipt": receipt, "work": work}
+                        continue
+                    return refusal | {"receipt": receipt, "work": work}
+                entry.update(disposition="VERIFIED", work=work, evidence=evidence,
+                             verification=verification)
+                entry.pop("actual_evidence_class", None)
+                entry.pop("environment_evidence", None)
+                updated.append(rid)
+            if not updated:
+                continue
+            _validate_contract_coverage(receipt, contract, ledger)
+            coverage[receipt] = ledger
+            settled.extend(updated)
+            proposed = [(coverage_rel, "coverage", _json_bytes(ledger))]
+            if seeded:
+                revision_rel = (
+                    f".saipen/intake/contracts/{receipt}"
+                    f".r{contract['interpretation_revision']:03d}.json"
+                )
+                revision_path = _safe_path(root, revision_rel, expect_file=True)
+                if revision_path.exists():
+                    raise ValueError(f"contract revision already exists: {revision_rel}")
+                dependencies[revision_rel] = MISSING_FILE_DEPENDENCY
+                raw = _json_bytes(contract)
+                proposed = [(contract_rel, "contract", raw),
+                            (revision_rel, "contract_revision", raw), *proposed]
+            for rel, role, content in proposed:
+                before = dependencies[rel]
+                targets.append(TargetPlan(
+                    rel, role, content,
+                    "" if before == MISSING_FILE_DEPENDENCY else before,
+                    hash_bytes(content),
+                ))
+        if deferred_multi_refusal is not None:
+            return deferred_multi_refusal
+        if any(hash_file_dependency(root / rel) != before
+               for rel, before in dependencies.items()):
+            raise ValueError("request closure evidence changed while being read")
+        gate = _work_closure_gate(root, work, coverage)
+        return {"ok": True, "gate": gate, "targets": targets,
+                "preconditions": {**dependencies, **{t.path: t.before_hash for t in targets}},
+                "settled": settled}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"ok": False, "code": "SOURCE_CORRUPTION", "detail": str(exc), "work": work}
 
 
 def discharge_request_clauses(
@@ -3643,8 +6242,15 @@ def route_source_refusal(
     return routed
 
 
-def work_closure_gate(root: Path | str, work: str) -> dict:
-    """Mechanical DONE/SHIP gate for every active receipt linked to Work."""
+def work_closure_gate(
+    root: Path | str, work: str, proposed_coverage: dict | None = None
+) -> dict:
+    """Mechanical DONE/SHIP gate for every active receipt linked to Work.
+
+    `proposed_coverage` lets the finish planner ask the gate about the ledger it
+    is ABOUT to commit, so the closure and its Source settlement are one
+    preflighted transaction instead of a write followed by a second gate.
+    """
     root = Path(root)
     try:
         index = _read_index(root)
@@ -3671,6 +6277,7 @@ def work_closure_gate(root: Path | str, work: str) -> dict:
             work=work,
         )
     linked: list[str] = []
+    accepted_body_loss: list[dict] = []
     for receipt_id in sorted(board_links):
         if not _valid_receipt_id(receipt_id):
             return _invalid_receipt_id(receipt_id) | {"work": work}
@@ -3707,6 +6314,27 @@ def work_closure_gate(root: Path | str, work: str) -> dict:
                 # (T-135) already read it. See `_retired_tombstone_settled`.
                 linked.append(receipt_id)
                 continue
+            if is_body_lost_tombstone(tomb) and not body_lost_tombstone_errors(root, receipt_id, tomb):
+                # T-2325: an authority-witnessed SOURCE_BODY_LOST receipt
+                # unblocks closure of the linked Work's OTHER clauses while
+                # carrying its explicit accepted-loss record; dependent clauses
+                # stay non-terminal with reason SOURCE_BODY_LOST and are never
+                # fabricated as VERIFIED/IMPLEMENTED.
+                linked.append(receipt_id)
+                accepted_body_loss.append(
+                    {
+                        "receipt": receipt_id,
+                        "status": BODY_LOST_STATUS,
+                        "source_sha256": tomb.get("source_sha256"),
+                        "missing_body_path": tomb.get("missing_body_path"),
+                        "event_id": tomb.get("event_id"),
+                        "dependent_clauses": list(tomb.get("dependent_clauses") or []),
+                    }
+                )
+                continue
+            if is_work_lost_tombstone(tomb) and not work_lost_tombstone_errors(root, receipt_id, tomb):
+                linked.append(receipt_id)
+                continue
             return route_source_refusal(
                 root,
                 {
@@ -3735,8 +6363,13 @@ def work_closure_gate(root: Path | str, work: str) -> dict:
         contract_gate = _contract_integrity(root, receipt_id, meta)
         if not contract_gate["ok"]:
             return contract_gate | {"work": work}
-        summary = coverage_summary(root, receipt_id)
-        if not coverage_complete(root, receipt_id):
+        if proposed_coverage and receipt_id in proposed_coverage:
+            summary = _coverage_summary_from_ledger(receipt_id, proposed_coverage[receipt_id])
+            complete = bool(summary["actionable"]) and not summary["unresolved"]
+        else:
+            summary = coverage_summary(root, receipt_id)
+            complete = coverage_complete(root, receipt_id)
+        if not complete:
             return route_source_refusal(
                 root,
                 {
@@ -3748,7 +6381,17 @@ def work_closure_gate(root: Path | str, work: str) -> dict:
                 },
                 work=work,
             )
-    return {"ok": True, "code": "SOURCE_COVERAGE_COMPLETE", "work": work, "receipts": linked}
+    result = {"ok": True, "code": "SOURCE_COVERAGE_COMPLETE", "work": work, "receipts": linked}
+    if accepted_body_loss:
+        result["accepted_body_loss"] = accepted_body_loss
+    return result
+
+
+def _work_closure_gate(
+    root: Path | str, work: str, proposed_coverage: dict
+) -> dict:
+    """The planner's name for the same gate over a PROPOSED coverage ledger."""
+    return work_closure_gate(root, work, proposed_coverage)
 
 
 def _retired_tombstone_settled(tomb: object) -> bool:
@@ -3813,6 +6456,14 @@ def boundary_gate(root: Path | str, work: str, boundary: str) -> dict:
                 # retired_at, the verified cold-copy retirement) is the same
                 # settled reading the audit inbox's delete_gate (T-134) and
                 # classify (T-135) already use for this tombstone.
+                checked.append(receipt_id)
+                continue
+            if is_body_lost_tombstone(tomb) and not body_lost_tombstone_errors(root, receipt_id, tomb):
+                # T-2325: authority-witnessed SOURCE_BODY_LOST has no body left
+                # to reread, and its loss record is intact.
+                checked.append(receipt_id)
+                continue
+            if is_work_lost_tombstone(tomb) and not work_lost_tombstone_errors(root, receipt_id, tomb):
                 checked.append(receipt_id)
                 continue
             return {
@@ -4330,6 +6981,41 @@ def _is_archive_commit_pending(root: Path, receipt_id: str, index: dict) -> bool
     return not all(active_present)
 
 
+def _active_ledger_is_seed_residue(
+    root: Path, receipt_id: str, label: str, active_bytes: bytes
+) -> bool:
+    """True only for the never-developed capture shell (T-1610).
+
+    The seed contract is revision 0 with no clauses and no derived_at; the
+    seed coverage carries no requirements. Either one, ALONE, proves nothing
+    -- the allowance additionally requires the ACTIVE body and metadata to
+    already be gone, so the archived bundle is the sole surviving authority
+    and the residue is empty by construction, not by disagreement.
+    """
+    try:
+        value = json.loads(active_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(value, dict):
+        return False
+    if label == "contract":
+        if _active_contract_state(value) != _RECOVERED_CONTRACT_RESIDUE:
+            return False
+    elif label == "coverage":
+        requirements = value.get("requirements")
+        if not isinstance(requirements, dict) or requirements:
+            return False
+    else:
+        return False
+    for rel in (
+        f".saipen/intake/active/{receipt_id}.md",
+        f".saipen/intake/active/{receipt_id}.meta.json",
+    ):
+        if (root / rel).exists():
+            return False
+    return True
+
+
 def _closed_archive_bundle(
     root: Path,
     receipt_id: str,
@@ -4428,6 +7114,15 @@ def _closed_archive_bundle(
             except FileNotFoundError:
                 return archived
             if active != archived:
+                # T-1610: a seed-residue active ledger carries no information
+                # -- it is the never-developed capture shell (rev 0, no
+                # clauses / no requirements). When the ACTIVE body+metadata
+                # are already gone the archived bundle is the sole authority
+                # and the residue disagrees only by being empty; treating
+                # that as corruption wedged SRC-090 forever. A DEVELOPED
+                # active ledger that disagrees stays corruption.
+                if _active_ledger_is_seed_residue(root, receipt_id, label, active):
+                    return archived
                 raise ValueError(f"active and archived {label} disagree for {receipt_id}")
         return archived
 
@@ -4509,6 +7204,7 @@ def _settle_archive_commit(root: Path, receipt_id: str, index: dict) -> dict | N
     # malformed evidence returned above before any write.
     try:
         _finish_archive_bundle_locked(root, receipt_id)
+        _supersede_retired_bundle_locked(root, receipt_id, archived_meta)
     except (OSError, ValueError) as exc:
         return {
             "ok": False,
@@ -4537,6 +7233,49 @@ def _settle_archive_commit(root: Path, receipt_id: str, index: dict) -> dict | N
     }
 
 
+def _supersede_retired_bundle_locked(
+    root: Path, receipt_id: str, archived_meta: dict
+) -> None:
+    """Remove a superseded receipt-only retirement bundle (T-1610).
+
+    SRC-090 carried BOTH a proven CLOSED archive bundle and a receipt-only
+    retirement (E-4690) over the same body bytes. The closed bundle proves
+    terminal coverage; the retirement proves only that an earlier operator
+    decision discarded the receipt as orphaned. Once the closed bundle is
+    proven end to end, the retired artifacts are stale residue of the losing
+    authority: the forensic-namespace validator refuses them without a
+    retired tombstone, and no verb owned their removal. This helper unlinks
+    exactly the retired bundle files, and only when every retired body byte
+    equals the archived body byte for byte -- a differing body is a real
+    conflict and raises instead of deleting evidence.
+    """
+    from .retirement import RETIRED_DIR
+
+    retired_dir = root / RETIRED_DIR
+    if not retired_dir.is_dir() or _is_link_or_reparse(retired_dir):
+        return
+    retired_body = retired_dir / f"{receipt_id}.md"
+    if not retired_body.is_file() or _is_link_or_reparse(retired_body):
+        return
+    archived_body_rel = _canonical_body_rel(
+        root, receipt_id, str(archived_meta.get("source_sha256") or ""), "archive"
+    )
+    retired_raw = _read_owned_file(
+        root, f"{RETIRED_DIR}/{receipt_id}.md", kind="retired source body", max_bytes=_BODY_MAX
+    )
+    archived_raw = _read_owned_file(
+        root, archived_body_rel, kind="source archive body", max_bytes=_BODY_MAX
+    )
+    if retired_raw != archived_raw:
+        raise ValueError(
+            f"retired bundle body for {receipt_id} differs from the archived body; "
+            "refusing to supersede divergent evidence"
+        )
+    for path in sorted(retired_dir.glob(f"{receipt_id}.*")):
+        if path.is_file() and not _is_link_or_reparse(path):
+            safe_unlink_owned(path, kind="superseded retired artifact", ownership_root=root)
+
+
 def _move_archive_artifact(
     root: Path,
     source: Path,
@@ -4560,6 +7299,18 @@ def _move_archive_artifact(
             destination, destination_stat, max_bytes=_BODY_MAX
         )
         if source_raw != destination_raw:
+            # T-1610: the seed-residue shell is unlinked, never moved over
+            # the proven archive; a developed disagreement stays corruption.
+            # Active ledgers are named SRC-###.json (one dot); archived ones
+            # carry the label infix. Strip the .json suffix, then split once.
+            stem = source.name[: -len(".json")] if source.name.endswith(".json") else source.name
+            receipt_id = stem.split(".", 1)[0]
+            ledger_label = "coverage" if label == "coverage" else "contract"
+            if receipt_id and _active_ledger_is_seed_residue(
+                root, receipt_id, ledger_label, source_raw
+            ):
+                safe_unlink_owned(source, kind=f"seed-residue active {label}", ownership_root=root)
+                return
             raise ValueError(f"active and archived {label} disagree for {source.name}")
         safe_unlink_owned(source, kind=f"duplicate active {label}", ownership_root=root)
         return
@@ -4574,6 +7325,20 @@ def _move_archive_artifact(
 def _finish_archive_bundle_locked(root: Path, receipt_id: str) -> None:
     """Complete artifact moves after a pending close bundle is validated."""
     contract = _read_contract(root, receipt_id)
+    # T-1610: a seed-residue head over a proven archived bundle must not
+    # drive the revision-chain proof (rev 0 expects an empty chain, but the
+    # archive carries r001..rN). The archived contract is the authority.
+    if contract is not None and _active_contract_state(contract) == _RECOVERED_CONTRACT_RESIDUE:
+        archive_contract_rel = f".saipen/archive/source/{receipt_id}.contract.json"
+        try:
+            raw = _read_owned_file(
+                root, archive_contract_rel, kind="source archive Contract", max_bytes=_LEDGER_MAX
+            )
+            archived_contract = json.loads(raw.decode("utf-8-sig"))
+        except (FileNotFoundError, UnicodeDecodeError, ValueError):
+            archived_contract = None
+        if isinstance(archived_contract, dict) and archived_contract.get("interpretation_revision"):
+            contract = archived_contract
     if contract is None:
         # Active Contract already moved to archive during an interrupted close
         # -- the archived Contract is the canonical authority for the
@@ -4742,6 +7507,18 @@ def _settle_closed_residue_locked(root: Path, receipt_id: str, tomb: dict) -> di
         if path.is_file() and not _is_link_or_reparse(path):
             safe_unlink_owned(path, kind=kind, ownership_root=root)
             removed = True
+    # T-1610: a superseded receipt-only retirement bundle is residue of the
+    # losing authority once the closed bundle above is proven. Byte-equality
+    # with the archived body is the only licence to unlink it.
+    try:
+        _supersede_retired_bundle_locked(root, receipt_id, _meta)
+    except (OSError, ValueError) as exc:
+        return {
+            "ok": False,
+            "code": "SOURCE_CORRUPTION",
+            "receipt": receipt_id,
+            "detail": str(exc),
+        }
     # T-1817: the caller must be able to tell "nothing to do" from "I just
     # cleaned up after a crash", and neither from "the archive itself is gone".
     # `recovered` used to be unconditionally True, which reported every repeat
@@ -5158,6 +7935,28 @@ def read_body(root: Path | str, receipt_id: str) -> dict:
         return {"ok": False, "code": "SOURCE_CORRUPTION", "detail": str(exc)}
     if not meta:
         tomb = _read_index(root).get("tombstones", {}).get(receipt_id)
+        if tomb and is_body_lost_tombstone(tomb):
+            return {
+                "ok": True,
+                "code": BODY_LOST_STATUS,
+                "status": BODY_LOST_STATUS,
+                "receipt": receipt_id,
+                "location": "body_lost",
+                "body": None,
+                "body_lost": True,
+                "source_sha256": tomb.get("source_sha256"),
+                "original_meta_sha256": tomb.get("original_meta_sha256"),
+                "linked_work": tomb.get("linked_work"),
+                "missing_body_path": tomb.get("missing_body_path"),
+                "search_evidence": tomb.get("search_evidence"),
+                "authority": tomb.get("authority"),
+                "recorded_at": tomb.get("recorded_at"),
+                "recorded_by": tomb.get("recorded_by"),
+                "event_id": tomb.get("event_id"),
+                "archive_ref": tomb.get("archive_ref"),
+                "dependent_clauses": list(tomb.get("dependent_clauses") or []),
+                "tombstone": tomb,
+            }
         if tomb and tomb.get("purged"):
             return {
                 "ok": False,
@@ -5237,6 +8036,24 @@ def status(root: Path | str, receipt_id: str) -> dict:
             if tomb:
                 from .retirement import is_retired_tombstone
 
+                if is_body_lost_tombstone(tomb):
+                    return {
+                        "ok": True,
+                        "receipt": receipt_id,
+                        "status": BODY_LOST_STATUS,
+                        "location": "body_lost",
+                        "source_sha256": tomb.get("source_sha256"),
+                        "original_meta_sha256": tomb.get("original_meta_sha256"),
+                        "linked_work": tomb.get("linked_work"),
+                        "missing_body_path": tomb.get("missing_body_path"),
+                        "search_evidence": tomb.get("search_evidence"),
+                        "authority": tomb.get("authority"),
+                        "recorded_at": tomb.get("recorded_at"),
+                        "recorded_by": tomb.get("recorded_by"),
+                        "event_id": tomb.get("event_id"),
+                        "archive_ref": tomb.get("archive_ref"),
+                        "dependent_clauses": list(tomb.get("dependent_clauses") or []),
+                    }
                 if is_retired_tombstone(tomb):
                     return {
                         "ok": True,
@@ -5562,7 +8379,15 @@ def recover_orphans(root: Path | str) -> dict:
     pruned = pruned_work_rows(root)
     if pruned:
         report["pruned_work_rows"] = pruned
-        report["recovery_command"] = "saipen source recover --confirm"
+        if any(row.get("state") == "PRUNED_ROW" and row.get("evidence") for row in pruned):
+            report["recovery_command"] = "saipen source recover --confirm"
+        lost_rows = [row for row in pruned if row.get("state") == "ROW_LOST"]
+        if lost_rows:
+            report["accept_loss_commands"] = [
+                f"saipen source accept-work-loss {rid} --work {row['work']} --authority <SRC-###>"
+                for row in lost_rows
+                for rid in (row.get("receipts") or [])
+            ]
     return report
 
 
@@ -5768,14 +8593,25 @@ def validate_project(root: Path | str) -> list[str]:
         if linked:
             ticket = board_tickets.get(linked)
             if ticket is None:
-                # T-2050: the row may have been moved by a scrub rather than
-                # never exist, and that case has an executable repair. The
-                # message carries it so the conformance receipt advertises an
-                # action instead of ENGINEERING_REQUIRED.
-                errors.append(
-                    f"active receipt {receipt_id} references missing Work {linked}"
-                    " -- saipen source recover --confirm re-inserts the row an earlier scrub moved"
-                )
+                from . import board_scrub
+
+                pruned_map = board_scrub.pruned_rows(root, [linked])
+                if linked in pruned_map:
+                    # T-2050: scrub evidence exists -> executable restore route.
+                    errors.append(
+                        f"active receipt {receipt_id} references missing Work {linked}"
+                        " -- saipen source recover --confirm re-inserts the row an earlier scrub moved"
+                    )
+                else:
+                    # F1: ROW_LOST (evidence: null) -> never recommend source recover --confirm
+                    # when no scrub evidence exists; offer rebind or authority-witnessed work-loss acceptance.
+                    errors.append(
+                        f"active receipt {receipt_id} references missing Work {linked} "
+                        f"(ROW_LOST, evidence: null) -- rebind with "
+                        f"`saipen source rebind {receipt_id} --work <T-###> --reason <CODE> --authority <SRC-###>` "
+                        f"or accept loss with "
+                        f"`saipen source accept-work-loss {receipt_id} --work {linked} --authority <SRC-###>`"
+                    )
             else:
                 projected = {
                     value.strip()
@@ -5817,11 +8653,17 @@ def validate_project(root: Path | str) -> list[str]:
         from .retirement import is_retired_tombstone, retirement_tombstone_errors
 
         retired = is_retired_tombstone(tomb)
+        body_lost = is_body_lost_tombstone(tomb)
+        work_lost = is_work_lost_tombstone(tomb)
         if retired:
             errors.extend(retirement_tombstone_errors(receipt_id, tomb))
+        elif body_lost:
+            errors.extend(body_lost_tombstone_errors(root, receipt_id, tomb))
+        elif work_lost:
+            errors.extend(work_lost_tombstone_errors(root, receipt_id, tomb))
         elif tomb.get("status") != CLOSED_STATUS or tomb.get("unresolved") != 0:
             errors.append(f"tombstone {receipt_id} lacks verified closed coverage")
-        if not retired:
+        if not retired and not body_lost and not work_lost:
             try:
                 expected_archive = _canonical_body_rel(
                     root,
@@ -5860,6 +8702,15 @@ def validate_project(root: Path | str) -> list[str]:
             from .retirement import retired_archive_errors
 
             errors.extend(retired_archive_errors(root, receipt_id, tomb))
+        elif body_lost:
+            # Validated above via `body_lost_tombstone_errors`: no body exists
+            # by definition, and no contract/coverage/PASS is ever fabricated.
+            pass
+        elif work_lost:
+            # Validated above via `work_lost_tombstone_errors`: body, meta,
+            # contract and HISTORY_LOST coverage live under WORK_LOST_DIR with
+            # exact SHA-256 verification and no PASS evidence is fabricated.
+            pass
         elif not tomb.get("purged"):
             try:
                 _meta, _contract, _coverage, archive_summary = _closed_archive_bundle(

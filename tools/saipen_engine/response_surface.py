@@ -1218,8 +1218,33 @@ def canonical_facts(root, *, status: dict | None = None) -> dict:
         # T-1751: no STATE WAIT carries a reconcile refusal; the automation
         # block does, from its owner. The persisted next_action is the route
         # the continuation refuses, so it is never printed as the next step.
+        # T-2278: the render names the RECONCILE GATE (true by this branch
+        # condition), never "recovery refuses the continuation" -- a CLEAN
+        # recovery next to a generic refusal code was rendered as a recovery
+        # failure the evidence did not support.
         code = str(auto.get("reconcile_code") or "RECONCILE_REFUSED")
-        facts["blocker"] = f"{code} -- recovery refuses the continuation; saipen recover --json"
+        # T-2278 audit (SRC-460 R017): a refusal rendered while the gate is red
+        # must name the condition that made it red. A CLEAN recovery beside a
+        # generic code (VALIDATION_FAILED) was printed as "recovery refuses the
+        # continuation", blaming the one component that had proof it was fine.
+        verdict = str((current or {}).get("status") or "")
+        conformance_failed = verdict in (
+            "CURRENT_FAIL",
+            "STALE_FAIL",
+            "INVALID_RECEIPT",
+            "VALIDATOR_VERSION_MISMATCH",
+        )
+        if conformance_failed:
+            reason = str((current or {}).get("reason") or "").strip()
+            facts["blocker"] = f"{code} -- conformance {verdict}"
+            if reason:
+                facts["blocker"] += f": {reason}"
+            facts["blocker"] += "; saipen status --json"
+        else:
+            facts["blocker"] = (
+                f"{code} -- the reconcile gate refuses the continuation; "
+                "saipen recover --json (read-only diagnosis)"
+            )
         if auto.get("operator_action"):
             facts["operator_action"] = auto["operator_action"]
         facts["next_action"] = "NONE"
