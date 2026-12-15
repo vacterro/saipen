@@ -70,7 +70,10 @@ pub fn git_head(root: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&h).trim().to_string())
 }
 
-const EXCLUDE: &str = ":(exclude).saipen0";
+/// Outside the fingerprint: SAIPEN's store and the SAIHANDOFF inbox
+/// (`audit/ingest/`, `audit/archive/`): delivering, claiming or archiving a
+/// handoff is bookkeeping, not a change to the code a check ran on.
+const EXCLUDES: [&str; 3] = [":(exclude).saipen0", ":(exclude)audit/ingest", ":(exclude)audit/archive"];
 const MAX_FILES: usize = 200_000;
 
 /// Directories a non-git fingerprint never enters: version control, SAIPEN
@@ -80,8 +83,9 @@ const SKIP_DIRS: &[&str] = &[
     ".tox", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".gradle", ".idea", ".vs",
 ];
 
-/// Content fingerprint of the working tree, `.saipen0/` excluded so that
-/// bookkeeping never invalidates evidence. Git trees: see `git_tree`.
+/// Content fingerprint of the working tree, `.saipen0/` and the handoff
+/// inbox (`audit/ingest/`, `audit/archive/`) excluded so that bookkeeping
+/// never invalidates evidence. Git trees: see `git_tree`.
 /// Otherwise a walk of file contents. Any input that cannot be read makes the
 /// whole fingerprint an error: an incomplete fingerprint would let evidence
 /// outlive a change it never saw.
@@ -91,7 +95,7 @@ const SKIP_DIRS: &[&str] = &[
 /// deep; deeper nesting is an error, never a silent gap. Tracked files flagged
 /// assume-unchanged or skip-worktree are hashed by content (`hidden`).
 /// Outside the fingerprint, by design: ignored files (outside the project by
-/// its own definition), `.saipen0/`, uninitialized submodules, and anything
+/// its own definition), `.saipen0/`, the handoff inbox, uninitialized submodules, and anything
 /// git itself is configured to misreport (a faulty fsmonitor, clean filters
 /// that drop content).
 pub fn fingerprint(root: &Path) -> Result<String, String> {
@@ -135,11 +139,11 @@ fn git_tree(root: &Path, h: &mut Fnv, depth: usize) -> Result<(), String> {
     }
     h.update(base.as_bytes());
     h.update(b"\0");
-    let diff = git(root, &["diff", &base, "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--", ".", EXCLUDE])
+    let diff = git(root, &["diff", &base, "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--", ".", EXCLUDES[0], EXCLUDES[1], EXCLUDES[2]])
         .ok_or_else(|| format!("git diff failed in {}", root.display()))?;
     h.update(&diff);
     hidden(root, h)?;
-    let others = git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", ".", EXCLUDE])
+    let others = git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", ".", EXCLUDES[0], EXCLUDES[1], EXCLUDES[2]])
         .ok_or_else(|| format!("git ls-files failed in {}", root.display()))?;
     let mut nested = submodules(root);
     for name in others.split(|b| *b == 0).filter(|n| !n.is_empty()) {
@@ -170,7 +174,7 @@ fn git_tree(root: &Path, h: &mut Fnv, depth: usize) -> Result<(), String> {
 /// current contents are hashed directly. Usually none or a handful; a flagged
 /// file that is absent (sparse checkout) counts as absent.
 fn hidden(root: &Path, h: &mut Fnv) -> Result<(), String> {
-    let listed = git(root, &["ls-files", "-v", "-z", "--", ".", EXCLUDE]).ok_or_else(|| format!("git ls-files -v failed in {}", root.display()))?;
+    let listed = git(root, &["ls-files", "-v", "-z", "--", ".", EXCLUDES[0], EXCLUDES[1], EXCLUDES[2]]).ok_or_else(|| format!("git ls-files -v failed in {}", root.display()))?;
     for entry in listed.split(|b| *b == 0).filter(|e| e.len() > 2) {
         let (tag, name) = (entry[0], &entry[2..]);
         if !(tag.is_ascii_lowercase() || tag == b'S') {
@@ -216,7 +220,7 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) -> Result<
         let t = e.file_type().map_err(|e| format!("cannot stat {}: {}", p.display(), e))?;
         let rel = p.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
         if t.is_dir() {
-            if !SKIP_DIRS.contains(&name.as_str()) {
+            if !SKIP_DIRS.contains(&name.as_str()) && rel != crate::inbox::INGEST && rel != crate::inbox::ARCHIVE {
                 walk(root, &p, out, depth + 1)?;
             }
         } else if t.is_symlink() {

@@ -123,7 +123,8 @@ that edits files directly should do the same or use the CLI. Check evidence is b
 The fingerprint covers what git does not ignore, nested repositories and
 initialized submodules (four levels), and the contents of tracked files
 flagged `assume-unchanged`/`skip-worktree`; it does not cover ignored files,
-`.saipen0/`, uninitialized submodules, or what git is configured to misreport.
+`.saipen0/`, the handoff inbox (`audit/ingest/`, `audit/archive/`),
+uninitialized submodules, or what git is configured to misreport.
 
 Disable a project without losing anything: rename `.saipen0/` to
 `.saipen0-off/` (rename back to re-enable). Never delete it.

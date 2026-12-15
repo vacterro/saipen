@@ -7,10 +7,19 @@
 //!
 //! Incoming work is not memory and not the goal until an agent takes it on.
 //! Every move links the file under its new name first, which fails when that
-//! name exists, and only then removes the old one: two agents cannot both
-//! claim one handoff, nothing is overwritten, and a crash in between leaves
-//! the handoff visible rather than lost. Names only reach the brief; content
-//! is read when an agent acts on a handoff.
+//! name exists, and only then removes the old one (a file system without hard
+//! links renames after the same check): nothing is overwritten, and a crash in
+//! between leaves the handoff under both names rather than lost. SAIPEN's own
+//! moves hold `audit/ingest/.lock`, and each of them first finishes what a
+//! crash left half done (`settle`), so every command is safe to retry:
+//!
+//! - both names with the same bytes: an interrupted claim, the claim wins
+//!   (`release` run again completes an interrupted release instead);
+//! - a handoff whose exact text already sits in the archive with a result:
+//!   an interrupted `done`, the leftover leaves the inbox.
+//!
+//! Files with different contents are never removed. Names only reach the
+//! brief; content is read when an agent acts on a handoff.
 
 use crate::store;
 use std::fs;
@@ -33,7 +42,8 @@ impl Inbox {
     }
 }
 
-/// One `read_dir` of `audit/ingest/`; names without `.md`.
+/// One `read_dir` of `audit/ingest/`; names without `.md`. Read-only: what a
+/// crash left half done is shown as it will be settled (see the module docs).
 pub fn scan(root: &Path) -> Inbox {
     let mut ib = Inbox::default();
     if let Ok(rd) = fs::read_dir(root.join(INGEST)) {
@@ -51,9 +61,12 @@ pub fn scan(root: &Path) -> Inbox {
             }
         }
     }
-    // A crash between link and unlink leaves both names: the claim wins.
+    // Both names with the same bytes: a claim interrupted, the claim wins.
     let taken = ib.taken.clone();
-    ib.pending.retain(|p| !taken.contains(p));
+    ib.pending.retain(|p| !(taken.contains(p) && same(&waiting(root, p), &claimed(root, p))));
+    // Already archived with its result: a `done` interrupted.
+    ib.pending.retain(|p| archived(root, p, &waiting(root, p)).is_none());
+    ib.taken.retain(|p| archived(root, p, &claimed(root, p)).is_none());
     ib.pending.sort();
     ib.taken.sort();
     ib
@@ -79,14 +92,21 @@ fn claimed(root: &Path, s: &str) -> PathBuf {
 
 /// Give `from` the name `to`, failing with `AlreadyExists` when `to` exists.
 fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    move_new_with(from, to, true)
+}
+
+fn move_new_with(from: &Path, to: &Path, links: bool) -> io::Result<()> {
     if let Some(d) = to.parent() {
         fs::create_dir_all(d)?;
     }
-    match fs::hard_link(from, to) {
+    let linked = if links { fs::hard_link(from, to) } else { Err(io::ErrorKind::Unsupported.into()) };
+    match linked {
         Ok(()) => {}
         Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound) => return Err(e),
-        // A file system without hard links: rename, after the same check.
+        // A file system without hard links (FAT, exFAT, some shares): rename
+        // after the same check; the inbox lock keeps SAIPEN's own moves apart.
         Err(_) if to.exists() => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(_) if !from.exists() => return Err(io::ErrorKind::NotFound.into()),
         Err(_) => return fs::rename(from, to),
     }
     match store::patient(|| fs::remove_file(from)) {
@@ -95,14 +115,105 @@ fn move_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Hold `audit/ingest/.lock` of `root` (an OS lock: a crash releases it).
+fn lock(root: &Path) -> Result<fs::File, String> {
+    let dir = root.join(INGEST);
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+    let p = dir.join(".lock");
+    let f = store::patient(|| fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&p))
+        .map_err(|e| format!("{}: {}", p.display(), e))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            Err(e) => return Err(format!("{}: {}", p.display(), e)),
+        }
+    }
+}
+
+/// Same bytes under both paths (both readable).
+fn same(a: &Path, b: &Path) -> bool {
+    match (fs::read(a), fs::read(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+const RESULT: &[u8] = b"\n---\n\n## Result (";
+
+/// The archive entry holding exactly the text of `file` and a result:
+/// `audit/archive/<s>.md`, `<s>-2.md`, ... (the names `done` uses).
+fn archived(root: &Path, s: &str, file: &Path) -> Option<PathBuf> {
+    let dir = root.join(ARCHIVE);
+    let first = dir.join(format!("{}.md", s));
+    if !first.is_file() {
+        return None;
+    }
+    let original = fs::read(file).ok()?;
+    for i in 1..1000 {
+        let p = if i == 1 { first.clone() } else { dir.join(format!("{}-{}.md", s, i)) };
+        let Ok(a) = fs::read(&p) else { return None };
+        if let Some(rest) = a.strip_prefix(original.as_slice()) {
+            // `with_result` adds one newline when the original has none.
+            if rest.starts_with(RESULT) || (!original.ends_with(b"\n") && rest.strip_prefix(b"\n").is_some_and(|r| r.starts_with(RESULT))) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// The archive text: the original bytes untouched, then the result.
+fn with_result(original: &[u8], result: &str) -> Vec<u8> {
+    let mut out = original.to_vec();
+    if !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    out.extend_from_slice(RESULT);
+    out.extend_from_slice(format!("{})\n\n{}\n", store::now_utc(), result.trim()).as_bytes());
+    out
+}
+
+fn remove(p: &Path) -> io::Result<()> {
+    match store::patient(|| fs::remove_file(p)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Finish what a crash left half done (see the module docs). Under the lock.
+fn settle(root: &Path) -> Result<(), String> {
+    let Ok(rd) = fs::read_dir(root.join(INGEST)) else { return Ok(()) };
+    let names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    for n in &names {
+        if n.starts_with('.') || !n.ends_with(".md") {
+            continue;
+        }
+        let s = n.strip_suffix(TAKEN).unwrap_or(&n[..n.len() - 3]);
+        let (w, c) = (waiting(root, s), claimed(root, s));
+        if n.ends_with(TAKEN) && w.is_file() && same(&w, &c) {
+            remove(&w).map_err(|e| format!("{}: {}", w.display(), e))?;
+        }
+        for p in [&w, &c] {
+            if p.is_file() && archived(root, s, p).is_some() {
+                remove(p).map_err(|e| format!("{}: {}", p.display(), e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Write `text` to `dir/<stem>.md` (or `<stem>-2.md`, ...) without ever
 /// replacing a file, and never under a name that is taken or archived.
-fn put_new(dir: &Path, stem: &str, text: &str, avoid: &[&Path]) -> Result<PathBuf, String> {
+fn put_new(dir: &Path, stem: &str, text: &[u8], avoid: &[&Path]) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
     let tmp = dir.join(format!(".{}.{}.tmp", stem, std::process::id()));
     let written = (|| -> io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
+        f.write_all(text)?;
         f.sync_all()
     })();
     if let Err(e) = written {
@@ -162,21 +273,35 @@ pub fn send(project: &Path, text: &str, title_hint: Option<&str>) -> Result<Path
     let stamp: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
     let head = title_hint.map(str::to_string).unwrap_or_else(|| title(text));
     let stem = format!("{}-{}-{}", &stamp[..8], &stamp[8..14.min(stamp.len())], slug(&head));
-    let archive = project.join(ARCHIVE);
-    put_new(&project.join(INGEST), &stem, text, &[&archive])
+    let (ingest, archive) = (project.join(INGEST), project.join(ARCHIVE));
+    let _lock = lock(project)?;
+    put_new(&ingest, &stem, text.as_bytes(), &[&ingest, &archive])
 }
 
 /// Claim a waiting handoff for this agent: `<name>.md` becomes
-/// `<name>.taken.md`. Returns the name and the claimed file.
-pub fn take(root: &Path, name: &str) -> Result<(String, PathBuf), String> {
+/// `<name>.taken.md`. Returns the name and the claimed file. `adopt` also
+/// accepts a handoff that is already taken (its taker stopped: a crash, a
+/// killed or closed session) and hands it to this agent.
+pub fn take(root: &Path, name: &str, adopt: bool) -> Result<(String, PathBuf), String> {
     let s = stem(name)?;
+    let _lock = lock(root)?;
+    settle(root)?;
     let to = claimed(root, &s);
     if to.exists() {
+        if adopt {
+            return Ok((s, to));
+        }
+        if waiting(root, &s).exists() {
+            return Err(format!("a different handoff named {} is taken; finish or release that one first, or rename this one", s));
+        }
         return Err(format!("{} is already taken (in progress); `saipen handoff release {}` gives it back", s, s));
     }
     match move_new(&waiting(root, &s), &to) {
         Ok(()) => Ok((s, to)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(format!("no handoff {} waits in {}/", s, INGEST)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(match root.join(ARCHIVE).join(format!("{}.md", s)).is_file() {
+            true => format!("no handoff {} waits in {}/; it is archived in {}/", s, INGEST, ARCHIVE),
+            false => format!("no handoff {} waits in {}/", s, INGEST),
+        }),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(format!("{} was just taken by another agent", s)),
         Err(e) => Err(e.to_string()),
     }
@@ -185,26 +310,59 @@ pub fn take(root: &Path, name: &str) -> Result<(String, PathBuf), String> {
 /// Give a taken handoff back to the waiting list.
 pub fn release(root: &Path, name: &str) -> Result<String, String> {
     let s = stem(name)?;
-    match move_new(&claimed(root, &s), &waiting(root, &s)) {
+    let _lock = lock(root)?;
+    let (w, c) = (waiting(root, &s), claimed(root, &s));
+    // Both names, same bytes: a release (or claim) interrupted; this one asks
+    // for the release, so the claim goes.
+    if w.is_file() && c.is_file() && same(&w, &c) {
+        remove(&c).map_err(|e| format!("{}: {}", c.display(), e))?;
+        return Ok(s);
+    }
+    settle(root)?;
+    match move_new(&c, &w) {
         Ok(()) => Ok(s),
+        // Already waiting (a release run again): nothing left to do.
+        Err(e) if e.kind() == io::ErrorKind::NotFound && w.is_file() => Ok(s),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err(format!("{} is not taken", s)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            Err(format!("a different handoff named {} waits; both stay as they are, rename one of them", s))
+        }
         Err(e) => Err(e.to_string()),
     }
 }
 
-/// Handled: the original text, unchanged, then `## Result`, into
+/// How `done` ended.
+pub enum Done {
+    Archived(PathBuf),
+    /// Archived before (an earlier or concurrent `done`); this result was not added.
+    Already(PathBuf),
+}
+
+/// Handled: the original bytes, untouched, then `## Result`, into
 /// `audit/archive/`; the handoff leaves `audit/ingest/` only after that.
-pub fn done(root: &Path, name: &str, result: &str) -> Result<PathBuf, String> {
+pub fn done(root: &Path, name: &str, result: &str) -> Result<Done, String> {
     let s = stem(name)?;
     if result.trim().is_empty() {
         return Err("give the result: --result \"what was done, or why not\"".into());
     }
-    let src = [claimed(root, &s), waiting(root, &s)].into_iter().find(|p| p.is_file()).ok_or_else(|| format!("no handoff {} in {}/", s, INGEST))?;
-    let original = fs::read_to_string(&src).map_err(|e| format!("{}: {}", src.display(), e))?;
-    let text = format!("{}\n\n---\n\n## Result ({})\n\n{}\n", original.trim_end(), store::now_utc(), result.trim());
-    let dest = put_new(&root.join(ARCHIVE), &s, &text, &[])?;
-    store::patient(|| fs::remove_file(&src)).map_err(|e| format!("archived as {}, but {} stays: {}", dest.display(), src.display(), e))?;
-    Ok(dest)
+    let _lock = lock(root)?;
+    let src = [claimed(root, &s), waiting(root, &s)].into_iter().find(|p| p.is_file());
+    if let Some(p) = src.as_ref().and_then(|p| archived(root, &s, p)) {
+        settle(root)?;
+        return Ok(Done::Already(p));
+    }
+    settle(root)?;
+    let Some(src) = src else {
+        let a = root.join(ARCHIVE).join(format!("{}.md", s));
+        return match a.is_file() {
+            true => Ok(Done::Already(a)),
+            false => Err(format!("no handoff {} in {}/", s, INGEST)),
+        };
+    };
+    let original = fs::read(&src).map_err(|e| format!("{}: {}", src.display(), e))?;
+    let dest = put_new(&root.join(ARCHIVE), &s, &with_result(&original, result), &[])?;
+    remove(&src).map_err(|e| format!("archived as {}, but {} stays: {}", dest.display(), src.display(), e))?;
+    Ok(Done::Archived(dest))
 }
 
 /// The brief's section: names only, and how to handle them.
@@ -261,5 +419,36 @@ mod tests {
         assert_eq!(slug("# SAIHANDOFF XXIV — ZAICODE integration!"), "saihandoff-xxiv-zaicode-integration");
         assert_eq!(slug("Передача"), "handoff");
         assert_eq!(title("\n\n# SAIHANDOFF XXIV\nbody"), "SAIHANDOFF XXIV");
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("saipen-inbox-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn without_hard_links_moves_still_never_overwrite() {
+        let d = tmp("nolink");
+        fs::write(d.join("a.md"), "a").unwrap();
+        fs::write(d.join("b.md"), "b").unwrap();
+        let e = move_new_with(&d.join("a.md"), &d.join("b.md"), false).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(d.join("b.md")).unwrap(), "b");
+        move_new_with(&d.join("a.md"), &d.join("c.md"), false).unwrap();
+        assert!(!d.join("a.md").exists() && fs::read_to_string(d.join("c.md")).unwrap() == "a");
+        assert_eq!(move_new_with(&d.join("a.md"), &d.join("x.md"), false).unwrap_err().kind(), io::ErrorKind::NotFound);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_new_handoff_never_takes_the_name_of_a_taken_one() {
+        let d = tmp("names");
+        fs::write(d.join("x.taken.md"), "in progress").unwrap();
+        let p = put_new(&d, "x", b"new", &[&d]).unwrap();
+        assert_eq!(p.file_name().unwrap(), "x-2.md");
+        assert_eq!(fs::read_to_string(d.join("x.taken.md")).unwrap(), "in progress");
+        let _ = fs::remove_dir_all(&d);
     }
 }

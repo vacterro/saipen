@@ -93,5 +93,13 @@ by `release/runtime-lock.json` (5ad7c931e, the same commit).
 7. SAITULS generation-aware readiness.
 8. Retire the global 8.x hooks, skill homes and machine runtime when no
    project needs them.
+9. Last, when 0.x has proven itself in daily use and nothing reads 8.x any
+   more (owner decision, 2026-12-15): per project, bring the useful knowledge
+   over (`saipen import-legacy`), then delete the 8.x `.saipen/` with its
+   evidence folders and other 8.x output instead of archiving it (the projects
+   themselves are intact; the 8.x source history stays in the archives listed
+   above), and rename `.saipen0/` to `.saipen/`. That rename needs a release
+   that reads `.saipen/` as its store, and it is safe only once no 8.x runtime,
+   guard or consumer can find that folder and misread it.
 
 Each step has its own handoff in `docs/handoffs/`.

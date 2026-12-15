@@ -1046,11 +1046,149 @@ fn a_handoff_waits_across_sessions_and_leaves_only_with_its_result() {
     assert_eq!(code(&to.run(&["handoff", "done", &stem])), 2, "a result is required");
     to.ok(&["handoff", "done", &stem, "--result", "lexer and parser ported; fixtures 1-30 green"]);
     let archived = to.read(&format!("audit/archive/{}.md", stem));
-    assert!(archived.starts_with(text.trim_end()) && archived.contains("## Result (") && archived.ends_with("fixtures 1-30 green\n"), "{}", archived);
+    assert!(archived.starts_with(text) && archived.contains("## Result (") && archived.ends_with("fixtures 1-30 green\n"), "{}", archived);
     assert_eq!(inbox_names(&to, "audit/ingest"), vec![format!("{}.md", other)]);
     // given back, and nothing outside the inbox can be named
     to.ok(&["handoff", "take", &other]);
     to.ok(&["handoff", "release", &other]);
     assert_eq!(inbox_names(&to, "audit/ingest"), vec![format!("{}.md", other)]);
     assert_ne!(code(&to.run(&["handoff", "take", "../x"])), 0);
+}
+
+fn ingest(p: &Proj) -> Vec<String> {
+    inbox_names(p, "audit/ingest")
+}
+
+#[test]
+fn an_interrupted_inbox_move_is_finished_never_duplicated() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    let i = p.root.join("audit/ingest");
+
+    // claim interrupted between link and unlink: both names, one file
+    p.write("audit/ingest/task.md", "# task\nport it\n");
+    fs::hard_link(i.join("task.md"), i.join("task.taken.md")).unwrap();
+    assert!(p.ok(&["handoff"]).contains("taken    audit/ingest/task.taken.md") && !p.ok(&["handoff"]).contains("waiting"));
+    p.ok(&["handoff", "done", "task", "--result", "ported"]);
+    assert!(ingest(&p).is_empty(), "the leftover name must not come back as pending: {:?}", ingest(&p));
+    assert!(!p.ok(&[]).contains("Incoming handoffs"));
+
+    // done interrupted after the archive was written, before the source left
+    p.write("audit/ingest/t2.md", "second\n");
+    p.ok(&["handoff", "take", "t2"]);
+    p.write("audit/archive/t2.md", "second\n\n---\n\n## Result (2026-12-15T00:00:00Z)\n\nfirst try\n");
+    assert!(p.ok(&["handoff"]).contains("no handoffs"), "archived work is not pending again");
+    assert!(p.ok(&["json"]).contains("\"inbox\":{\"pending\":[],\"taken\":[]}"));
+    let o = p.ok(&["handoff", "done", "t2", "--result", "second try"]);
+    assert!(o.contains("already archived"), "{}", o);
+    assert!(ingest(&p).is_empty() && inbox_names(&p, "audit/archive") == ["t2.md", "task.md"]);
+    assert!(p.read("audit/archive/t2.md").ends_with("first try\n"));
+
+    // release interrupted (or retried) with both names: it completes
+    p.write("audit/ingest/t3.md", "third\n");
+    p.ok(&["handoff", "take", "t3"]);
+    fs::hard_link(i.join("t3.taken.md"), i.join("t3.md")).unwrap();
+    p.ok(&["handoff", "release", "t3"]);
+    assert_eq!(ingest(&p), ["t3.md"]);
+    p.ok(&["handoff", "take", "t3"]);
+    p.ok(&["handoff", "release", "t3"]);
+    p.ok(&["handoff", "release", "t3"]); // a retry of a finished release is answered, not an error
+    assert_eq!(ingest(&p), ["t3.md"]);
+
+    // different contents under one name: nothing is removed or overwritten
+    p.write("audit/ingest/t4.taken.md", "four, taken\n");
+    p.write("audit/ingest/t4.md", "four, a different one\n");
+    let l = p.ok(&["handoff"]);
+    assert!(l.contains("waiting  audit/ingest/t4.md") && l.contains("taken    audit/ingest/t4.taken.md"), "{}", l);
+    assert_ne!(code(&p.run(&["handoff", "release", "t4"])), 0);
+    assert_ne!(code(&p.run(&["handoff", "take", "t4"])), 0);
+    assert_eq!(p.read("audit/ingest/t4.md"), "four, a different one\n");
+    p.ok(&["handoff", "done", "t4", "--result", "the taken one"]);
+    assert!(p.read("audit/archive/t4.md").starts_with("four, taken\n"));
+    assert_eq!(p.read("audit/ingest/t4.md"), "four, a different one\n", "the other one still waits");
+    p.ok(&["handoff", "take", "t4"]);
+
+    // two agents complete one handoff at once: one archive, both told
+    p.write("audit/ingest/t5.md", "five\n");
+    p.ok(&["handoff", "take", "t5"]);
+    let a = p.cmd(&["handoff", "done", "t5", "--result", "by a"]).stdout(Stdio::piped()).spawn().unwrap();
+    let b = p.cmd(&["handoff", "done", "t5", "--result", "by b"]).stdout(Stdio::piped()).spawn().unwrap();
+    let (a, b) = (a.wait_with_output().unwrap(), b.wait_with_output().unwrap());
+    assert!(a.status.success() && b.status.success(), "{} {}", out(&a), out(&b));
+    assert_eq!((out(&a) + &out(&b)).matches("already archived").count(), 1, "{} {}", out(&a), out(&b));
+    assert_eq!(inbox_names(&p, "audit/archive").iter().filter(|n| n.starts_with("t5")).count(), 1);
+
+    // the original is kept byte for byte: trailing blanks, CRLF, no final newline
+    for (n, text) in [("t6", "keep  \r\nthese bytes\r\n\r\n  "), ("t7", "no newline at the end")] {
+        p.write(&format!("audit/ingest/{}.md", n), text);
+        p.ok(&["handoff", "done", n, "--result", "kept"]);
+        let a = fs::read(p.root.join(format!("audit/archive/{}.md", n))).unwrap();
+        assert!(a.starts_with(text.as_bytes()), "{:?}", String::from_utf8_lossy(&a));
+        p.ok(&["handoff", "done", n, "--result", "again"]); // archived: a retry changes nothing
+        assert_eq!(fs::read(p.root.join(format!("audit/archive/{}.md", n))).unwrap(), a);
+    }
+}
+
+#[test]
+fn bare_cc_recovers_a_handoff_whose_session_died() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.write("audit/ingest/h.md", "# H\nrename the module\nACCEPT: tests green\n");
+    // the claim happened, the goal was never written: a crash in between
+    p.ok(&["handoff", "take", "h"]);
+    let cc = p.hook_as("UserPromptSubmit", "s1", "cc");
+    assert!(cc.contains("taken by a session that stopped") && cc.contains("h") && cc.contains("--as-goal"), "{}", cc);
+    p.ok(&["handoff", "take", "h", "--as-goal"]);
+    let gid = goal_id(&p);
+    assert!(p.ok(&["goal"]).contains("ACCEPT: tests green"));
+    // the goal was written, the checkpoint not: cc still resumes this goal
+    fs::remove_file(p.root.join(".saipen0/state.md")).unwrap();
+    let cc = p.hook_as("UserPromptSubmit", "s2", "cc");
+    assert!(cc.contains(&gid) && cc.contains("resume"), "{}", cc);
+    // done goal, more authorized work waiting: cc points at it, invents nothing
+    p.ok(&["handoff", "done", "h", "--result", "renamed"]);
+    p.ok(&["goal", "done", "--evidence", "tests green in this run"]);
+    p.write("audit/ingest/next.md", "# next\nmore\n");
+    let cc = p.hook_as("UserPromptSubmit", "s3", "cc");
+    assert!(cc.contains("waiting: next"), "{}", cc);
+    p.ok(&["handoff", "done", "next", "--result", "nothing to do"]);
+    let cc = p.hook_as("UserPromptSubmit", "s4", "cc");
+    assert!(cc.contains("nothing waits") && cc.contains("Do not invent work"), "{}", cc);
+}
+
+#[test]
+fn inbox_bookkeeping_never_invalidates_evidence_or_fakes_progress() {
+    for git in [true, false] {
+        let p = Proj::new(git);
+        p.write("app.txt", "v1\n");
+        if git {
+            p.git(&["add", "app.txt"]);
+            p.git(&["commit", "-qm", "init"]);
+        }
+        p.ok(&["init"]);
+        p.write(".saipen0/checks", &format!("{}\n", PASS));
+        p.ok(&["goal", "set", "ship v1"]);
+        p.ok(&["checkpoint", "--next", "release"]);
+        p.ok(&["check"]);
+        assert!(p.hook("Stop").contains("block"));
+        // receiving, claiming, giving back and archiving handoffs
+        let me = p.root.display().to_string();
+        p.ok(&["handoff", "send", &me, "one"]);
+        p.ok(&["handoff", "send", &me, "two", "--title", "two"]);
+        let names = ingest(&p);
+        let s = names[0].trim_end_matches(".md").to_string();
+        p.ok(&["handoff", "take", &s]);
+        assert_eq!(p.hook("Stop"), "", "inbox moves are not progress (git: {})", git);
+        p.ok(&["handoff", "release", &s]);
+        p.ok(&["handoff", "take", &s]);
+        p.ok(&["handoff", "done", &s, "--result", "noted"]);
+        assert_eq!(p.hook("Stop"), "", "inbox moves are not progress (git: {})", git);
+        let msg = p.ok(&["goal", "done"]);
+        assert!(msg.contains("PASS"), "inbox bookkeeping left the evidence current (git: {}): {}", git, msg);
+        // a real source change still counts, inside audit/ too
+        p.ok(&["goal", "set", "ship v2"]);
+        p.ok(&["check"]);
+        p.write("audit/report.md", "a real file next to the inbox\n");
+        assert_eq!(code(&p.run(&["goal", "done"])), 3, "audit/ outside the inbox stays in the fingerprint (git: {})", git);
+    }
 }

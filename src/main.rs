@@ -400,7 +400,9 @@ fn handoff(cli: &Cli) -> Result<i32, Fail> {
                     return Ok(3);
                 }
             }
-            let (s, path) = inbox::take(&root, name()?)?;
+            // A handoff already taken is adopted here: no goal is open, so the
+            // session that took it is gone (crash, kill, closed window).
+            let (s, path) = inbox::take(&root, name()?, true)?;
             let text = match store::read_text(&path) {
                 Some(t) if !t.trim().is_empty() => t,
                 _ => {
@@ -422,7 +424,7 @@ fn handoff(cli: &Cli) -> Result<i32, Fail> {
             Ok(0)
         }
         "take" => {
-            let (s, path) = inbox::take(&root, name()?)?;
+            let (s, path) = inbox::take(&root, name()?, false)?;
             println!("handoff {} taken: read {} and fold it into the current work", s, path.display());
             Ok(0)
         }
@@ -433,8 +435,10 @@ fn handoff(cli: &Cli) -> Result<i32, Fail> {
         }
         "done" => {
             let result = cli.opt("--result").ok_or_else(|| Fail::Usage("handoff done needs --result \"what was done, or why not\"".into()))?;
-            let dest = inbox::done(&root, name()?, result)?;
-            println!("archived: {}", dest.display());
+            match inbox::done(&root, name()?, result)? {
+                inbox::Done::Archived(p) => println!("archived: {}", p.display()),
+                inbox::Done::Already(p) => println!("already archived (an earlier or concurrent done): {}; this result was not added", p.display()),
+            }
             Ok(0)
         }
         "send" => {

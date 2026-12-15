@@ -78,7 +78,8 @@ What the tree fingerprint sees: in a git work tree, everything git does not
 ignore (tracked changes, untracked files, nested repositories and initialized
 submodules up to four levels deep) plus the contents of tracked files flagged
 `assume-unchanged` or `skip-worktree`, which `git diff` would hide. It does not
-see ignored files, `.saipen0/` itself, uninitialized submodules, or changes
+see ignored files, `.saipen0/` itself, the handoff inbox (`audit/ingest/`,
+`audit/archive/`: bookkeeping, not code), uninitialized submodules, or changes
 git is configured to misreport (a faulty fsmonitor, a clean filter that drops
 content). Outside git it reads every file except well-known build and cache
 directories. A check proves what its command tested on that tree, nothing
@@ -142,8 +143,9 @@ operator, a script or another project's agent (`saipen handoff send <dir>
 (`saipen handoff take <name>`, or `--as-goal` to make it the goal), and when
 it is handled, `saipen handoff done <name> --result "..."` moves the original,
 with the result appended, to `audit/archive/`. Incoming work is not memory,
-and a new file never replaces the open goal on its own. The convention is
-plain files and works without SAIPEN: [docs/HANDOFF.md](docs/HANDOFF.md).
+and a new file never replaces the open goal on its own. Every handoff command
+is safe to run again after a crash. The convention is plain files and works
+without SAIPEN: [docs/HANDOFF.md](docs/HANDOFF.md).
 
 ## Coming from 8.x
 
