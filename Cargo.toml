@@ -1,0 +1,21 @@
+[package]
+name = "saipen"
+version = "0.0.1"
+edition = "2021"
+description = "Minimal harness for autonomous coding agents: project memory, goal, recoverable state, honest verification."
+license = "MIT"
+repository = "https://github.com/vacterro/saipen"
+rust-version = "1.75"
+
+[[bin]]
+name = "saipen"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

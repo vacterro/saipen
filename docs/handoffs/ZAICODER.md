@@ -1,0 +1,23 @@
+# ZAICODER - SAIHANDOFF - DIRECTOR READS saipen.v1
+
+EXECUTOR: ZAICODER maintainer. Repository: `V:\___VAC\__K\__CODE\_AI_STUFF_AGENTIC\_ZAICODER`.
+
+FACT
+- `crates/zaicoder-app/src/main.rs:317-340` subcommands `continue-decide ... [--saipen]`,
+  `continue-plan --project 'KEY|NAME|DISABLED|SAIPEN|STATE|MAIN'`,
+  `saipen-project --state FILE --board FILE --log FILE`; parsing at `:708-761`.
+
+PROBLEM
+Autonomous continuation decides from 8.x STATE/BOARD/LOG files. 0.0.1 keeps the same
+decision inputs in one versioned document.
+
+DO
+1. Add a source that runs `saipen json` (or reads it from a given file) and maps:
+   `goal.status == "open" && goal.auto` -> continuable; `goal.status == "blocked"` -> waiting
+   with `goal.blocked` as reason; `checkpoint.next` -> next action text.
+2. Keep the 8.x parser as a separate adapter until no 8.x project is managed.
+3. No SAIPEN: projects are plain projects; continuation falls back to session state.
+
+ACCEPT
+- Unit tests with fixture `saipen.v1` documents for open/blocked/done/absent.
+- Existing 8.x fixtures still decide the same.

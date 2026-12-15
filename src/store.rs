@@ -1,0 +1,356 @@
+//! Files on disk: project discovery, atomic writes, frontmatter documents,
+//! markdown sections and UTC time. Everything SAIPEN keeps is plain text that
+//! a human or a model can read and edit directly.
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Project store directory. Deliberately not `.saipen`: that name belongs to
+/// the archived 8.x generation and is never written by this one.
+pub const DIR: &str = ".saipen0";
+
+pub struct Store {
+    pub root: PathBuf,
+    pub dir: PathBuf,
+}
+
+impl Store {
+    pub fn at(root: &Path) -> Store {
+        Store { root: root.to_path_buf(), dir: root.join(DIR) }
+    }
+
+    /// Walk up from `start` to the nearest directory holding a store.
+    pub fn find(start: &Path) -> Option<Store> {
+        let mut cur = Some(start);
+        while let Some(p) = cur {
+            if p.join(DIR).is_dir() {
+                return Some(Store::at(p));
+            }
+            cur = p.parent();
+        }
+        None
+    }
+
+    pub fn path(&self, rel: &str) -> PathBuf {
+        self.dir.join(rel)
+    }
+
+    pub fn read(&self, rel: &str) -> Option<String> {
+        read_text(&self.path(rel))
+    }
+
+    pub fn write(&self, rel: &str, text: &str) -> io::Result<()> {
+        write_atomic(&self.path(rel), text)
+    }
+
+    pub fn append(&self, rel: &str, text: &str) -> io::Result<()> {
+        let p = self.path(rel);
+        if let Some(d) = p.parent() {
+            fs::create_dir_all(d)?;
+        }
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(p)?;
+        f.write_all(text.as_bytes())
+    }
+}
+
+/// Read a text file, normalising CRLF to LF and dropping a UTF-8 BOM.
+pub fn read_text(p: &Path) -> Option<String> {
+    let raw = fs::read(p).ok()?;
+    let s = String::from_utf8_lossy(&raw);
+    let s = s.strip_prefix('\u{feff}').unwrap_or(&s);
+    Some(s.replace("\r\n", "\n"))
+}
+
+/// Write through a temp file in the same directory and rename over the
+/// target, so a crash leaves either the old or the new file, never half of
+/// one. Windows can refuse the rename for a moment while another process
+/// (indexer, antivirus, editor) holds the target; retry briefly.
+pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = dir.join(format!(".{}.{}.tmp", name, std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    let mut last = None;
+    for attempt in 0..8 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(15 << attempt.min(4)));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(last.unwrap())
+}
+
+// ---------------------------------------------------------------- documents
+
+/// A markdown file with an optional flat `key: value` frontmatter block.
+#[derive(Default, Clone)]
+pub struct Doc {
+    pub meta: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl Doc {
+    pub fn parse(text: &str) -> Doc {
+        let mut doc = Doc::default();
+        let Some(rest) = text.strip_prefix("---\n") else {
+            doc.body = text.to_string();
+            return doc;
+        };
+        let mut consumed = 4;
+        let mut closed = false;
+        for line in rest.split_inclusive('\n') {
+            consumed += line.len();
+            let l = line.trim_end_matches('\n');
+            if l == "---" {
+                closed = true;
+                break;
+            }
+            if let Some((k, v)) = l.split_once(':') {
+                doc.meta.push((k.trim().to_string(), v.trim().to_string()));
+            }
+        }
+        if !closed {
+            return Doc { meta: Vec::new(), body: text.to_string() };
+        }
+        doc.body = text[consumed.min(text.len())..].trim_start_matches('\n').to_string();
+        doc
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        if !self.meta.is_empty() {
+            out.push_str("---\n");
+            for (k, v) in &self.meta {
+                out.push_str(k);
+                out.push_str(": ");
+                out.push_str(v);
+                out.push('\n');
+            }
+            out.push_str("---\n\n");
+        }
+        out.push_str(self.body.trim_end());
+        out.push('\n');
+        out
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.meta.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    pub fn set(&mut self, key: &str, value: &str) {
+        let v = one_line(value);
+        if let Some(slot) = self.meta.iter_mut().find(|(k, _)| k == key) {
+            slot.1 = v;
+        } else {
+            self.meta.push((key.to_string(), v));
+        }
+    }
+}
+
+pub fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// ----------------------------------------------------------------- sections
+
+/// Content under `## name` up to the next `## ` heading, trimmed.
+pub fn section(body: &str, name: &str) -> String {
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in body.lines() {
+        if let Some(h) = line.strip_prefix("## ") {
+            inside = h.trim().eq_ignore_ascii_case(name);
+            continue;
+        }
+        if inside {
+            out.push(line);
+        }
+    }
+    out.join("\n").trim().to_string()
+}
+
+/// Replace (or append) the content of `## name`, keeping other sections.
+pub fn set_section(body: &str, name: &str, content: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut inside = false;
+    let mut found = false;
+    for line in body.lines() {
+        if let Some(h) = line.strip_prefix("## ") {
+            if inside {
+                inside = false;
+            }
+            if h.trim().eq_ignore_ascii_case(name) {
+                inside = true;
+                found = true;
+                out.push(line.to_string());
+                if !content.trim().is_empty() {
+                    out.push(content.trim().to_string());
+                }
+                out.push(String::new());
+                continue;
+            }
+        }
+        if !inside {
+            out.push(line.to_string());
+        }
+    }
+    if !found {
+        if out.last().map(|l| !l.is_empty()).unwrap_or(false) {
+            out.push(String::new());
+        }
+        out.push(format!("## {}", name));
+        if !content.trim().is_empty() {
+            out.push(content.trim().to_string());
+        }
+        out.push(String::new());
+    }
+    // collapse runs of blank lines
+    let mut clean: Vec<String> = Vec::new();
+    for l in out {
+        if l.is_empty() && clean.last().map(|p: &String| p.is_empty()).unwrap_or(true) {
+            continue;
+        }
+        clean.push(l);
+    }
+    clean.join("\n").trim().to_string() + "\n"
+}
+
+/// Bullet lines (`- ...`) of a section.
+pub fn bullets(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.trim_start().strip_prefix("- ").map(|s| s.to_string()))
+        .collect()
+}
+
+// --------------------------------------------------------------------- time
+
+pub fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+pub fn now_utc() -> String {
+    fmt_utc(unix_now())
+}
+
+pub fn fmt_utc(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+/// Seconds since epoch for a timestamp written by `fmt_utc`.
+pub fn parse_utc(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[10] != b'T' {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, mo, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let (h, mi, se) = (n(11..13)?, n(14..16)?, n(17..19)?);
+    Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se)
+}
+
+pub fn age(ts: &str) -> String {
+    let Some(t) = parse_utc(ts) else { return "?".into() };
+    let s = (unix_now() - t).max(0);
+    match s {
+        0..=89 => format!("{}s ago", s),
+        90..=5399 => format!("{}m ago", s / 60),
+        5400..=172_799 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86_400),
+    }
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    (y, m, d)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+// ------------------------------------------------------------------ hashing
+
+/// FNV-1a 64. Change detection only, never a security boundary.
+#[derive(Clone, Copy)]
+pub struct Fnv(u64);
+
+impl Fnv {
+    pub fn new() -> Fnv {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+    pub fn update(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 ^= *b as u64;
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    pub fn hex(&self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_roundtrip() {
+        for secs in [0i64, 951_782_400, 1_766_000_000, 4_102_444_800] {
+            assert_eq!(parse_utc(&fmt_utc(secs)), Some(secs));
+        }
+        assert_eq!(fmt_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(fmt_utc(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn frontmatter_roundtrip() {
+        let mut d = Doc::parse("---\nstatus: open\nx: a: b\n---\n\n## Objective\nship it\n");
+        assert_eq!(d.get("status"), Some("open"));
+        assert_eq!(d.get("x"), Some("a: b"));
+        d.set("status", "done\nwith newline");
+        let again = Doc::parse(&d.render());
+        assert_eq!(again.get("status"), Some("done with newline"));
+        assert_eq!(section(&again.body, "objective"), "ship it");
+        assert_eq!(Doc::parse("no meta").body, "no meta");
+        assert_eq!(Doc::parse("---\nunclosed: yes\n").meta.len(), 0);
+    }
+
+    #[test]
+    fn sections_replace_and_append() {
+        let b = "## Next\nold\n\n## Done\n- a\n";
+        let b = set_section(b, "Next", "new");
+        assert_eq!(section(&b, "Next"), "new");
+        assert_eq!(bullets(&section(&b, "Done")), vec!["a"]);
+        let b = set_section(&b, "Notes", "- n1");
+        assert_eq!(section(&b, "Notes"), "- n1");
+        assert!(b.find("## Next").unwrap() < b.find("## Notes").unwrap());
+    }
+}

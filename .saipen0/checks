@@ -1,0 +1,2 @@
+# One verification command per line.
+cargo test

@@ -1,0 +1,410 @@
+//! SAIPEN 0.0.1: project memory, goal, recoverable state and honest
+//! verification for autonomous coding agents. The model does the thinking.
+
+mod brief;
+mod check;
+mod goal;
+mod hook;
+mod json;
+mod legacy;
+mod memory;
+mod shortcuts;
+mod store;
+
+use std::io::Read;
+use std::path::PathBuf;
+use store::Store;
+
+const USAGE: &str = "\
+saipen 0.0.1 - memory, goal, recovery and evidence for coding agents
+
+  saipen [brief]                      session brief (what a model should see first)
+  saipen init [--claude]              create .saipen0/ here (and Claude Code hooks)
+  saipen goal                         show the goal
+  saipen goal set <text> [--accept A]... [--constraint C]... [--manual]
+  saipen goal done [--evidence E] [--override WHY]
+  saipen goal block <why> | pause | resume
+  saipen checkpoint [--next N] [--done D]... [--note N]...
+  saipen remember <title> [--body B|-] [--kind K] [--tags a,b] [--hypothesis] [--id ID]
+  saipen recall <words> [-n 5] [--all] [--json]
+  saipen stale <id> [--note WHY]      mark a memory entry obsolete
+  saipen check [-- <command>]         run .saipen0/checks (or one command), record evidence
+  saipen import-legacy [--from DIR]   copy 8.x knowledge in as candidates (read-only)
+  saipen json                         machine-readable snapshot (schema saipen.v1)
+  saipen hook claude                  Claude Code hook adapter (stdin JSON)
+  saipen version
+
+exit: 0 ok, 1 error, 2 usage, 3 refused (e.g. done without evidence)";
+
+const VALUED: &[&str] = &[
+    "--accept", "--constraint", "--body", "--kind", "--tags", "--next", "--done", "--note", "--evidence",
+    "--override", "--from", "-n", "--id",
+];
+
+#[derive(Default)]
+struct Cli {
+    pos: Vec<String>,
+    opts: Vec<(String, String)>,
+    flags: Vec<String>,
+    rest: Vec<String>,
+}
+
+impl Cli {
+    fn parse(args: Vec<String>) -> Result<Cli, String> {
+        let mut c = Cli::default();
+        let mut it = args.into_iter();
+        while let Some(a) = it.next() {
+            if a == "--" {
+                c.rest = it.collect();
+                break;
+            } else if VALUED.contains(&a.as_str()) {
+                let v = it.next().ok_or_else(|| format!("{} needs a value", a))?;
+                c.opts.push((a, v));
+            } else if a.starts_with("--") {
+                c.flags.push(a);
+            } else {
+                c.pos.push(a);
+            }
+        }
+        Ok(c)
+    }
+    fn opt(&self, k: &str) -> Option<&str> {
+        self.opts.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
+    }
+    fn all(&self, k: &str) -> Vec<String> {
+        self.opts.iter().filter(|(n, _)| n == k).map(|(_, v)| v.clone()).collect()
+    }
+    fn flag(&self, k: &str) -> bool {
+        self.flags.iter().any(|f| f == k)
+    }
+    fn text(&self, from: usize) -> String {
+        self.pos.get(from..).map(|p| p.join(" ")).unwrap_or_default()
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match run(args) {
+        Ok(c) => c,
+        Err(Fail::Usage(m)) => {
+            eprintln!("saipen: {}\n\n{}", m, USAGE);
+            2
+        }
+        Err(Fail::Error(m)) => {
+            eprintln!("saipen: {}", m);
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+enum Fail {
+    Usage(String),
+    Error(String),
+}
+
+impl From<String> for Fail {
+    fn from(s: String) -> Fail {
+        Fail::Error(s)
+    }
+}
+impl From<&str> for Fail {
+    fn from(s: &str) -> Fail {
+        Fail::Error(s.to_string())
+    }
+}
+impl From<std::io::Error> for Fail {
+    fn from(e: std::io::Error) -> Fail {
+        Fail::Error(e.to_string())
+    }
+}
+
+fn cwd() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn need_store() -> Result<Store, Fail> {
+    Store::find(&cwd()).ok_or_else(|| Fail::Error(format!("no {} store here or above; run `saipen init` in the project root", store::DIR)))
+}
+
+fn run(args: Vec<String>) -> Result<i32, Fail> {
+    let cmd = args.first().cloned().unwrap_or_else(|| "brief".into());
+    let cli = Cli::parse(args.into_iter().skip(1).collect()).map_err(Fail::Usage)?;
+    match cmd.as_str() {
+        "brief" => {
+            print!("{}", brief::render(&need_store()?));
+            Ok(0)
+        }
+        "init" => init(&cli),
+        "goal" => goal_cmd(&cli),
+        "checkpoint" | "cp" => {
+            let st = need_store()?;
+            if cli.opt("--next").is_none() && cli.all("--done").is_empty() && cli.all("--note").is_empty() {
+                return Err(Fail::Usage("checkpoint needs --next, --done or --note".into()));
+            }
+            let s = goal::checkpoint(&st, goal::Checkpoint { next: cli.opt("--next"), done: cli.all("--done"), notes: cli.all("--note") })?;
+            println!("checkpoint saved {} | next: {}", s.get("updated").unwrap_or(""), store::one_line(&store::section(&s.body, "Next")));
+            Ok(0)
+        }
+        "remember" => {
+            let st = need_store()?;
+            let title = cli.text(0);
+            let body = match cli.opt("--body") {
+                Some("-") => {
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+                    s
+                }
+                Some(b) => b.to_string(),
+                None => String::new(),
+            };
+            let status = if cli.flag("--hypothesis") { Some("hypothesis") } else if cli.flag("--fact") { Some("fact") } else { None };
+            let (id, created) = memory::remember(
+                &st,
+                memory::Remember { title: &title, body: &body, kind: cli.opt("--kind"), status, tags: cli.opt("--tags"), id: cli.opt("--id") },
+            )?;
+            println!("{} memory `{}`", if created { "added" } else { "updated" }, id);
+            Ok(0)
+        }
+        "recall" => {
+            let st = need_store()?;
+            let q = cli.text(0);
+            if q.trim().is_empty() {
+                return Err(Fail::Usage("recall needs words".into()));
+            }
+            let n: usize = cli.opt("-n").and_then(|v| v.parse().ok()).unwrap_or(5);
+            let hits = memory::recall(&st, &q, cli.flag("--all"));
+            if cli.flag("--json") {
+                let items: Vec<String> = hits.iter().take(n).map(|(s, e)| entry_json(e, Some(*s), true)).collect();
+                println!("{{\"schema\":\"saipen.v1\",\"query\":{},\"results\":[{}]}}", json::esc(&q), items.join(","));
+                return Ok(0);
+            }
+            if hits.is_empty() {
+                println!("no memory matches '{}'", q);
+            }
+            for (score, e) in hits.iter().take(n) {
+                println!("== {} [{}, {}] `{}` ({})", e.title(), e.kind(), e.status(), e.id, score);
+                println!("{}\n", e.doc.body.trim());
+            }
+            Ok(0)
+        }
+        "stale" => {
+            let st = need_store()?;
+            let id = cli.pos.first().ok_or_else(|| Fail::Usage("stale needs an id".into()))?;
+            memory::set_status(&st, id, "stale", cli.opt("--note"))?;
+            println!("memory `{}` marked stale", id);
+            Ok(0)
+        }
+        "check" => {
+            let st = need_store()?;
+            let cmds = if !cli.rest.is_empty() {
+                vec![cli.rest.join(" ")]
+            } else {
+                let c = check::configured(&st);
+                if c.is_empty() {
+                    return Err(Fail::Usage("no commands in .saipen0/checks; give one: saipen check -- <command>".into()));
+                }
+                c
+            };
+            let runs = check::run(&st, &cmds)?;
+            println!("{}", check::tail(&st, 30));
+            let mut code = 0;
+            for r in &runs {
+                let moved = r.fingerprint.starts_with("moved:");
+                println!("{} {} ({} ms){}", if r.exit == 0 { "PASS" } else { "FAIL" }, r.cmd, r.ms, if moved { " [tree moved: stale]" } else { "" });
+                if r.exit != 0 {
+                    code = 1;
+                }
+            }
+            println!("full output: .saipen0/{}", check::LAST);
+            Ok(code)
+        }
+        "import-legacy" => {
+            let st = need_store()?;
+            let from = cli.opt("--from").map(PathBuf::from).unwrap_or_else(|| st.root.join(".saipen"));
+            let rep = legacy::import(&st, &from)?;
+            println!("imported {} candidate files into {} (skipped {})", rep.files.len(), rep.dest.display(), rep.skipped.len());
+            println!("next: read {}/INDEX.md and promote what is still true with `saipen remember`", rep.dest.display());
+            Ok(0)
+        }
+        "json" => {
+            match Store::find(&cwd()) {
+                None => println!("{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":false}}", json::esc(env!("CARGO_PKG_VERSION"))),
+                Some(st) => println!("{}", snapshot_json(&st)),
+            }
+            Ok(0)
+        }
+        "hook" => match cli.pos.first().map(|s| s.as_str()) {
+            Some("claude") => Ok(hook::claude()),
+            _ => Err(Fail::Usage("supported hosts: claude".into())),
+        },
+        "version" | "--version" | "-V" => {
+            println!("saipen {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
+        "help" | "--help" | "-h" => {
+            println!("{}", USAGE);
+            Ok(0)
+        }
+        other => Err(Fail::Usage(format!("unknown command '{}'", other))),
+    }
+}
+
+fn goal_cmd(cli: &Cli) -> Result<i32, Fail> {
+    let st = need_store()?;
+    match cli.pos.first().map(|s| s.as_str()).unwrap_or("show") {
+        "show" => {
+            match goal::load_goal(&st) {
+                None => println!("no goal set"),
+                Some(g) => print!("{}", g.render()),
+            }
+            Ok(0)
+        }
+        "set" => {
+            let text = cli.text(1);
+            let replaced = goal::set(&st, &text, &cli.all("--constraint"), &cli.all("--accept"), cli.flag("--manual"))?;
+            if let Some(r) = replaced {
+                println!("previous goal moved to history: {}", r);
+            }
+            println!("goal set ({})", if cli.flag("--manual") { "manual" } else { "autonomous" });
+            Ok(0)
+        }
+        "done" => match goal::done(&st, cli.opt("--evidence"), cli.opt("--override"))? {
+            goal::DoneVerdict::Accepted(e) => {
+                println!("goal done. evidence: {}", e);
+                Ok(0)
+            }
+            goal::DoneVerdict::Refused(p) => {
+                println!("REFUSED: the goal is not proven done");
+                for x in p {
+                    println!("- {}", x);
+                }
+                println!("fix and re-run `saipen check`, or close visibly with --override \"<reason>\"");
+                Ok(3)
+            }
+        },
+        "block" => {
+            let why = cli.text(1);
+            if why.trim().is_empty() {
+                return Err(Fail::Usage("goal block needs the reason (what external dependency, who can resolve it)".into()));
+            }
+            goal::set_flag(&st, Some("blocked"), None, Some(&why))?;
+            println!("goal blocked: {}", store::one_line(&why));
+            Ok(0)
+        }
+        "pause" => {
+            goal::set_flag(&st, None, Some("off"), None)?;
+            println!("goal paused: autonomous continuation off until `saipen goal resume`");
+            Ok(0)
+        }
+        "resume" => {
+            goal::set_flag(&st, Some("open"), Some("on"), None)?;
+            println!("goal open, autonomous continuation on");
+            Ok(0)
+        }
+        other => Err(Fail::Usage(format!("unknown goal action '{}'", other))),
+    }
+}
+
+const GITIGNORE: &str = "# machine-local SAIPEN files\n.stop-guard\nlast-check.log\nimport/\n.*.tmp\n";
+const CHECKS_TEMPLATE: &str = "# One verification command per line, run from the project root by `saipen check`.\n\
+# `saipen goal done` requires each to pass on the current tree. Examples:\n\
+# cargo test\n# python -m pytest -q\n# npm test\n";
+
+fn init(cli: &Cli) -> Result<i32, Fail> {
+    let root = cwd();
+    let st = Store::at(&root);
+    let fresh = !st.dir.is_dir();
+    if fresh {
+        st.write(".gitignore", GITIGNORE)?;
+        st.write(check::CHECKS, CHECKS_TEMPLATE)?;
+        std::fs::create_dir_all(st.path("memory")).map_err(|e| e.to_string())?;
+        println!("created {}", st.dir.display());
+    } else {
+        println!("{} already exists; nothing overwritten", st.dir.display());
+    }
+    if root.join(".saipen").is_dir() {
+        println!("legacy .saipen/ found: untouched. To bring its knowledge over: saipen import-legacy");
+    }
+    if cli.flag("--claude") {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let cmd = format!("\\\"{}\\\" hook claude", exe.display().to_string().replace('\\', "/"));
+        let snippet = format!(
+            "{{\n  \"hooks\": {{\n    \"SessionStart\": [{{\"hooks\": [{{\"type\": \"command\", \"command\": \"{c}\"}}]}}],\n    \"Stop\": [{{\"hooks\": [{{\"type\": \"command\", \"command\": \"{c}\"}}]}}],\n    \"UserPromptSubmit\": [{{\"hooks\": [{{\"type\": \"command\", \"command\": \"{c}\"}}]}}]\n  }}\n}}\n",
+            c = cmd
+        );
+        let target = root.join(".claude").join("settings.local.json");
+        if target.exists() {
+            println!("{} exists; merge these hooks into it:\n{}", target.display(), snippet);
+        } else {
+            store::write_atomic(&target, &snippet).map_err(|e| e.to_string())?;
+            println!("wrote Claude Code hooks to {}", target.display());
+        }
+    }
+    Ok(0)
+}
+
+fn entry_json(e: &memory::Entry, score: Option<u32>, body: bool) -> String {
+    let tags: Vec<String> = e.tags().iter().map(|t| json::esc(t)).collect();
+    let mut s = format!(
+        "{{\"id\":{},\"title\":{},\"kind\":{},\"status\":{},\"tags\":[{}],\"updated\":{}",
+        json::esc(&e.id),
+        json::esc(e.title()),
+        json::esc(e.kind()),
+        json::esc(e.status()),
+        tags.join(","),
+        json::esc(e.updated())
+    );
+    if let Some(sc) = score {
+        s.push_str(&format!(",\"score\":{}", sc));
+    }
+    if body {
+        s.push_str(&format!(",\"body\":{}", json::esc(e.doc.body.trim())));
+    }
+    s.push('}');
+    s
+}
+
+fn snapshot_json(st: &Store) -> String {
+    let goal = match goal::load_goal(st) {
+        None => "null".to_string(),
+        Some(g) => format!(
+            "{{\"status\":{},\"auto\":{},\"created\":{},\"objective\":{},\"blocked\":{},\"evidence\":{}}}",
+            json::esc(g.get("status").unwrap_or("")),
+            g.get("auto") != Some("off"),
+            json::esc(g.get("created").unwrap_or("")),
+            json::esc(&goal::objective(&g)),
+            g.get("blocked").map(json::esc).unwrap_or_else(|| "null".into()),
+            g.get("evidence").map(json::esc).unwrap_or_else(|| "null".into()),
+        ),
+    };
+    let s = goal::load_state(st);
+    let list = |name: &str| store::bullets(&store::section(&s.body, name)).iter().map(|b| json::esc(b)).collect::<Vec<_>>().join(",");
+    let state = format!(
+        "{{\"updated\":{},\"head\":{},\"next\":{},\"done\":[{}],\"notes\":[{}]}}",
+        json::esc(s.get("updated").unwrap_or("")),
+        json::esc(s.get("head").unwrap_or("")),
+        json::esc(&store::section(&s.body, "Next")),
+        list("Done"),
+        list("Notes")
+    );
+    let mem: Vec<String> = memory::load_all(st).iter().map(|e| entry_json(e, None, false)).collect();
+    let runs = check::runs(st);
+    let checks: Vec<String> = runs
+        .iter()
+        .rev()
+        .take(20)
+        .map(|r| format!("{{\"ts\":{},\"cmd\":{},\"exit\":{},\"ms\":{},\"fingerprint\":{}}}", json::esc(&r.ts), json::esc(&r.cmd), r.exit, r.ms, json::esc(&r.fingerprint)))
+        .collect();
+    let configured: Vec<String> = check::configured(st).iter().map(|c| json::esc(c)).collect();
+    format!(
+        "{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":true,\"root\":{},\"goal\":{},\"checkpoint\":{},\"memory\":[{}],\"checks_configured\":[{}],\"checks_recent\":[{}]}}",
+        json::esc(env!("CARGO_PKG_VERSION")),
+        json::esc(&st.root.display().to_string()),
+        goal,
+        state,
+        mem.join(","),
+        configured.join(","),
+        checks.join(",")
+    )
+}
