@@ -104,4 +104,8 @@ come back only with a demonstrated failure that something simpler cannot fix.
 cargo test        # unit + end-to-end tests, a few seconds
 ```
 
+What it costs (startup, hooks, brief size, concurrency) and what it buys
+(recovery after an interruption, measured against no notes and plain notes):
+[docs/BENCHMARK.md](docs/BENCHMARK.md); harness in `bench/`.
+
 MIT licensed.
