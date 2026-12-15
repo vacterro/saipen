@@ -968,8 +968,13 @@ fn an_old_session_is_never_handed_the_replacement_goal() {
     p.write("work.txt", "step 5\n");
     assert!(p.hook_as("Stop", "D", "").contains(&format!("goal {} is still open", d)));
     assert!(!p.hook_as("Stop", "B", "").contains(&d));
-    // set from a plain terminal (no session): any session may carry it, as before
+    // set from a plain terminal (no session): any session may carry it, as before,
+    // and the one carried on keeps it when another session joins later
     p.ok(&["goal", "set", "goal E: from the user's terminal"]);
+    p.write("work.txt", "e1\n");
+    assert!(p.hook_as("Stop", "B", "").contains("is still open"));
+    p.hook_as("SessionStart", "F", "");
+    p.write("work.txt", "e2\n");
     p.write("work.txt", "step 6\n");
     assert!(p.hook_as("Stop", "B", "").contains("is still open"));
 }

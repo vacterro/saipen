@@ -29,8 +29,8 @@ pub const GUARD: &str = ".stop-guard";
 const TALK_LIMIT: u32 = 2;
 /// Substantive states remembered to recognise a tree flapping back and forth.
 const SEEN: usize = 16;
-/// Host sessions remembered per goal.
-const SESSIONS: usize = 16;
+/// Host sessions remembered per goal (UUIDs: about 2.4 KB at the cap).
+const SESSIONS: usize = 64;
 
 pub fn claude() -> i32 {
     let mut input = String::new();
@@ -298,6 +298,12 @@ pub fn stop_decision(st: &Store, session: &str) -> Stop {
     guard.work = work;
     guard.talk = talk;
     guard.nudges += 1;
+    // First contact with a goal no session knew (set from a terminal): the
+    // session carried on here knows it from now on, so a session that joins
+    // later does not make this one look replaced.
+    if !session.is_empty() && guard.sessions.is_empty() {
+        guard.sessions.push(session.to_string());
+    }
     guard.save(st);
     let gid = goal::id(&g);
     let how = brief::with_exe(&goal::bind(
