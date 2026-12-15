@@ -13,6 +13,12 @@ struct Proj {
     root: PathBuf,
 }
 
+impl Drop for Proj {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 impl Proj {
     /// A fresh project dir. `git` = make it its own repository; otherwise
     /// git discovery is fenced off so the outer checkout cannot leak in.

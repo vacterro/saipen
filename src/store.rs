@@ -57,7 +57,7 @@ impl Store {
 
 /// Read a text file, normalising CRLF to LF and dropping a UTF-8 BOM.
 pub fn read_text(p: &Path) -> Option<String> {
-    let raw = fs::read(p).ok()?;
+    let raw = patient(|| fs::read(p)).ok()?;
     let s = String::from_utf8_lossy(&raw);
     let s = s.strip_prefix('\u{feff}').unwrap_or(&s);
     Some(s.replace("\r\n", "\n"))
@@ -77,18 +77,38 @@ pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
     }
-    let mut last = None;
-    for attempt in 0..8 {
-        match fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(15 << attempt.min(4)));
+    patient(|| fs::rename(&tmp, path)).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e
+    })
+}
+
+/// Windows reports a file briefly held by another process (indexer,
+/// antivirus, editor, a reader without delete sharing) as access denied or
+/// a sharing violation. That is contention, not absence: look again, many
+/// short times (5 ms doubling to 50 ms, 40 looks, about 1.8 s), and give up
+/// only then. A missing file is answered at once.
+fn patient<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut wait = 5u64;
+    let mut looks = 0;
+    loop {
+        match op() {
+            Err(e) if looks < 40 && contended(&e) => {
+                looks += 1;
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                wait = (wait * 2).min(50);
             }
+            other => return other,
         }
     }
-    let _ = fs::remove_file(&tmp);
-    Err(last.unwrap())
+}
+
+fn contended(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    // ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32) | Some(33))
 }
 
 // ---------------------------------------------------------------- documents
@@ -352,5 +372,29 @@ mod tests {
         let b = set_section(&b, "Notes", "- n1");
         assert_eq!(section(&b, "Notes"), "- n1");
         assert!(b.find("## Next").unwrap() < b.find("## Notes").unwrap());
+    }
+
+    /// A holder without delete sharing refuses the rename for a moment;
+    /// the write must wait it out instead of failing (or, for a reader,
+    /// reporting the file absent).
+    #[cfg(windows)]
+    #[test]
+    fn write_and_read_wait_out_a_briefly_held_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("saipen-hold-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("goal.md");
+        fs::write(&target, "old").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&target).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(held);
+        });
+        assert!(read_text(&target).is_some(), "a held file is not an absent file");
+        write_atomic(&target, "new").unwrap();
+        release.join().unwrap();
+        assert_eq!(read_text(&target).as_deref(), Some("new"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
