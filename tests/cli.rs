@@ -1092,16 +1092,29 @@ fn an_interrupted_inbox_move_is_finished_never_duplicated() {
     assert_eq!(ingest(&p), ["pre.md"]);
     fs::remove_file(i.join("pre.md")).unwrap();
 
-    // done interrupted after the archive was written, before the source left
+    // done interrupted after its result was written, before the taken file
+    // left; the result quotes the result marker itself
+    let first = "second\n\n---\n\n## Result (2026-12-15T00:00:00Z)\n\nfirst try, quoting \n---\n\n## Result (x)\n";
     p.write("audit/ingest/t2.md", "second\n");
     p.ok(&["handoff", "take", "t2"]);
-    p.write("audit/archive/t2.md", "second\n\n---\n\n## Result (2026-12-15T00:00:00Z)\n\nfirst try\n");
-    assert!(p.ok(&["handoff"]).contains("no handoffs"), "archived work is not pending again");
+    p.write("audit/archive/.t2.closing", first);
+    assert!(p.ok(&["handoff"]).contains("no handoffs"), "handled work is not pending again");
     assert!(p.ok(&["json"]).contains("\"inbox\":{\"pending\":[],\"taken\":[]}"));
     let o = p.ok(&["handoff", "done", "t2", "--result", "second try"]);
     assert!(o.contains("already archived"), "{}", o);
-    assert!(ingest(&p).is_empty() && inbox_names(&p, "audit/archive").iter().filter(|n| n.starts_with("t2")).count() == 1);
-    assert!(p.read("audit/archive/t2.md").ends_with("first try\n"));
+    assert!(ingest(&p).is_empty(), "{:?}", ingest(&p));
+    assert_eq!(inbox_names(&p, "audit/archive").iter().filter(|n| n.contains("t2")).collect::<Vec<_>>(), ["t2.md"]);
+    assert_eq!(p.read("audit/archive/t2.md"), first);
+    // the move into the archive linked, never returned: one archive entry
+    p.write("audit/archive/.t8.closing", "eight\n\n---\n\n## Result (t)\n\nr\n");
+    fs::hard_link(p.root.join("audit/archive/.t8.closing"), p.root.join("audit/archive/t8.md")).unwrap();
+    p.write("audit/ingest/.saipen-t9.4242.tmp", "a temp file of a dead send");
+    p.write("audit/ingest/.someone-elses.tmp", "not ours");
+    let _ = p.run(&["handoff", "release", "nothing-here"]); // any inbox command settles first
+    assert!(!p.root.join("audit/archive/.t2.closing").exists() && !p.root.join("audit/archive/.t8.closing").exists());
+    assert_eq!(inbox_names(&p, "audit/archive").iter().filter(|n| n.contains("t8")).collect::<Vec<_>>(), ["t8.md"]);
+    assert!(!p.root.join("audit/ingest/.saipen-t9.4242.tmp").exists());
+    assert_eq!(p.read("audit/ingest/.someone-elses.tmp"), "not ours");
 
     // release interrupted (or retried) with both names: it completes
     p.write("audit/ingest/t3.md", "third\n");
@@ -1228,4 +1241,91 @@ fn the_inbox_is_outside_the_fingerprint_in_any_letter_case() {
     p.write("AUDIT/ARCHIVE/y.md", "archived\n");
     let msg = p.ok(&["goal", "done"]);
     assert!(msg.contains("PASS"), "{}", msg);
+}
+
+#[test]
+fn a_new_delivery_is_never_taken_for_an_archived_one() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "work through the inbox"]);
+    let text = "# task\nport it\n";
+    p.write("audit/ingest/task.md", text);
+    p.ok(&["handoff", "take", "task"]);
+    p.ok(&["handoff", "done", "task", "--result", "ported"]);
+    // the same name and the same text delivered again by hand: new work
+    p.write("audit/ingest/task.md", text);
+    assert!(p.ok(&["handoff"]).contains("waiting  audit/ingest/task.md"));
+    p.write("audit/ingest/other.md", "other\n");
+    p.ok(&["handoff", "take", "other"]); // every command settles: the new one stays
+    assert_eq!(p.read("audit/ingest/task.md"), text);
+    assert!(p.ok(&[]).contains("task"), "the brief names it");
+    // a retried done from the old session does not put its result on it
+    let o = p.run(&["handoff", "done", "task", "--result", "ported (retry)"]);
+    assert_ne!(code(&o), 0, "{}", out(&o));
+    assert_eq!(p.read("audit/ingest/task.md"), text);
+    // taken and handled, it is archived under the next name
+    p.ok(&["handoff", "take", "task"]);
+    p.ok(&["handoff", "done", "task", "--result", "ported again"]);
+    assert!(p.read("audit/archive/task.md").ends_with("ported\n") && p.read("audit/archive/task-2.md").ends_with("ported again\n"));
+    assert_eq!(ingest(&p), ["other.taken.md"]);
+}
+
+/// A user prompt as the host sends it, in session `s`.
+fn say(p: &Proj, s: &str, prompt: &str) -> String {
+    p.hook_as("UserPromptSubmit", s, prompt)
+}
+
+#[test]
+fn an_ordinary_instruction_survives_a_session_that_died_at_once() {
+    let p = Proj::new(true);
+    p.ok(&["init"]);
+    // an ordinary task, no `cc`; the session dies before the model writes anything
+    let task = "Add a --json flag to the report command.\nKeep the text output byte for byte.\nACCEPT: tests green";
+    assert_eq!(say(&p, "s1", task), "", "an ordinary prompt gets no injected text");
+    assert!(p.ok(&["goal"]).contains("no goal set"), "no goal is invented from it");
+    let cc = say(&p, "s2", "cc");
+    assert!(cc.contains("no open goal") && cc.contains("Keep the text output byte for byte.") && cc.contains("goal set -"), "{}", cc);
+    // the model records it as the goal; an added constraint arrives, the session dies again
+    p.ok(&["goal", "set", task]);
+    let gid = goal_id(&p);
+    say(&p, "s2", "Also: never print ANSI colours when the output is not a terminal.");
+    say(&p, "s2", "how long will this take?");
+    let cc = say(&p, "s3", "cc");
+    assert!(cc.contains(&gid) && cc.contains("resume"), "{}", cc);
+    assert!(cc.contains("never print ANSI colours") && cc.contains("binds this goal"), "the added constraint is not lost: {}", cc);
+    assert_eq!(goal_id(&p), gid, "a question or a constraint never replaces the goal");
+    // closed: later cc shows only what came after, and invents nothing
+    p.ok(&["goal", "done", "--evidence", "tests green"]);
+    let cc = say(&p, "s4", "cc");
+    assert!(cc.contains("Do not invent work") && !cc.contains("ANSI"), "{}", cc);
+    say(&p, "s4", "thanks, now port the exporter to Rust too");
+    let cc = say(&p, "s5", "cc");
+    assert!(cc.contains("port the exporter to Rust") && !cc.contains("ANSI") && !cc.contains("--json flag"), "{}", cc);
+    // machine-local, never committed; keys are masked before they are written
+    say(&p, "s5", "the token is ghp_abcdefghij0123456789xyzXYZ, use it");
+    let log = p.read(".saipen0/said.jsonl");
+    assert!(!log.contains("ghp_abc") && log.contains("[key removed], use it"), "{}", log);
+    assert!(p.read(".saipen0/.gitignore").lines().any(|l| l == "said.jsonl"));
+    p.git(&["add", "-A"]);
+    let staged = Command::new("git").arg("-C").arg(&p.root).args(["diff", "--cached", "--name-only"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&staged.stdout).contains("said.jsonl"));
+    // a store made before this file existed gets the ignore line on first use
+    p.write(".saipen0/.gitignore", "# machine-local SAIPEN files\n.lock");
+    say(&p, "s5", "one more");
+    assert_eq!(p.read(".saipen0/.gitignore"), "# machine-local SAIPEN files\n.lock\nsaid.jsonl\n");
+}
+
+#[test]
+fn what_the_operator_said_stays_bounded() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    let big = "x".repeat(40 * 1024);
+    for i in 0..10 {
+        say(&p, "s", &format!("message {}: {}", i, big));
+    }
+    let size = fs::metadata(p.root.join(".saipen0/said.jsonl")).unwrap().len();
+    assert!(size <= 256 * 1024, "{}", size);
+    let cc = say(&p, "s", "cc");
+    assert!(cc.contains("message 9:") && !cc.contains("message 0:") && cc.contains("earlier message(s) not shown"), "{}", cc.len());
+    assert!(cc.len() < 48 * 1024, "{}", cc.len());
 }

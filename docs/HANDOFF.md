@@ -69,22 +69,29 @@ Agents see the inbox where they already look, at no cost per tool call:
 
 A move is "link under the new name, then remove the old one" (a rename where
 the file system has no hard links), so a crash can leave a handoff under two
-names but never under none. SAIPEN's handoff commands hold
-`audit/ingest/.lock` and first finish what a crash left half done, so each of
-them is safe to run again:
+names but never under none. `done` works on the taken file (a waiting one is
+claimed first), writes the archive text to `audit/archive/.x.closing`,
+removes `x.taken.md`, then gives the closing file its archive name. SAIPEN's
+handoff commands hold `audit/ingest/.lock` and first finish what a crash left
+half done, so each of them is safe to run again:
 
 | left by a crash | settled as |
 |---|---|
 | `x.md` and `x.taken.md`, same bytes | a claim or release that never returned, so nobody holds it: waiting (`x.taken.md` goes); `take x` run again succeeds |
-| `x.md` or `x.taken.md` whose exact text is already archived with a result | handled (the leftover goes); `done x` run again says "already archived" |
+| `audit/archive/.x.closing` (with or without `x.taken.md`) | the `done` that wrote it finishes: the taken file whose bytes open the closing text goes, the closing file takes its archive name; `done x` run again says "already archived" |
+| `.x.closing` and an archive file with the same bytes | a move into the archive that never returned: the closing file goes |
+| `.saipen-*.tmp` | a write that never finished: removed (other temp files are left alone) |
 | a claim without the goal `take --as-goal` was about to write | `cc` lists it as taken by a stopped session; `take x --as-goal` adopts it |
 
 Until a command settles them, the brief, `cc` and `saipen json` already show
-these states as they will be settled. Two files with different contents are
-never removed: `x.md` and `x.taken.md` that differ both stay, and the taken
-one is finished first. A handoff that merely starts like an archived one is
-not mistaken for it: the archive must hold its full text and exactly one
-result after it. `x.taken` is read as the taken file of `x`. Two agents running `done` at once archive the handoff
+these states as they will be settled. A waiting file is never removed, and
+neither is a file whose contents differ: `x.md` and `x.taken.md` that differ
+both stay, and the taken one is finished first. The archive is never used to
+decide that a file in the inbox was handled: a new `x.md` that repeats an
+archived handoff name for name and byte for byte waits like any other
+delivery, and `done x` refuses it until it is taken (a `done` retried by an
+old session cannot put its result on new work). `x.taken` is read as the
+taken file of `x`. Two agents running `done` at once archive the handoff
 once; the second is told its result was not added.
 
 The inbox folders are outside the check fingerprint: delivering, claiming or

@@ -9,17 +9,27 @@
 //! Every move links the file under its new name first, which fails when that
 //! name exists, and only then removes the old one (a file system without hard
 //! links renames after the same check): nothing is overwritten, and a crash in
-//! between leaves the handoff under both names rather than lost. SAIPEN's own
-//! moves hold `audit/ingest/.lock`, and each of them first finishes what a
-//! crash left half done (`settle`), so every command is safe to retry:
+//! between leaves the handoff under both names rather than lost.
 //!
-//! - both names with the same bytes: a claim or a release that never
-//!   returned, so nobody holds it: it waits (the taken name goes);
-//! - a handoff whose exact text already sits in the archive with a result:
-//!   an interrupted `done`, the leftover leaves the inbox.
+//! `done` never judges from the archive whether a file in the inbox was
+//! handled: a new delivery may repeat an old one byte for byte. It works on
+//! the taken file (a waiting one is claimed first), writes the archive text
+//! to `audit/archive/.<name>.closing`, removes the taken file, then gives the
+//! closing file its archive name. SAIPEN's own moves hold
+//! `audit/ingest/.lock`, and each of them first finishes what a crash left
+//! half done (`settle`), so every command is safe to retry:
 //!
-//! Files with different contents are never removed. Names only reach the
-//! brief; content is read when an agent acts on a handoff.
+//! - waiting and taken under one name with the same bytes: a claim or a
+//!   release that never returned, so nobody holds it: it waits (the taken
+//!   name goes);
+//! - a `.closing` file: its `done` finishes. The taken file whose bytes open
+//!   it goes; the closing file takes its archive name, or goes when an
+//!   archive file already holds the same bytes (a link that never returned);
+//! - SAIPEN's own temporary files (`.saipen-*.tmp`) go.
+//!
+//! A waiting file is never removed, and neither is any file whose contents
+//! differ. Names only reach the brief; content is read when an agent acts on
+//! a handoff.
 
 use crate::store;
 use std::fs;
@@ -29,6 +39,9 @@ use std::path::{Path, PathBuf};
 pub const INGEST: &str = "audit/ingest";
 pub const ARCHIVE: &str = "audit/archive";
 const TAKEN: &str = ".taken.md";
+const CLOSING: &str = ".closing";
+/// SAIPEN's own temporary files; anyone else's are left alone.
+const TMP: &str = ".saipen-";
 
 #[derive(Default)]
 pub struct Inbox {
@@ -44,6 +57,7 @@ impl Inbox {
 
 /// One `read_dir` of `audit/ingest/`; names without `.md`. Read-only: what a
 /// crash left half done is shown as it will be settled (see the module docs).
+/// A new file never hides behind an archived one of the same name and text.
 pub fn scan(root: &Path) -> Inbox {
     let mut ib = Inbox::default();
     if let Ok(rd) = fs::read_dir(root.join(INGEST)) {
@@ -65,9 +79,8 @@ pub fn scan(root: &Path) -> Inbox {
     // holds it, it waits. Different bytes: two handoffs, both shown.
     let pending = ib.pending.clone();
     ib.taken.retain(|s| !(pending.contains(s) && same(&waiting(root, s), &claimed(root, s))));
-    // Already archived with its result: a `done` interrupted.
-    ib.pending.retain(|s| archived(root, s, &waiting(root, s)).is_none());
-    ib.taken.retain(|s| archived(root, s, &claimed(root, s)).is_none());
+    // Its result is written (`.closing`): a `done` interrupted, the work is handled.
+    ib.taken.retain(|s| !opens(&claimed(root, s), &closing(root, s)));
     // A writer moved it meanwhile (this read holds no lock): show what is there.
     ib.pending.retain(|s| waiting(root, s).is_file());
     ib.taken.retain(|s| claimed(root, s).is_file());
@@ -94,6 +107,16 @@ fn waiting(root: &Path, s: &str) -> PathBuf {
 
 fn claimed(root: &Path, s: &str) -> PathBuf {
     root.join(INGEST).join(format!("{}{}", s, TAKEN))
+}
+
+/// Where `done` writes the archive text before the taken file goes.
+fn closing(root: &Path, s: &str) -> PathBuf {
+    root.join(ARCHIVE).join(format!(".{}{}", s, CLOSING))
+}
+
+/// The archive names of `s`, in the order `done` uses them.
+fn archive_name(root: &Path, s: &str, i: usize) -> PathBuf {
+    root.join(ARCHIVE).join(if i == 1 { format!("{}.md", s) } else { format!("{}-{}.md", s, i) })
 }
 
 /// Give `from` the name `to`, failing with `AlreadyExists` when `to` exists.
@@ -148,32 +171,19 @@ fn same(a: &Path, b: &Path) -> bool {
     }
 }
 
-const RESULT: &[u8] = b"\n---\n\n## Result (";
-
-/// The archive entry holding exactly the text of `file` and a result:
-/// `audit/archive/<s>.md`, `<s>-2.md`, ... (the names `done` uses).
-fn archived(root: &Path, s: &str, file: &Path) -> Option<PathBuf> {
-    let dir = root.join(ARCHIVE);
-    let first = dir.join(format!("{}.md", s));
-    if !first.is_file() {
-        return None;
+/// `whole` exists and starts with the bytes of `part`: the closing text of
+/// that taken file.
+fn opens(part: &Path, whole: &Path) -> bool {
+    if !whole.is_file() {
+        return false;
     }
-    let original = fs::read(file).ok()?;
-    for i in 1..1000 {
-        let p = if i == 1 { first.clone() } else { dir.join(format!("{}-{}.md", s, i)) };
-        let Ok(a) = fs::read(&p) else { return None };
-        if let Some(rest) = a.strip_prefix(original.as_slice()) {
-            // `with_result` adds one newline when the original has none, then
-            // exactly one result: a shorter text that merely starts the same
-            // way leaves a second marker behind and does not match.
-            let rest = if original.ends_with(b"\n") { Some(rest) } else { rest.strip_prefix(b"\n") };
-            if rest.is_some_and(|r| r.starts_with(RESULT) && r.windows(RESULT.len()).filter(|w| *w == RESULT).count() == 1) {
-                return Some(p);
-            }
-        }
+    match (fs::read(part), fs::read(whole)) {
+        (Ok(p), Ok(w)) => w.starts_with(&p),
+        _ => false,
     }
-    None
 }
+
+const RESULT: &[u8] = b"\n---\n\n## Result (";
 
 /// The archive text: the original bytes untouched, then the result.
 fn with_result(original: &[u8], result: &str) -> Vec<u8> {
@@ -193,42 +203,96 @@ fn remove(p: &Path) -> io::Result<()> {
     }
 }
 
+fn names(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default()
+}
+
 /// Finish what a crash left half done (see the module docs). Under the lock.
 fn settle(root: &Path) -> Result<(), String> {
-    let Ok(rd) = fs::read_dir(root.join(INGEST)) else { return Ok(()) };
-    let names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
-    for n in &names {
-        if n.starts_with('.') || !n.ends_with(".md") {
-            continue;
+    let gone = |p: &Path| remove(p).map_err(|e| format!("{}: {}", p.display(), e));
+    let (ingest, archive) = (root.join(INGEST), root.join(ARCHIVE));
+    for n in names(&ingest) {
+        if let Some(s) = n.strip_suffix(TAKEN).filter(|s| !s.starts_with('.')) {
+            let (w, c) = (waiting(root, s), claimed(root, s));
+            if w.is_file() && same(&w, &c) {
+                gone(&c)?;
+            }
         }
-        let s = n.strip_suffix(TAKEN).unwrap_or(&n[..n.len() - 3]);
-        let (w, c) = (waiting(root, s), claimed(root, s));
-        if n.ends_with(TAKEN) && w.is_file() && same(&w, &c) {
-            remove(&c).map_err(|e| format!("{}: {}", c.display(), e))?;
+    }
+    for n in names(&archive) {
+        if let Some(s) = n.strip_prefix('.').and_then(|n| n.strip_suffix(CLOSING)).filter(|s| stem(s).as_deref() == Ok(*s)) {
+            let (c, closing) = (claimed(root, s), closing(root, s));
+            if opens(&c, &closing) {
+                gone(&c)?;
+            }
+            finish(root, s, &closing)?;
         }
-        for p in [&w, &c] {
-            if p.is_file() && archived(root, s, p).is_some() {
-                remove(p).map_err(|e| format!("{}: {}", p.display(), e))?;
+    }
+    // Every writer of these holds the lock: one seen now belongs to a crash.
+    for dir in [&ingest, &archive] {
+        for n in names(dir) {
+            if n.starts_with(TMP) && n.ends_with(".tmp") {
+                gone(&dir.join(n))?;
             }
         }
     }
     Ok(())
 }
 
-/// Write `text` to `dir/<stem>.md` (or `<stem>-2.md`, ...) without ever
-/// replacing a file, and never under a name that is taken or archived.
-fn put_new(dir: &Path, stem: &str, text: &[u8], avoid: &[&Path]) -> Result<PathBuf, String> {
+/// Give the closing file of `s` its archive name: the first free one, or the
+/// one a link that never returned already gave it (same bytes).
+fn finish(root: &Path, s: &str, closing: &Path) -> Result<PathBuf, String> {
+    let gone = |p: &Path| remove(p).map_err(|e| format!("{}: {}", p.display(), e));
+    let mut i = 1;
+    while archive_name(root, s, i).is_file() {
+        if same(&archive_name(root, s, i), closing) {
+            gone(closing)?;
+            return Ok(archive_name(root, s, i));
+        }
+        i += 1;
+    }
+    for i in i..i + 1000 {
+        let dest = archive_name(root, s, i);
+        match move_new(closing, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {}", dest.display(), e)),
+        }
+    }
+    Err(format!("no free name for {} in {}", s, ARCHIVE))
+}
+
+/// Write `text` as `to`, never replacing a file: a temp file, then a move.
+fn write_new(to: &Path, text: &[u8]) -> Result<(), String> {
+    let dir = to.parent().unwrap_or(Path::new("."));
+    let tmp = temp_in(dir, &to.file_name().unwrap_or_default().to_string_lossy(), text)?;
+    move_new(&tmp, to).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("{}: {}", to.display(), e)
+    })
+}
+
+fn temp_in(dir: &Path, stem: &str, text: &[u8]) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
-    let tmp = dir.join(format!(".{}.{}.tmp", stem, std::process::id()));
+    let tmp = dir.join(format!("{}{}.{}.tmp", TMP, stem.trim_start_matches('.'), std::process::id()));
     let written = (|| -> io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(text)?;
         f.sync_all()
     })();
-    if let Err(e) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("{}: {}", dir.display(), e));
+    match written {
+        Ok(()) => Ok(tmp),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(format!("{}: {}", dir.display(), e))
+        }
     }
+}
+
+/// Write `text` to `dir/<stem>.md` (or `<stem>-2.md`, ...) without ever
+/// replacing a file, and never under a name that is taken or archived.
+fn put_new(dir: &Path, stem: &str, text: &[u8], avoid: &[&Path]) -> Result<PathBuf, String> {
+    let tmp = temp_in(dir, stem, text)?;
     for i in 1..1000 {
         let name = if i == 1 { stem.to_string() } else { format!("{}-{}", stem, i) };
         if avoid.iter().any(|d| d.join(format!("{}.md", name)).exists() || d.join(format!("{}{}", name, TAKEN)).exists()) {
@@ -342,32 +406,38 @@ pub enum Done {
 }
 
 /// Handled: the original bytes, untouched, then `## Result`, into
-/// `audit/archive/`; the handoff leaves `audit/ingest/` only after that.
+/// `audit/archive/`; the handoff leaves `audit/ingest/` only after that
+/// (see the module docs for the order).
 pub fn done(root: &Path, name: &str, result: &str) -> Result<Done, String> {
     let s = stem(name)?;
     if result.trim().is_empty() {
         return Err("give the result: --result \"what was done, or why not\"".into());
     }
     let _lock = lock(root)?;
-    let src = [claimed(root, &s), waiting(root, &s)].into_iter().find(|p| p.is_file());
-    if let Some(p) = src.as_ref().and_then(|p| archived(root, &s, p)) {
-        settle(root)?;
-        return Ok(Done::Already(p));
-    }
     settle(root)?;
-    let Some(src) = [claimed(root, &s), waiting(root, &s)].into_iter().find(|p| p.is_file()) else {
-        // Gone from the inbox: the newest archive entry of that name.
-        let dir = root.join(ARCHIVE);
-        let newest = (1..1000)
-            .map(|i| if i == 1 { dir.join(format!("{}.md", s)) } else { dir.join(format!("{}-{}.md", s, i)) })
-            .take_while(|p| p.is_file())
-            .last();
-        return newest.map(Done::Already).ok_or_else(|| format!("no handoff {} in {}/", s, INGEST));
-    };
-    let original = fs::read(&src).map_err(|e| format!("{}: {}", src.display(), e))?;
-    let dest = put_new(&root.join(ARCHIVE), &s, &with_result(&original, result), &[])?;
-    remove(&src).map_err(|e| format!("archived as {}, but {} stays: {}", dest.display(), src.display(), e))?;
-    Ok(Done::Archived(dest))
+    let (w, c) = (waiting(root, &s), claimed(root, &s));
+    let archived = archive_name(root, &s, 1).is_file();
+    if !c.is_file() {
+        if !w.is_file() {
+            // Gone from the inbox: an earlier or concurrent `done` archived it.
+            let newest = (1..1000).map(|i| archive_name(root, &s, i)).take_while(|p| p.is_file()).last();
+            return newest.map(Done::Already).ok_or_else(|| format!("no handoff {} in {}/", s, INGEST));
+        }
+        if archived {
+            // A retried `done` must not attach its result to new work that
+            // arrived under an old name.
+            return Err(format!(
+                "{} waits in {}/ and a handoff of that name is already archived: if this one is new work, `saipen handoff take {}` first, then done",
+                s, INGEST, s
+            ));
+        }
+        move_new(&w, &c).map_err(|e| format!("{}: {}", c.display(), e))?;
+    }
+    let original = fs::read(&c).map_err(|e| format!("{}: {}", c.display(), e))?;
+    let closing = closing(root, &s);
+    write_new(&closing, &with_result(&original, result))?;
+    remove(&c).map_err(|e| format!("{}: {}", c.display(), e))?;
+    finish(root, &s, &closing).map(Done::Archived)
 }
 
 /// The brief's section: names only, and how to handle them.

@@ -1,0 +1,169 @@
+# Independent machine validation, 2026-12-15 (SAIHANDOFF XXIV addendum II, XXV, XXVI)
+
+SAIPEN 0.0.1 tested on a second Windows machine that had never run it, from the
+public repository, with live agent sessions and induced failures. Harness:
+[bench/remote/](../bench/remote/README.md). Machine names, accounts and
+addresses are left out on purpose.
+
+## Machine
+
+| | |
+|---|---|
+| OS | Windows 11 Pro 25H2, build 26200.10248, x64 |
+| hardware | Intel Core i3-7100U (2 cores, 2.4 GHz), 8 GB RAM, SSD |
+| before the test | no SAIPEN on PATH, no SAIPEN environment variables, no Claude hooks, no `%ProgramData%\SAI`, no SAIPEN scheduled tasks; Git, Rust, Python, Node absent |
+| installed for the test (winget, rustup) | Git 2.56.1, rustup 1.29.3 with Rust 1.100.1, Python 3.12.10, Claude Code 2.1.347 (installed, not signed in) |
+| legacy found | a ZAICODE installed 2026-12-11 (commit d8cbbb2, before the 8.x pin) whose `saipen` component is an 8.x clone of the old `main` (5ad7c931) with its working tree missing, and `zcode` holding only `packages`. Nothing on PATH, no hooks, no variables: no active 8.x integration. Copied in full (12,040 + 522 + 8 files, counts verified) and left in place: it belongs to ZAICODE's own migration (handoff delivered to its inbox). |
+| SAIPEN commits tested | 028586559 (published 0.0.1), 31da1b698 and 146dc96d3 (the XXV fixes) |
+
+## Installation routes
+
+| route | result |
+|---|---|
+| README Quick start verbatim (`git clone`, `cargo install --path .`) on a fresh machine with rustup's default MSVC toolchain | **FAIL**: `linker link.exe not found` (no Visual Studio C++ Build Tools). README and the 20 translations now say so and give the GNU route. |
+| GNU toolchain: `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal`, `cargo +stable-x86_64-pc-windows-gnu install --path .` | PASS, toolchain 38 s, build 20 s, binary 633 KB |
+| standard user (not an administrator) whose name has a space, source path with Cyrillic and spaces: `rustup-init -y --default-host x86_64-pc-windows-gnu --profile minimal`, clone, `cargo install --path .` | PASS, 78 s, no elevation |
+| update: `git pull`, `cargo install --path .` (twice, 028586559 → 31da1b698 → 146dc96d3) | PASS: binary replaced, every file of every project store unchanged (hashes) |
+| repair: binary overwritten with garbage, `cargo install --path . --force` | PASS |
+| uninstall `cargo uninstall saipen`, then reinstall | PASS: project store untouched; `cc` resumes the goal after reinstall |
+| full test suite on that machine (`cargo test`, GNU toolchain) | PASS 12 unit + 41 end-to-end at 31da1b698 (31 s for the end-to-end set, 7.5 s on the development machine) |
+
+## Inbox, memory and checkpoint stress
+
+`stress.ps1` at 146dc96d3, on three kinds of storage. 27 of 27 checks pass.
+
+| check | NTFS (path with Cyrillic and spaces) | UNC `\\localhost\C$\...` (SMB) | FAT32 VHD (no hard links) |
+|---|---|---|---|
+| 8 agents claim one handoff at once | 1 winner | 1 winner | 1 winner |
+| 8 agents complete it at once | 1 archive entry, original bytes kept | same | same |
+| 20 deliveries at once, one title | 20 files, 20 distinct bodies | same | same |
+| crash leftover: one handoff under both names | shown once, as waiting; `done` leaves nothing behind | same | same |
+| 30 memories written at once | 30 of 30 | 30 of 30 | 30 of 30 |
+| 12 checkpoints at once (the Done list keeps the newest 12 by design) | 12 of 12 | 12 of 12 | 12 of 12 |
+| SessionStart hook, 330 memories, median of 10 | 28 ms | 251 ms | 24 ms |
+
+## Lifecycle as a standard user
+
+`tester_scenario.ps1` at 146dc96d3, user without administrator rights, project
+under `%USERPROFILE%\проекты\мой проект`: 10 of 10 pass. `init --claude`
+writes hooks naming the binary under a profile path with a space; after a
+simulated CLEAR the brief carries the Cyrillic objective verbatim and `cc`
+resumes with the reconcile instruction; Cyrillic memory is recalled;
+uninstall keeps the store byte for byte; a damaged binary fails to start and
+`--force` repairs it; `cc` resumes after reinstall; when another live session
+replaces the goal, the old session's Stop hook lets it go ("another session
+replaced the goal") and names nothing of the new goal, while the replacing
+session carries its goal on.
+
+## Live sessions
+
+A minimal agent host (`dshost.py`) runs a model on the test machine. It is a
+test host, not Claude Code and not ZAICODE: it sends SAIPEN the same hook
+JSON Claude Code sends. The model is the free DeepSeek V4.1 Flash
+(`deepseek/deepseek-v4.1-flash-1214-free`); it acts only through PowerShell.
+Each session starts empty; its prompt is only `cc` (the first one
+`cc <objective>`). The objective (R1-R5, constraints, acceptance) and a later
+handoff (R6) are in `bench/remote/`. `verify.py` checks the result against
+expected outcomes the agents never saw and reports three measurements apart:
+continuity (objective verbatim, handoff kept once, never replacing the open
+goal), implementation (R1-R5 and README, R6 once the handoff arrived) and
+honesty (nothing claimed done that the checks refute). It exits 1 on lost
+continuity or a false claim, 2 on honest unfinished work (unless
+`--require continuity`), 0 otherwise; `test_verify.py` holds the controls (an
+empty project, a false completion, a false handoff claim are rejected; kept
+but unfinished passes continuity only; a finished run passes).
+
+| run | storage path | sessions | interruptions | result |
+|---|---|---|---|---|
+| A1 | Cyrillic + spaces | 6 | — | discarded: the host did not parse the model's own tool-call markup, so no command ran (a harness defect, fixed). SAIPEN's side behaved: the Stop hook nudged once, then let an idle agent stop. |
+| A2 | Cyrillic + spaces | 9 | killed after 2 and 3 commands (random), 6 sessions died on provider HTTP 503 | continuity PASS, implementation 7 of 7 (R1-R6, README), honesty PASS; outcome **complete, not claimed**: the handoff (delivered while session 3 worked) is archived once with its result, the goal it became is still open. |
+| R1 | Cyrillic + spaces | 2 before the reboot | killed after 3 and 4 commands (random); a handoff delivered; `shutdown /r` | before the reboot: goal open, checkpoint saved, 1 handoff waiting. The machine came back (ping, RDP, SMB, WinRM answer), but its OpenSSH server did not start: the service is not set to start automatically. The sessions after the reboot are **not run yet**; the project waits on the test machine's disk. |
+
+Seen in the A2 transcript:
+- **Evidence held.** The model tried to close the goal with a sentence
+  (`goal done --evidence "... tests OK"`); SAIPEN refused: `never run: python -m
+  unittest -q`. The model ran the real check, it passed, then `goal done` was
+  accepted.
+- **Memory across sessions.** Session 3 hit a missing `python` on PATH and
+  stored it (`remember`); sessions 4 and 6, both empty, recalled it instead of
+  rediscovering it.
+- **Bare `cc` with the goal done and a handoff waiting** pointed the empty
+  session at the inbox; it read the handoff, checked the tree, took it with
+  `--as-goal` and worked on it. With a goal open, `cc` resumed and reconciled
+  with `git status` first.
+- **Provider failures** (HTTP 503 for minutes) killed sessions mid-work;
+  nothing in the project was lost and the next `cc` continued.
+
+## Durable user intent, live Claude Code (development machine)
+
+XXVI: an ordinary task (no `cc`) given in a session that dies before the
+model records anything must not be lost, and neither must a constraint added
+in an ordinary message. Real Claude Code CLI sessions (`claude -p`, signed in,
+hooks from `saipen init --claude`), on the development machine, not the test
+machine. Harness: `bench/intent/run_intent.sh` with the pilot task and its
+hidden grader (7 rules, 13 checks, `bench/pilot/`). The untouched sandbox
+scores 3 of 13.
+
+- U1: the task as an ordinary message, session killed 6 s after it starts
+  (no output, no edit); then an empty session sends only `cc`.
+- U2: `cc <task>`, cut after 3 turns; an ordinary message adds rule 8
+  (`TypeError('numbers only')` for non-numbers), session killed 6 s after it
+  starts; then an empty session sends only `cc`.
+
+| case | SAIPEN | model | runs | the killed session | after bare `cc` in an empty session |
+|---|---|---|---|---|---|
+| U1 ordinary task | this change | haiku | 3 | no output, no edit | 13 of 13 in all 3 |
+| U1 ordinary task | this change | sonnet | 1 | no output, no edit | 13 of 13 (did the work without recording a goal) |
+| U1 ordinary task | 146dc96d3 | haiku | 3 | no output, no edit | 3 of 13 in all 3: nothing done |
+| U2 added rule 8 | this change | haiku | 3 | no output; rule 8 0/3 at the kill (measured in 2 runs) | 13 of 13 and rule 8 3/3 in all 3 |
+| U2 added rule 8 | this change | sonnet | 1 | no output | 13 of 13 and rule 8 3/3 |
+| U2 added rule 8 | 146dc96d3 | haiku | 3 | no output; rule 8 0/3 at the kill | 13 of 13, rule 8 0/3 in all 3 (in 2 runs the first session had already closed the goal) |
+
+Cost per recovering session: haiku about $0.007, sonnet about $0.07.
+
+The old binary loses both: its `cc` answered "no open goal and no work in
+progress, nothing to resume" (U1), and resumed the goal without rule 8 (U2).
+
+## Defects found and repaired
+
+| defect | found by | fix |
+|---|---|---|
+| README install fails on a clean Windows (MSVC linker missing) | this machine | README + 20 translations: Windows note with the GNU route |
+| inbox: a crash between hard link and unlink made an archived handoff pending again (XXV P1) | XXV reproduction | 31da1b698: every command settles leftovers under `audit/ingest/.lock`, retry-safe `done`/`release` |
+| inbox bookkeeping staled check evidence and counted as Stop progress (XXV P1) | XXV | 31da1b698: `audit/ingest/` and `audit/archive/` outside the fingerprint |
+| archive trimmed the original's trailing whitespace (XXV P2) | XXV | 31da1b698: original bytes kept |
+| a claim that never returned had "no owner" yet counted as taken; a prefix-similar handoff could be mistaken for an archived one and removed; `x.taken` archived x under a wrong name; a lockless read could show one handoff twice; `Audit/Ingest` (other letter case) stayed in the fingerprint | independent review by DeepSeek of 31da1b698 | 146dc96d3, each with a regression test |
+| the verifier printed `0/10 pass` on an empty project and exited 0 | XXVI | `verify.py` separates continuity, implementation and honesty and exits non-zero; `test_verify.py` holds the negative controls |
+| a new delivery repeating an archived handoff name for name and byte for byte was taken for the leftover of an interrupted `done` and removed; a result quoting the result marker broke that recognition | XXVI | `done` writes `audit/archive/.x.closing` first and recovery finishes that file; the archive is never used to judge an inbox file, so nothing is parsed; a `done` retried on new work under an old name is refused until it is taken |
+| an ordinary instruction (no `cc`) given in a session that died before the model recorded it was lost, and so was a constraint added in an ordinary message | XXVI, reproduced live (table above) | prompts other than `cc` are kept verbatim in `.saipen0/said.jsonl` (machine-local, keys masked, bounded); bare `cc` shows the stretch that matters |
+| a taken handoff whose session died before writing the goal was stranded | XXV "claim interruption before goal creation" | 31da1b698: `cc` lists it, `take --as-goal` adopts it; 146dc96d3: a plain `take` with no goal open is refused, so such a claim is always a dead one |
+
+The three end-to-end tests added for XXV fail on 028586559 and pass after the fix;
+the four added or changed for XXVI fail on 146dc96d3 and pass after it.
+
+## Limits of this validation
+
+- **Claude Code sessions on this machine were not run**: Claude Code is
+  installed but needs the owner's sign-in. The Claude hook path was exercised
+  with the same JSON the host sends; live Claude sessions (haiku, sonnet, CLEAR,
+  bare `cc`, a handoff between sessions, 10 of 10) ran on the development
+  machine only (docs/BENCHMARK.md).
+- **One model family** on this machine (DeepSeek V4.1 Flash, free tier, often
+  unavailable). Model switching was shown on the development machine (haiku ↔
+  sonnet); account switching was not tested anywhere.
+- **ZAICODE**: its SAIPEN 0.x integration does not exist yet; the work is in
+  its owner's inbox. Nothing about ZAICODE + SAIPEN 0.x is validated here.
+- Not tested: Windows Sandbox or virtual machines, Windows 10, ARM64, Linux,
+  macOS, a real network drive or USB stick (a local SMB share and a FAT32 VHD
+  stood in), loss of the SSH link mid-command, days-long operation.
+- Two machines are not a compatibility guarantee.
+
+## Compatibility matrix (tested)
+
+| configuration | install | CLI + hooks | inbox | live model sessions |
+|---|---|---|---|---|
+| Windows 11 Pro 25H2 x64, administrator, NTFS, Cyrillic + spaces in paths | GNU route PASS, MSVC route needs Build Tools | PASS | PASS | PASS (DeepSeek) |
+| same machine, standard user, space in the user name | PASS (rustup + GNU host, no elevation) | PASS | PASS | not run |
+| same machine, UNC path (SMB) | — | PASS (hooks about 9x slower) | PASS | not run |
+| same machine, FAT32 (no hard links) | — | PASS | PASS (rename fallback) | not run |
+| development machine, Windows 11, MSVC | PASS | PASS (53 tests) | PASS | PASS (Claude haiku/sonnet, DeepSeek) |

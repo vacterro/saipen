@@ -116,8 +116,9 @@ prefer `saipen json`; the file layout may change between schemas.
 | `checks.log` | TSV: ts, fingerprint (`moved`/`unknown` when the run is not evidence), exit, ms, command |
 | `history.md` | closed and replaced goals with their evidence |
 | `style.md` | optional project voice (else `~/.saipen0/style.md`) |
+| `said.jsonl` | the operator's prompts other than `cc`, verbatim (known key formats masked), one JSON object a line: `{"t","s","text"}`, and `{"t","goal","event"}` when a goal is `set` or `closed`; at most 256 KB, cut from the front. Only a bare `cc` reads it back |
 
-Machine-local, git-ignored: `.lock`, `.stop-guard`, `checks.log`, `last-check.log`, `import/`.
+Machine-local, git-ignored: `.lock`, `.stop-guard`, `checks.log`, `last-check.log`, `import/`, `said.jsonl`.
 Writers take an exclusive OS lock on `.lock` for each read-modify-write; a program
 that edits files directly should do the same or use the CLI. Check evidence is bound to a tree fingerprint, so a fresh clone re-earns it.
 The fingerprint covers what git does not ignore, nested repositories and

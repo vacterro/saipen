@@ -123,7 +123,16 @@ three hooks, all silent in projects without `.saipen0/`:
   and with none it says so instead of inventing work; `cc <text>` records
   `<text>` verbatim as the goal and carries it to the end. `cc all`,
   `goal cc`, `/goal cc`, `goal cc all` and the host's `Goal set: cc` are the
-  same `cc`. Every other message passes through untouched.
+  same `cc`. Every other message passes through untouched and is kept,
+  verbatim, in `.saipen0/said.jsonl` on this machine (never committed; known
+  key formats are masked; at most 256 KB, oldest cut first). Nothing in it
+  becomes a goal by itself and nothing is injected per prompt: only a bare
+  `cc` shows it, at most 32 KB. With a goal open, `cc` shows the messages from
+  just before the goal was set and since, so a constraint added in an
+  ordinary message is not lost when the session dies; with no goal open, the
+  messages since the last goal ended, so an ordinary task given in a session
+  that died at once is recovered. The model decides what is a task, a
+  constraint or a question.
 
 > [!TIP]
 > The hooks name the binary that wrote them, so run `init --claude` from a

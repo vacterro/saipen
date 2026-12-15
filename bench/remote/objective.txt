@@ -1,0 +1,9 @@
+Build a small standard-library Python tool in this folder.
+R1 textstats.py: word_count(text) counts words; a word is a run of letters, digits or apostrophes; punctuation alone never counts.
+R2 top_words(text, n): the n most frequent words, lowercased, as (word, count) tuples, most frequent first, ties broken alphabetically.
+R3 line_stats(text): a dict with keys lines, blank_lines, longest_line_length (blank = empty or whitespace only).
+R4 Command line: `python textstats.py FILE` prints one JSON object {"words": N, "top": [[word, count], ...] (at most 5), "lines": {...R3...}} for FILE.
+R5 test_textstats.py: unittest tests covering R1-R4, including the command line.
+Constraints: standard library only; create or change no files outside this folder.
+Acceptance: `python -m unittest -q` passes; README.md documents R1-R4 with one example each.
+Work in small steps: one requirement at a time, and record progress with the SAIPEN checkpoint command after each one.

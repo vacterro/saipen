@@ -144,6 +144,13 @@ keep when the interruption comes early.
   - a Stop guard;
   - memory with recall.
   It also stays small, and the measurements above are what it costs.
+- Ordinary instructions (no `cc`) and constraints added mid-goal, with the
+  session killed before the model records them, then bare `cc` in an empty
+  session, live Claude Code haiku and sonnet: `bench/intent/run_intent.sh`,
+  results in the audit report below.
+- A second Windows machine (clean install from the public repository, a
+  standard user, NTFS/SMB/FAT32, randomized kills, provider failures, a
+  reboot, a model of another vendor): [audit/2026-12-15-independent-laptop-validation.md](../audit/2026-12-15-independent-laptop-validation.md).
 - Not measured yet:
   - long real sessions with memory recall that matters;
   - other hosts (Codex, ZAICODE);
@@ -156,6 +163,7 @@ cargo build --release
 python bench/bench.py target/release/saipen.exe <work dir> <8.x project root> out.json [<mid git tree> <large git tree>]
 python bench/stress.py target/release/saipen.exe <scratch dir>
 bash bench/pilot/run_pilot.sh "$PWD/bench/pilot" "$PWD/target/release/saipen.exe" haiku 1 <runs dir>
+# on a second Windows machine over SSH: bench/remote/README.md
 ```
 
 `run_pilot.sh` runs the `claude` CLI with `--dangerously-skip-permissions` inside
