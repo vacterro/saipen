@@ -1,17 +1,39 @@
-# SAIPEN 0.0.1
+<div align="center">
 
-A coding agent forgets everything when its session ends, loses its place when
-the context is compacted or the process dies, and sometimes calls work done
-that was never checked. SAIPEN is a small tool that fixes exactly those three
-things and nothing else: it keeps project knowledge between sessions and
-between different agents, keeps the goal and the resume point on disk, and
-only lets a goal close on evidence. How to think, plan and work is left to the
-model.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/saipen-wordmark-dark.png">
+  <img src="assets/saipen-wordmark-light.png" alt="SAIPEN" width="480">
+</picture>
 
-Version 0.0.1 is a new generation, not a downgrade. SAIPEN 8.x (a large
-procedural protocol: phases, receipts, crews, ten thousand tests) is archived
-on the `archive/saipen-8.1.3-public` branch and the
-`archive/saipen-8.1.3-public-final` tag. Nothing here depends on it.
+### Project memory and goal continuity for AI coding agents
+
+[![version](https://img.shields.io/badge/version-0.0.1-D4B86A?style=flat-square)](Cargo.toml)
+[![rust](https://img.shields.io/badge/Rust-std--only-D4B86A?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
+[![dependencies](https://img.shields.io/badge/dependencies-0-D4B86A?style=flat-square)](Cargo.lock)
+[![license](https://img.shields.io/badge/license-MIT-D4B86A?style=flat-square)](LICENSE)
+
+[Use](#use) · [Hosts](#hosts) · [Interface](docs/INTERFACE.md) · [Benchmark](docs/BENCHMARK.md) · [Coming from 8.x](#coming-from-8x) · [Turning it off](#turning-it-off)
+
+</div>
+
+---
+
+A coding agent has three weak spots, and SAIPEN covers exactly those three and
+nothing else:
+
+| the agent... | SAIPEN keeps |
+|---|---|
+| forgets everything when its session ends | **memory**: project knowledge between sessions and between different agents |
+| loses its place when the context is compacted or the process dies | **goal and checkpoint**: the objective and the resume point, on disk |
+| sometimes calls work done that was never checked | **evidence**: a goal closes only on checks that passed on the current tree |
+
+How to think, plan and work is left to the model.
+
+> [!NOTE]
+> Version 0.0.1 is a new generation, not a downgrade. SAIPEN 8.x (a large
+> procedural protocol: phases, receipts, crews, ten thousand tests) is archived
+> on the `archive/saipen-8.1.3-public` branch and the
+> `archive/saipen-8.1.3-public-final` tag. Nothing here depends on it.
 
 ## What it keeps
 
@@ -97,9 +119,10 @@ three hooks, all silent in projects without `.saipen0/`:
   `goal cc`, `/goal cc`, `goal cc all` and the host's `Goal set: cc` are the
   same `cc`. Every other message passes through untouched.
 
-The hooks name the binary that wrote them, so run `init --claude` from a
-stable copy (e.g. `~/.saipen0/bin/saipen.exe`), not from `target/`: a rebuild
-replaces that file, and on Windows a running hook blocks the rebuild.
+> [!TIP]
+> The hooks name the binary that wrote them, so run `init --claude` from a
+> stable copy (e.g. `~/.saipen0/bin/saipen.exe`), not from `target/`: a rebuild
+> replaces that file, and on Windows a running hook blocks the rebuild.
 
 Any other host (Codex, opencode, Gemini, scripts): run `saipen` at session
 start and put its output in front of the model, for example from `AGENTS.md`:
@@ -132,8 +155,10 @@ Rename `.saipen0/` to `.saipen0-off/`. SAIPEN 0.x and its hooks go silent
 there, the 8.x guard stops standing down, and every goal, checkpoint, memory
 entry and history line stays on disk; rename it back to return. Remove the
 three `saipen ... hook claude` entries from `.claude/settings.local.json` only
-if you want them gone for good; leave the rest of that file alone. Never
-delete `.saipen0/` to roll back.
+if you want them gone for good; leave the rest of that file alone.
+
+> [!WARNING]
+> Never delete `.saipen0/` to roll back: it is the project's memory.
 
 ## What was deliberately left out
 
@@ -151,4 +176,16 @@ What it costs (startup, hooks, brief size, concurrency) and what it buys
 (recovery after an interruption, measured against no notes and plain notes):
 [docs/BENCHMARK.md](docs/BENCHMARK.md); harness in `bench/`.
 
-MIT licensed.
+---
+
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/saipen-emblem-dark.png">
+  <img src="assets/saipen-emblem-light.png" alt="SAIPEN emblem" width="150">
+</picture>
+
+<sub><i>The model does the thinking. SAIPEN remembers.</i></sub><br>
+<sub>MIT licensed</sub>
+
+</div>
