@@ -1,5 +1,11 @@
 # ZAICODE - SAIHANDOFF - PIN SAIPEN GENERATION BEFORE MAIN RESET
 
+STATUS 2026-12-15: install/update/repair pin DONE on ZAICODE branch
+`rebirth/saipen-8x-pin` (31c8bd9f), not pushed. Remaining here: the optional
+0.x provider. Rebuild `install/ZAICODE-Setup.exe` with the next release (it
+embeds the install scripts; until then the first update after install applies
+the pin).
+
 EXECUTOR: ZAICODE maintainer. Repository: `V:\___VAC\__K\__CODE\_AI_STUFF_AGENTIC\_ZAICODE`.
 PRIORITY: blocks replacing `vacterro/saipen` `main` with SAIPEN 0.0.1.
 

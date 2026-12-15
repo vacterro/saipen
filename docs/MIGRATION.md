@@ -11,7 +11,7 @@ Inventory taken 2026-12-15 by reading each repository (tracked files only,
 | project state | `.saipen/` | `.saipen0/` |
 | user files | `~/.claude/skills/saipen` and 5 other skill homes | `~/.saipen0/style.md` |
 | Claude hooks | global, `~/.claude/settings.json` | per project, `.claude/settings.local.json`, silent without `.saipen0/` |
-| source | branch `archive/saipen-8.1.3`, tag `archive/saipen-8.1.3-final` | branch `rebirth/0.0.1` (future `main`) |
+| source | local: branch `archive/saipen-8.1.3`, tag `archive/saipen-8.1.3-final`, full history in `_SAIPEN_ARCHIVE_8x/` (private); remote: `archive/pre-rebirth-main-2026-12-15` | branch `rebirth/0.0.1` (future `main`) |
 
 No path, directory or hook name is shared, so both run on one machine. The
 version reset is safe because nothing compares versions across generations:
@@ -20,11 +20,37 @@ legacy tools fail loudly on a 0.0.1 tree (no `tools/saipen.py`, no
 unrelated 0.0.1 history. Rollback for a project = delete `.saipen0/` (and its
 hooks file); its `.saipen/` was never written.
 
+The 8.x guard hook (from `legacy/8.x` f21905a00, installed 2026-12-15 in
+`~/.claude/hooks`, `~/.codex/hooks`, `~/.zcode/hooks`) stays silent in any
+directory at or below one holding `.saipen0/`, so an opted-in project gets the
+0.x brief only; every other project keeps the full 8.x protocol. The global
+`~/.claude/CLAUDE.md` protocol block carries the same scope line.
+
+## Status 2026-12-15
+
+| step | state | where |
+|---|---|---|
+| full 8.x history, all local work | DONE, verified (bundle verify, mirror fsck) | `V:\___VAC\__K\__CODE\_AI_STUFF_AGENTIC\_SAIPEN_ARCHIVE_8x\` (private: holds a live API key and personal data in history) |
+| ZAICODE installer pin | DONE locally, not pushed | ZAICODE branch `rebirth/saipen-8x-pin` 31c8bd9f; `Test-ZaicodeUpdate.ps1` 59 ok, red with the move disabled |
+| SAIPENVIEW CI pin (found in this pass) | DONE locally, not pushed | SAIPENVIEW branch `rebirth/saipen-8x-pin` d70ac5b |
+| AUDAPACK pack without 8.x CLI | DONE locally, not merged | AUDAPACK branch `rebirth/pack-without-8x` f174eeb; another session has uncommitted work on the same lines of `packing.py`/`models.py`, merge by hand |
+| 8.x guard stand-down for `.saipen0/` | DONE, installed | legacy `main` f21905a00 = branch `legacy/8.x`; backups of the old guards kept |
+| replace remote `main` | WAITING for owner | after the ZAICODE pin is pushed and pulled by installs |
+
+Existing ZAICODE installs: their SAIPEN clone follows `main`. With the pin, the
+next update moves a clone that has no commits of its own onto
+`archive/pre-rebirth-main-2026-12-15` (same commit as today's `main`); a clone
+with own commits is left on `main` and reported. Without the pin, a replaced
+`main` makes `merge --ff-only` fail: the clone stays on 8.x and is reported as
+diverged, it is never switched silently. Offline suite builds are already pinned
+by `release/runtime-lock.json` (5ad7c931e, the same commit).
+
 ## Dependency inventory
 
 | consumer | how it depends on 8.x | hard? | disposition |
 |---|---|---|---|
-| ZAICODE installer | clones `https://github.com/vacterro/saipen.git` branch `main` into `<root>/saipen` (`install/ZaicodeInstallLib.ps1:25,143`), puts `saipen\bin` on PATH (`:172`) | **yes, for fresh installs once `main` is 0.0.1** | pin the 8.x branch now; add 0.0.1 as optional provider later. **Must land before `main` is replaced.** |
+| ZAICODE installer | clones `https://github.com/vacterro/saipen.git` branch `main` into `<root>/saipen` (`install/ZaicodeInstallLib.ps1:25,143`), puts `saipen\bin` on PATH (`:172`) | **yes, for fresh installs once `main` is 0.0.1** | pinned (branch `rebirth/saipen-8x-pin`); add 0.0.1 as optional provider later. **Must be pushed before `main` is replaced.** |
+| SAIPENVIEW CI | `git clone --depth 1` of saipen `main` as the validator (`.github/workflows/ci.yml:51`) | for CI | pinned (branch `rebirth/saipen-8x-pin`) |
 | ZAICODE launcher | sets `SAIPEN_HOME` when `bin\saipen.cmd` exists (`tools/launcher/ZaicodeLauncher.cs:185-198`) | no (skips when absent) | keep; make generation explicit |
 | AUDAPACK | pack of any project with `.saipen/` runs `saipen audit manifest --write`; failure => "No archive was produced" (`audapack/packing.py:2317-2350`, `audapack/saipen_manifest_gate.py`) | **yes**: no legacy CLI, no archive | degrade to an honest non-authoritative snapshot; read `.saipen0/` via `saipen json` |
 | SAIMAIL | `saimail/saipen_bridge.py` reads caller-given `.saipen/STATE.md`, `IDENTITY.md`, `LOG.md`; imported lazily (`saimail_local.py:106`) | no | add an optional 0.0.1 brief source; native mail untouched |
@@ -38,9 +64,9 @@ hooks file); its `.saipen/` was never written.
 
 ## Order
 
-1. ZAICODE installer pin (blocks replacing `main`).
+1. ZAICODE installer pin (blocks replacing `main`). Done locally; push.
 2. Replace `main` with 0.0.1 (owner authorization).
-3. AUDAPACK degraded pack (removes the only hard runtime dependency on the 8.x CLI).
+3. AUDAPACK degraded pack (removes the only hard runtime dependency on the 8.x CLI). Done on a branch; merge.
 4. Pilot projects on 0.0.1 with project-level hooks; measure.
 5. ZAICODER/ZAICODE Director and SAIMAIL read `saipen json`.
 6. SAIPENVIEW read model.

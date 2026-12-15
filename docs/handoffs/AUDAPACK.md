@@ -1,5 +1,15 @@
 # AUDAPACK - SAIHANDOFF - PACK WITHOUT THE 8.x PROTOCOL CLI
 
+STATUS 2026-12-15: DO 1 DONE on AUDAPACK branch `rebirth/pack-without-8x`
+(f174eeb): absent/ungeneratable manifest => archive + WARN + `PackResult.warnings`,
+snapshot non-authoritative; malformed/unknown contract still refuses. DO 2 needs
+no code: `.saipen0/` is plain files, packed by the normal inventory, machine-local
+files excluded by `.saipen0/.gitignore` (verified on a real pack, 2026-12-15).
+The 30 `target/tmp/cli/**/.saipen/*` files in the 17:08 audit zip did not
+reproduce with the library pack path (plain repo, linked worktree, nested repo
+in an ignored dir): root cause UNVERIFIED; the 0.x tests no longer write
+fixtures under `target/`.
+
 EXECUTOR: AUDAPACK maintainer. Repository: `V:\___VAC\__K\__CODE\_PY\_AUDAPACK`.
 
 FACT
