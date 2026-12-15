@@ -34,8 +34,10 @@ directory at or below one holding `.saipen0/`, so an opted-in project gets the
 | ZAICODE installer pin | DONE locally, not pushed | ZAICODE branch `rebirth/saipen-8x-pin` 31c8bd9f; `Test-ZaicodeUpdate.ps1` 59 ok, red with the move disabled |
 | SAIPENVIEW CI pin (found in this pass) | DONE locally, not pushed | SAIPENVIEW branch `rebirth/saipen-8x-pin` d70ac5b |
 | AUDAPACK pack without 8.x CLI | DONE locally, not merged | AUDAPACK branch `rebirth/pack-without-8x` f174eeb; another session has uncommitted work on the same lines of `packing.py`/`models.py`, merge by hand |
+| sanitized public archive | DONE locally, not pushed | legacy repo branch `archive/saipen-8.1.3-public`, tag `archive/saipen-8.1.3-public-final` (bfe92054a): public `main` 5ad7c931e + 419 source/doc paths of the final tree; `.saipen/` and `_TEMP_/` stay at 5ad7c931e; scanned, only synthetic test credentials. The full local branch `archive/saipen-8.1.3` must never be pushed |
+| pilot in one managed project | DONE | `_PY/_LIMISAW`: `init --claude`, `import-legacy`, 10 of 42 candidates promoted (8 knowledge files re-checked against source, 1 open-defect list, 1 naming note), check `build.ps1 -Tests` registered, not run; 8.x guard injects 0 B there (29,940 B in SAIMAIL); `.saipen0/` left untracked for the owner |
 | 8.x guard stand-down for `.saipen0/` | DONE, installed | legacy `main` f21905a00 = branch `legacy/8.x`; backups of the old guards kept |
-| replace remote `main` | WAITING for owner | after the ZAICODE pin is pushed and pulled by installs |
+| replace remote `main` | WAITING for owner | after the ZAICODE and SAIPENVIEW pins are pushed (ZAICODE also in a release: its setup exe embeds the installer scripts) and the public archive branch is pushed |
 
 Existing ZAICODE installs: their SAIPEN clone follows `main`. With the pin, the
 next update moves a clone that has no commits of its own onto
