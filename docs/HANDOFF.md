@@ -12,7 +12,9 @@ audit/archive/<name>.md         handled: the original bytes, then "## Result"
 ```
 
 A handoff can be a task, an audit, a defect report, a decision or an
-instruction. Incoming work is not project memory and not the goal until an
+instruction. Files are UTF-8 without a byte order mark; Windows PowerShell 5.1
+reads such a file as the ANSI code page unless told otherwise
+(`Get-Content -Encoding UTF8`), which garbles every non-ASCII character. Incoming work is not project memory and not the goal until an
 agent takes it on.
 
 ## Rules
@@ -41,6 +43,8 @@ agent takes it on.
 ```
 saipen handoff                         names of what waits and what is taken
 saipen handoff take <name>             claim it, to fold into the current goal
+                                       (refused when no goal is open: a claim outside a
+                                       goal could not be told from one whose session died)
 saipen handoff take <name> --as-goal   claim it and make it the goal, verbatim
                                        (refused while a goal is open, unless --replace;
                                        a handoff already taken is adopted: with no goal
@@ -71,14 +75,16 @@ them is safe to run again:
 
 | left by a crash | settled as |
 |---|---|
-| `x.md` and `x.taken.md`, same bytes | claimed (`x.md` goes); `release x` run again gives it back instead |
+| `x.md` and `x.taken.md`, same bytes | a claim or release that never returned, so nobody holds it: waiting (`x.taken.md` goes); `take x` run again succeeds |
 | `x.md` or `x.taken.md` whose exact text is already archived with a result | handled (the leftover goes); `done x` run again says "already archived" |
 | a claim without the goal `take --as-goal` was about to write | `cc` lists it as taken by a stopped session; `take x --as-goal` adopts it |
 
 Until a command settles them, the brief, `cc` and `saipen json` already show
 these states as they will be settled. Two files with different contents are
 never removed: `x.md` and `x.taken.md` that differ both stay, and the taken
-one is finished first. Two agents running `done` at once archive the handoff
+one is finished first. A handoff that merely starts like an archived one is
+not mistaken for it: the archive must hold its full text and exactly one
+result after it. `x.taken` is read as the taken file of `x`. Two agents running `done` at once archive the handoff
 once; the second is told its result was not added.
 
 The inbox folders are outside the check fingerprint: delivering, claiming or

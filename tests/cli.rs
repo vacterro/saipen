@@ -1063,15 +1063,34 @@ fn ingest(p: &Proj) -> Vec<String> {
 fn an_interrupted_inbox_move_is_finished_never_duplicated() {
     let p = Proj::new(false);
     p.ok(&["init"]);
+    p.ok(&["goal", "set", "work through the inbox"]);
     let i = p.root.join("audit/ingest");
 
-    // claim interrupted between link and unlink: both names, one file
+    // claim interrupted between link and unlink: both names, one file. The
+    // claim never returned, so nobody holds it: it waits.
     p.write("audit/ingest/task.md", "# task\nport it\n");
     fs::hard_link(i.join("task.md"), i.join("task.taken.md")).unwrap();
-    assert!(p.ok(&["handoff"]).contains("taken    audit/ingest/task.taken.md") && !p.ok(&["handoff"]).contains("waiting"));
+    let l = p.ok(&["handoff"]);
+    assert!(l.contains("waiting  audit/ingest/task.md") && !l.contains("taken "), "{}", l);
     p.ok(&["handoff", "done", "task", "--result", "ported"]);
     assert!(ingest(&p).is_empty(), "the leftover name must not come back as pending: {:?}", ingest(&p));
     assert!(!p.ok(&[]).contains("Incoming handoffs"));
+    // the interrupted claim run again succeeds
+    p.write("audit/ingest/again.md", "again\n");
+    fs::hard_link(i.join("again.md"), i.join("again.taken.md")).unwrap();
+    p.ok(&["handoff", "take", "again"]);
+    assert_eq!(ingest(&p), ["again.taken.md"]);
+    // `x.taken` names the taken file of x
+    p.ok(&["handoff", "done", "again.taken", "--result", "done"]);
+    assert!(ingest(&p).is_empty() && p.read("audit/archive/again.md").starts_with("again\n"));
+    // a handoff that merely starts like an archived one is not taken for it
+    p.write("audit/archive/pre.md", "foo\n---\n\n## Result (2026-01-01T00:00:00Z)\n\nquoted\n\n---\n\n## Result (2026-01-02T00:00:00Z)\n\nreal\n");
+    p.write("audit/ingest/pre.md", "foo\n");
+    assert!(p.ok(&["handoff"]).contains("waiting  audit/ingest/pre.md"));
+    p.ok(&["handoff", "take", "pre"]);
+    p.ok(&["handoff", "release", "pre"]);
+    assert_eq!(ingest(&p), ["pre.md"]);
+    fs::remove_file(i.join("pre.md")).unwrap();
 
     // done interrupted after the archive was written, before the source left
     p.write("audit/ingest/t2.md", "second\n");
@@ -1081,7 +1100,7 @@ fn an_interrupted_inbox_move_is_finished_never_duplicated() {
     assert!(p.ok(&["json"]).contains("\"inbox\":{\"pending\":[],\"taken\":[]}"));
     let o = p.ok(&["handoff", "done", "t2", "--result", "second try"]);
     assert!(o.contains("already archived"), "{}", o);
-    assert!(ingest(&p).is_empty() && inbox_names(&p, "audit/archive") == ["t2.md", "task.md"]);
+    assert!(ingest(&p).is_empty() && inbox_names(&p, "audit/archive").iter().filter(|n| n.starts_with("t2")).count() == 1);
     assert!(p.read("audit/archive/t2.md").ends_with("first try\n"));
 
     // release interrupted (or retried) with both names: it completes
@@ -1135,7 +1154,11 @@ fn bare_cc_recovers_a_handoff_whose_session_died() {
     p.ok(&["init"]);
     p.write("audit/ingest/h.md", "# H\nrename the module\nACCEPT: tests green\n");
     // the claim happened, the goal was never written: a crash in between
-    p.ok(&["handoff", "take", "h"]);
+    fs::rename(p.root.join("audit/ingest/h.md"), p.root.join("audit/ingest/h.taken.md")).unwrap();
+    // a plain claim with no goal open is refused: it could not be told from a dead one
+    p.write("audit/ingest/k.md", "# K\n");
+    assert_eq!(code(&p.run(&["handoff", "take", "k"])), 3);
+    fs::remove_file(p.root.join("audit/ingest/k.md")).unwrap();
     let cc = p.hook_as("UserPromptSubmit", "s1", "cc");
     assert!(cc.contains("taken by a session that stopped") && cc.contains("h") && cc.contains("--as-goal"), "{}", cc);
     p.ok(&["handoff", "take", "h", "--as-goal"]);
@@ -1191,4 +1214,18 @@ fn inbox_bookkeeping_never_invalidates_evidence_or_fakes_progress() {
         p.write("audit/report.md", "a real file next to the inbox\n");
         assert_eq!(code(&p.run(&["goal", "done"])), 3, "audit/ outside the inbox stays in the fingerprint (git: {})", git);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn the_inbox_is_outside_the_fingerprint_in_any_letter_case() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.write("Audit/Ingest/.keep", "");
+    p.ok(&["goal", "set", "g"]);
+    p.ok(&["check", "--", PASS]);
+    p.write("Audit/Ingest/x.md", "a handoff under another letter case\n");
+    p.write("AUDIT/ARCHIVE/y.md", "archived\n");
+    let msg = p.ok(&["goal", "done"]);
+    assert!(msg.contains("PASS"), "{}", msg);
 }

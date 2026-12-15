@@ -13,8 +13,8 @@
 //! moves hold `audit/ingest/.lock`, and each of them first finishes what a
 //! crash left half done (`settle`), so every command is safe to retry:
 //!
-//! - both names with the same bytes: an interrupted claim, the claim wins
-//!   (`release` run again completes an interrupted release instead);
+//! - both names with the same bytes: a claim or a release that never
+//!   returned, so nobody holds it: it waits (the taken name goes);
 //! - a handoff whose exact text already sits in the archive with a result:
 //!   an interrupted `done`, the leftover leaves the inbox.
 //!
@@ -61,12 +61,16 @@ pub fn scan(root: &Path) -> Inbox {
             }
         }
     }
-    // Both names with the same bytes: a claim interrupted, the claim wins.
-    let taken = ib.taken.clone();
-    ib.pending.retain(|p| !(taken.contains(p) && same(&waiting(root, p), &claimed(root, p))));
+    // Both names with the same bytes: a move that never returned, nobody
+    // holds it, it waits. Different bytes: two handoffs, both shown.
+    let pending = ib.pending.clone();
+    ib.taken.retain(|s| !(pending.contains(s) && same(&waiting(root, s), &claimed(root, s))));
     // Already archived with its result: a `done` interrupted.
-    ib.pending.retain(|p| archived(root, p, &waiting(root, p)).is_none());
-    ib.taken.retain(|p| archived(root, p, &claimed(root, p)).is_none());
+    ib.pending.retain(|s| archived(root, s, &waiting(root, s)).is_none());
+    ib.taken.retain(|s| archived(root, s, &claimed(root, s)).is_none());
+    // A writer moved it meanwhile (this read holds no lock): show what is there.
+    ib.pending.retain(|s| waiting(root, s).is_file());
+    ib.taken.retain(|s| claimed(root, s).is_file());
     ib.pending.sort();
     ib.taken.sort();
     ib
@@ -76,6 +80,8 @@ pub fn scan(root: &Path) -> Inbox {
 pub fn stem(name: &str) -> Result<String, String> {
     let n = name.trim();
     let s = n.strip_suffix(TAKEN).or_else(|| n.strip_suffix(".md")).unwrap_or(n);
+    // `x.taken` names the taken file of `x`, never a handoff of its own.
+    let s = s.strip_suffix(".taken").unwrap_or(s);
     if s.is_empty() || s.starts_with('.') || s.contains(['/', '\\', ':']) || s.contains("..") {
         return Err(format!("'{}' is not a handoff name in {}/", name, INGEST));
     }
@@ -157,8 +163,11 @@ fn archived(root: &Path, s: &str, file: &Path) -> Option<PathBuf> {
         let p = if i == 1 { first.clone() } else { dir.join(format!("{}-{}.md", s, i)) };
         let Ok(a) = fs::read(&p) else { return None };
         if let Some(rest) = a.strip_prefix(original.as_slice()) {
-            // `with_result` adds one newline when the original has none.
-            if rest.starts_with(RESULT) || (!original.ends_with(b"\n") && rest.strip_prefix(b"\n").is_some_and(|r| r.starts_with(RESULT))) {
+            // `with_result` adds one newline when the original has none, then
+            // exactly one result: a shorter text that merely starts the same
+            // way leaves a second marker behind and does not match.
+            let rest = if original.ends_with(b"\n") { Some(rest) } else { rest.strip_prefix(b"\n") };
+            if rest.is_some_and(|r| r.starts_with(RESULT) && r.windows(RESULT.len()).filter(|w| *w == RESULT).count() == 1) {
                 return Some(p);
             }
         }
@@ -195,7 +204,7 @@ fn settle(root: &Path) -> Result<(), String> {
         let s = n.strip_suffix(TAKEN).unwrap_or(&n[..n.len() - 3]);
         let (w, c) = (waiting(root, s), claimed(root, s));
         if n.ends_with(TAKEN) && w.is_file() && same(&w, &c) {
-            remove(&w).map_err(|e| format!("{}: {}", w.display(), e))?;
+            remove(&c).map_err(|e| format!("{}: {}", c.display(), e))?;
         }
         for p in [&w, &c] {
             if p.is_file() && archived(root, s, p).is_some() {
@@ -312,12 +321,6 @@ pub fn release(root: &Path, name: &str) -> Result<String, String> {
     let s = stem(name)?;
     let _lock = lock(root)?;
     let (w, c) = (waiting(root, &s), claimed(root, &s));
-    // Both names, same bytes: a release (or claim) interrupted; this one asks
-    // for the release, so the claim goes.
-    if w.is_file() && c.is_file() && same(&w, &c) {
-        remove(&c).map_err(|e| format!("{}: {}", c.display(), e))?;
-        return Ok(s);
-    }
     settle(root)?;
     match move_new(&c, &w) {
         Ok(()) => Ok(s),
@@ -352,12 +355,14 @@ pub fn done(root: &Path, name: &str, result: &str) -> Result<Done, String> {
         return Ok(Done::Already(p));
     }
     settle(root)?;
-    let Some(src) = src else {
-        let a = root.join(ARCHIVE).join(format!("{}.md", s));
-        return match a.is_file() {
-            true => Ok(Done::Already(a)),
-            false => Err(format!("no handoff {} in {}/", s, INGEST)),
-        };
+    let Some(src) = [claimed(root, &s), waiting(root, &s)].into_iter().find(|p| p.is_file()) else {
+        // Gone from the inbox: the newest archive entry of that name.
+        let dir = root.join(ARCHIVE);
+        let newest = (1..1000)
+            .map(|i| if i == 1 { dir.join(format!("{}.md", s)) } else { dir.join(format!("{}-{}.md", s, i)) })
+            .take_while(|p| p.is_file())
+            .last();
+        return newest.map(Done::Already).ok_or_else(|| format!("no handoff {} in {}/", s, INGEST));
     };
     let original = fs::read(&src).map_err(|e| format!("{}: {}", src.display(), e))?;
     let dest = put_new(&root.join(ARCHIVE), &s, &with_result(&original, result), &[])?;

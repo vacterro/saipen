@@ -424,6 +424,14 @@ fn handoff(cli: &Cli) -> Result<i32, Fail> {
             Ok(0)
         }
         "take" => {
+            // With a store, a claim lives inside a goal: otherwise nobody could
+            // tell a live claim from one whose session died (`--as-goal` adopts those).
+            if let Some(st) = Store::find(&cwd()) {
+                if !goal::load_goal(&st).is_some_and(|g| goal::is_open(&g) || g.get("status") == Some("blocked")) {
+                    println!("REFUSED: no goal is open here. Take it on with `saipen handoff take <name> --as-goal`: it becomes the goal and survives a crash.");
+                    return Ok(3);
+                }
+            }
             let (s, path) = inbox::take(&root, name()?, false)?;
             println!("handoff {} taken: read {} and fold it into the current work", s, path.display());
             Ok(0)

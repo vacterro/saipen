@@ -73,7 +73,16 @@ pub fn git_head(root: &Path) -> Option<String> {
 /// Outside the fingerprint: SAIPEN's store and the SAIHANDOFF inbox
 /// (`audit/ingest/`, `audit/archive/`): delivering, claiming or archiving a
 /// handoff is bookkeeping, not a change to the code a check ran on.
+/// File systems that ignore case (Windows, macOS) may hold it as `Audit/Ingest`.
+#[cfg(any(windows, target_os = "macos"))]
+const EXCLUDES: [&str; 3] = [":(exclude).saipen0", ":(exclude,icase)audit/ingest", ":(exclude,icase)audit/archive"];
+#[cfg(not(any(windows, target_os = "macos")))]
 const EXCLUDES: [&str; 3] = [":(exclude).saipen0", ":(exclude)audit/ingest", ":(exclude)audit/archive"];
+
+fn is_inbox(rel: &str) -> bool {
+    let fold = cfg!(any(windows, target_os = "macos"));
+    [crate::inbox::INGEST, crate::inbox::ARCHIVE].iter().any(|d| if fold { rel.eq_ignore_ascii_case(d) } else { rel == *d })
+}
 const MAX_FILES: usize = 200_000;
 
 /// Directories a non-git fingerprint never enters: version control, SAIPEN
@@ -220,7 +229,7 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) -> Result<
         let t = e.file_type().map_err(|e| format!("cannot stat {}: {}", p.display(), e))?;
         let rel = p.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
         if t.is_dir() {
-            if !SKIP_DIRS.contains(&name.as_str()) && rel != crate::inbox::INGEST && rel != crate::inbox::ARCHIVE {
+            if !SKIP_DIRS.contains(&name.as_str()) && !is_inbox(&rel) {
                 walk(root, &p, out, depth + 1)?;
             }
         } else if t.is_symlink() {
