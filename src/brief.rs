@@ -172,7 +172,9 @@ pub fn render(st: &Store) -> String {
     let configured = check::configured(st);
     let runs = check::runs(st);
     if !configured.is_empty() || !runs.is_empty() {
-        let fp = check::fingerprint(&st.root);
+        // The tree is only fingerprinted when there is a run to judge (it
+        // costs a few git calls).
+        let fp = if runs.is_empty() { Err(String::new()) } else { check::fingerprint(&st.root) };
         let state = |r: &check::Run| -> String {
             let verdict = if r.exit == 0 { "PASS" } else { "FAIL" };
             match &fp {

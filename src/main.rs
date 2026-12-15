@@ -453,7 +453,7 @@ fn snapshot_json(st: &Store) -> String {
             )
         })
         .collect();
-    let ev = goal::evidence(st);
+    let ev = goal::evidence_at(st, &fp);
     format!(
         "{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":true,\"root\":{},\"goal\":{},\"checkpoint\":{},\"memory\":[{}],\"tree\":{},\"checks_configured\":[{}],\"checks_recent\":[{}],\"evidence\":{{\"proof\":[{}],\"problems\":[{}]}}}}",
         json::esc(env!("CARGO_PKG_VERSION")),

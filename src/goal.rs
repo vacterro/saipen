@@ -210,11 +210,16 @@ pub struct Evidence {
 /// on the current tree, at least one passed and none failed (an earlier pass
 /// never hides a later failure of the same command).
 pub fn evidence(st: &Store) -> Evidence {
+    evidence_at(st, &check::fingerprint(&st.root))
+}
+
+/// `evidence` against a fingerprint the caller already took.
+pub fn evidence_at(st: &Store, tree: &Result<String, String>) -> Evidence {
     let configured = check::configured(st);
     let runs = check::runs(st);
     let mut ev = Evidence { proof: Vec::new(), problems: Vec::new() };
-    let fp = match check::fingerprint(&st.root) {
-        Ok(fp) => fp,
+    let fp = match tree {
+        Ok(fp) => fp.clone(),
         Err(why) => {
             ev.problems.push(format!("cannot fingerprint the working tree ({}), so no check can be tied to it", why));
             return ev;
