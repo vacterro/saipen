@@ -27,10 +27,13 @@ Instal Rust 1.89 atau lebih baru. Tiga perintah pertama mengunduh dan memasang S
 git clone https://github.com/vacterro/saipen.git
 cd saipen
 cargo install --path .
-# In your own project directory:
+```
+
+Di direktori proyek Anda (ganti contoh tujuan dengan tujuan Anda):
+
+```sh
 saipen init
 saipen goal set "Improve the parser" --accept "all fixtures pass"
-saipen checkpoint --done "lexer updated" --next "expression parser"
 ```
 
 ```sh

@@ -27,10 +27,13 @@ Rust 1.89 veya daha yenisini kurun. İlk üç komut SAIPEN'i indirip kurar; ard�
 git clone https://github.com/vacterro/saipen.git
 cd saipen
 cargo install --path .
-# In your own project directory:
+```
+
+Kendi proje dizininizde (örnek hedefi kendi hedefinizle değiştirin):
+
+```sh
 saipen init
 saipen goal set "Improve the parser" --accept "all fixtures pass"
-saipen checkpoint --done "lexer updated" --next "expression parser"
 ```
 
 ```sh

@@ -27,10 +27,13 @@
 git clone https://github.com/vacterro/saipen.git
 cd saipen
 cargo install --path .
-# In your own project directory:
+```
+
+在自己的專案目錄中執行（將範例目標換成自己的目標）：
+
+```sh
 saipen init
 saipen goal set "Improve the parser" --accept "all fixtures pass"
-saipen checkpoint --done "lexer updated" --next "expression parser"
 ```
 
 ```sh

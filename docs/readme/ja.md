@@ -27,10 +27,13 @@ Rust 1.89 以降を用意してください。最初の3つのコマンドで取
 git clone https://github.com/vacterro/saipen.git
 cd saipen
 cargo install --path .
-# In your own project directory:
+```
+
+自分のプロジェクトのディレクトリで実行します（目標は自分のものに置き換えてください）：
+
+```sh
 saipen init
 saipen goal set "Improve the parser" --accept "all fixtures pass"
-saipen checkpoint --done "lexer updated" --next "expression parser"
 ```
 
 ```sh

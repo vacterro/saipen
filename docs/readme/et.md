@@ -27,10 +27,13 @@ Paigalda Rust 1.89 või uuem. Käivita esimesed kolm käsku lähtekoodi kataloog
 git clone https://github.com/vacterro/saipen.git
 cd saipen
 cargo install --path .
-# In your own project directory:
+```
+
+Oma projekti kataloogis (asenda näidiseesmärk enda omaga):
+
+```sh
 saipen init
 saipen goal set "Improve the parser" --accept "all fixtures pass"
-saipen checkpoint --done "lexer updated" --next "expression parser"
 ```
 
 ```sh

@@ -27,10 +27,13 @@ Installa Rust 1.89 o successivo. I primi tre comandi scaricano e installano SAIP
 git clone https://github.com/vacterro/saipen.git
 cd saipen
 cargo install --path .
-# In your own project directory:
+```
+
+Nella cartella del tuo progetto (sostituisci l’obiettivo di esempio con il tuo):
+
+```sh
 saipen init
 saipen goal set "Improve the parser" --accept "all fixtures pass"
-saipen checkpoint --done "lexer updated" --next "expression parser"
 ```
 
 ```sh

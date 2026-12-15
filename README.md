@@ -42,10 +42,13 @@ You need [Rust 1.89 or newer](https://rustup.rs/) and Git. Install the CLI from 
 git clone https://github.com/vacterro/saipen.git
 cd saipen
 cargo install --path .
-# In your own project directory:
+```
+
+In your own project directory (replace the example goal with your own):
+
+```sh
 saipen init
 saipen goal set "Improve the parser" --accept "all fixtures pass"
-saipen checkpoint --done "lexer updated" --next "expression parser"
 ```
 
 After installing, switch to your own project before running `saipen init`. If you already have another SAIPEN generation on your PATH, use the exact new executable path instead.
