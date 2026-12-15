@@ -64,6 +64,10 @@ path you call; never by comparing version numbers across generations.
 }
 ```
 
+The snapshot is taken under the store lock, so it never shows half of a
+concurrent write; `checkpoint` is always the checkpoint of the `goal` in the
+same snapshot (`checkpoint.goal == goal.id`, or `checkpoint` empty).
+
 Without a store: `{"schema":"saipen.v1","version":"0.0.1","present":false}`.
 `goal` is `null` when none was ever set. Unknown fields may be added within
 `saipen.v1`; a field is never removed or changes meaning without a new schema.
@@ -84,6 +88,13 @@ saipen check [-- <command>]
 saipen goal done [--evidence E] | block "<why>" | pause | resume
 ```
 
+Every write about a goal (`checkpoint`, `goal done|block|pause|resume`)
+accepts `--goal <id>`: when that goal is no longer current the write is
+refused with exit `3` and nothing is written. A program or agent acting for
+a goal it read earlier (from `saipen json` or the brief) must pass its id, so
+a replacement goal never inherits its checkpoint or its completion. Every
+command text SAIPEN itself generates (brief, `cc`, Stop hook) already does.
+
 ## Files (`.saipen0/`)
 
 Plain UTF-8 markdown, LF, readable and editable by hand. Readers should
@@ -102,3 +113,10 @@ prefer `saipen json`; the file layout may change between schemas.
 Machine-local, git-ignored: `.lock`, `.stop-guard`, `checks.log`, `last-check.log`, `import/`.
 Writers take an exclusive OS lock on `.lock` for each read-modify-write; a program
 that edits files directly should do the same or use the CLI. Check evidence is bound to a tree fingerprint, so a fresh clone re-earns it.
+The fingerprint covers what git does not ignore, nested repositories and
+initialized submodules (four levels), and the contents of tracked files
+flagged `assume-unchanged`/`skip-worktree`; it does not cover ignored files,
+`.saipen0/`, uninitialized submodules, or what git is configured to misreport.
+
+Disable a project without losing anything: rename `.saipen0/` to
+`.saipen0-off/` (rename back to re-enable). Never delete it.

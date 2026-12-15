@@ -52,6 +52,16 @@ changed, or a tree that cannot be fingerprinted (an unreadable file, a failing
 git), is never evidence. `--override "why"` closes anyway; the goal then says
 `closed_by: override` and `history.md` records `DONE-OVERRIDE`.
 
+What the tree fingerprint sees: in a git work tree, everything git does not
+ignore (tracked changes, untracked files, nested repositories and initialized
+submodules up to four levels deep) plus the contents of tracked files flagged
+`assume-unchanged` or `skip-worktree`, which `git diff` would hide. It does not
+see ignored files, `.saipen0/` itself, uninitialized submodules, or changes
+git is configured to misreport (a faulty fsmonitor, a clean filter that drops
+content). Outside git it reads every file except well-known build and cache
+directories. A check proves what its command tested on that tree, nothing
+more.
+
 Long objectives: `saipen goal set - < handoff.md` reads the objective from
 stdin; the brief shows the first 6000 characters and points at the rest.
 
@@ -69,6 +79,12 @@ three hooks, all silent in projects without `.saipen0/`:
   changed lets the model stop. Timestamps never count as progress. This runs
   inside the host session only: when the session ends nothing continues, and
   the next session resumes from the checkpoint (`cc`).
+- Every instruction these hooks and the brief give names the goal id
+  (`saipen checkpoint --goal <id>`, `saipen goal done --goal <id>`, ...). If
+  another session replaces the goal, a session still acting on the old one
+  is refused (exit 3, nothing written) instead of filing its checkpoint or
+  completion under the new goal; the Stop text names the open goal so a
+  model can see it is not its own.
 - UserPromptSubmit: the chat shortcut `cc` (or `сс`). `cc` resumes the goal
   and carries it to the end, until it is done and clean; `cc <text>` records
   `<text>` verbatim as the goal and carries it to the end. `cc all`,
@@ -97,6 +113,15 @@ every skipped file with the reason. Both generations can live in one project:
 `.saipen0/`, `SAIPEN0_HOME` (default `~/.saipen0`) and its own binary. Call
 the generation you want by its executable path; the brief names the exact
 binary when the `saipen` on PATH is the old one.
+
+## Turning it off
+
+Rename `.saipen0/` to `.saipen0-off/`. SAIPEN 0.x and its hooks go silent
+there, the 8.x guard stops standing down, and every goal, checkpoint, memory
+entry and history line stays on disk; rename it back to return. Remove the
+three `saipen ... hook claude` entries from `.claude/settings.local.json` only
+if you want them gone for good; leave the rest of that file alone. Never
+delete `.saipen0/` to roll back.
 
 ## What was deliberately left out
 

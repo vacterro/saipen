@@ -17,8 +17,18 @@ No path, directory or hook name is shared, so both run on one machine. The
 version reset is safe because nothing compares versions across generations:
 legacy tools fail loudly on a 0.0.1 tree (no `tools/saipen.py`, no
 `saipen/BOOT.md`) and an existing legacy clone cannot fast-forward onto the
-unrelated 0.0.1 history. Rollback for a project = delete `.saipen0/` (and its
-hooks file); its `.saipen/` was never written.
+unrelated 0.0.1 history.
+
+Rollback for a project disables the integration and keeps the memory it
+gathered: rename `.saipen0/` to `.saipen0-off/`. The 0.x hooks go silent
+(they look for `.saipen0/` only), the 8.x guard resumes (it stands down only
+while `.saipen0/` exists), and goal, checkpoint, memory, history and check
+log stay on disk as plain markdown. `.saipen/` was never written by 0.x, so
+8.x continues exactly where it stopped. Optionally remove the
+`saipen ... hook claude` entries from `.claude/settings.local.json` (edit the
+entries, do not delete the file: it may hold other settings). To return,
+rename the directory back. Never delete `.saipen0/` as a rollback step: it
+holds knowledge recorded since the switch that exists nowhere else.
 
 The 8.x guard hook (from `legacy/8.x` f21905a00, installed 2026-12-15 in
 `~/.claude/hooks`, `~/.codex/hooks`, `~/.zcode/hooks`) stays silent in any

@@ -88,8 +88,12 @@ const SKIP_DIRS: &[&str] = &[
 ///
 /// Scope: what git does not ignore, plus every nested repository it finds
 /// (untracked ones and initialized submodules), up to `MAX_NESTING` levels
-/// deep; deeper nesting is an error, never a silent gap. Ignored files are
-/// outside the project by its own definition.
+/// deep; deeper nesting is an error, never a silent gap. Tracked files flagged
+/// assume-unchanged or skip-worktree are hashed by content (`hidden`).
+/// Outside the fingerprint, by design: ignored files (outside the project by
+/// its own definition), `.saipen0/`, uninitialized submodules, and anything
+/// git itself is configured to misreport (a faulty fsmonitor, clean filters
+/// that drop content).
 pub fn fingerprint(root: &Path) -> Result<String, String> {
     let mut h = Fnv::new();
     let in_git = git(root, &["rev-parse", "--is-inside-work-tree"]).map(|o| o.starts_with(b"true")).unwrap_or(false);
@@ -134,6 +138,7 @@ fn git_tree(root: &Path, h: &mut Fnv, depth: usize) -> Result<(), String> {
     let diff = git(root, &["diff", &base, "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--", ".", EXCLUDE])
         .ok_or_else(|| format!("git diff failed in {}", root.display()))?;
     h.update(&diff);
+    hidden(root, h)?;
     let others = git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", ".", EXCLUDE])
         .ok_or_else(|| format!("git ls-files failed in {}", root.display()))?;
     let mut nested = submodules(root);
@@ -156,6 +161,30 @@ fn git_tree(root: &Path, h: &mut Fnv, depth: usize) -> Result<(), String> {
         h.update(rel.as_bytes());
         h.update(b"\0");
         git_tree(&root.join(&rel), h, depth + 1)?;
+    }
+    Ok(())
+}
+
+/// Tracked files git is told not to look at (`update-index --assume-unchanged`
+/// or `--skip-worktree`): `git diff` never reports their changes, so their
+/// current contents are hashed directly. Usually none or a handful; a flagged
+/// file that is absent (sparse checkout) counts as absent.
+fn hidden(root: &Path, h: &mut Fnv) -> Result<(), String> {
+    let listed = git(root, &["ls-files", "-v", "-z", "--", ".", EXCLUDE]).ok_or_else(|| format!("git ls-files -v failed in {}", root.display()))?;
+    for entry in listed.split(|b| *b == 0).filter(|e| e.len() > 2) {
+        let (tag, name) = (entry[0], &entry[2..]);
+        if !(tag.is_ascii_lowercase() || tag == b'S') {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(name).to_string();
+        h.update(b"\0hidden\0");
+        h.update(name);
+        h.update(b"\0");
+        match store::patient(|| std::fs::read(root.join(&rel))) {
+            Ok(bytes) => h.update(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => h.update(b"\0absent"),
+            Err(e) => return Err(format!("cannot read {}: {}", rel, e)),
+        }
     }
     Ok(())
 }

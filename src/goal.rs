@@ -50,19 +50,40 @@ pub fn closed_by(g: &Doc) -> Option<&str> {
 /// The checkpoint of the current goal; empty when the file belongs to
 /// another goal or there is none.
 pub fn load_state(st: &Store) -> Doc {
+    load_state_of(st, load_goal(st).as_ref())
+}
+
+/// The checkpoint of the goal `g` the caller already read: a reader that
+/// shows both never pairs one goal with another goal's checkpoint, even
+/// while `goal set` replaces them.
+pub fn load_state_of(st: &Store, g: Option<&Doc>) -> Doc {
     let s = st.read(STATE).map(|t| Doc::parse(&t)).unwrap_or_default();
-    let owner = s.get("goal").unwrap_or("");
-    match load_goal(st) {
-        Some(g) if owner != id(&g) => Doc::default(),
+    match g {
+        Some(g) if s.get("goal").unwrap_or("") != id(g) => Doc::default(),
         _ => s,
     }
+}
+
+/// SAIPEN's own command text with every goal write bound to goal `gid`, so
+/// a session that acts on it after another goal replaced this one is
+/// refused instead of writing into the successor. Never for user text.
+pub fn bind(template: &str, gid: &str) -> String {
+    if gid.is_empty() {
+        return template.to_string();
+    }
+    let mut t = template.to_string();
+    for cmd in ["saipen checkpoint", "saipen goal done", "saipen goal block", "saipen goal pause"] {
+        t = t.replace(cmd, &format!("{} --goal {}", cmd, gid));
+    }
+    t
 }
 
 pub fn next(s: &Doc) -> String {
     store::section(&s.body, "Next")
 }
 
-fn headline(g: &Doc) -> String {
+/// First line of the objective, at most 100 characters.
+pub fn headline(g: &Doc) -> String {
     let o = objective(g);
     let first = o.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     if first.chars().count() > 100 {

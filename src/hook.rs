@@ -88,17 +88,19 @@ pub fn prompt_shortcut(st: &Store, prompt: &str) -> Option<String> {
             if let Err(e) = goal::set(st, &text, &[], &[], false) {
                 return Some(format!("SAIPEN cc: could not record the goal ({}). Treat the text after `cc` as the goal anyway.", e));
             }
-            Some(brief::with_exe(shortcuts::NEW_GOAL))
+            let gid = goal::load_goal(st).map(|g| goal::id(&g)).unwrap_or_default();
+            Some(brief::with_exe(&goal::bind(&shortcuts::new_goal(&gid), &gid)))
         }
         shortcuts::Cc::Resume => {
-            let resumable = goal::load_goal(st).map(|g| g.get("status") != Some("done")).unwrap_or(false);
-            if !resumable {
+            let current = goal::load_goal(st).filter(|g| g.get("status") != Some("done"));
+            let Some(g) = current else {
                 return Some(brief::with_exe("SAIPEN cc: there is no open goal. Continue the work in progress from this conversation; if it spans sessions, record it with `saipen goal set \"...\"`."));
-            }
+            };
             let _ = goal::set_flag(st, Some("open"), Some("on"), None);
             // An explicit `cc` restarts the progress judgement.
             let _ = std::fs::remove_file(st.path(GUARD));
-            Some(brief::with_exe(shortcuts::RESUME))
+            let gid = goal::id(&g);
+            Some(brief::with_exe(&goal::bind(&shortcuts::resume(&gid), &gid)))
         }
     }
 }
@@ -184,7 +186,7 @@ pub fn stop_decision(st: &Store) -> Option<String> {
     if !goal::is_open(&g) || g.get("auto") == Some("off") {
         return None;
     }
-    let state = goal::load_state(st);
+    let state = goal::load_state_of(st, Some(&g));
     let next = goal::next(&state);
     if next.trim().is_empty() {
         return None;
@@ -210,11 +212,21 @@ pub fn stop_decision(st: &Store) -> Option<String> {
     guard.talk = talk;
     guard.nudges += 1;
     guard.save(st);
-    let how = brief::with_exe(
-        "Keep working toward the goal. Record progress with `saipen checkpoint`. \
+    let gid = goal::id(&g);
+    let how = brief::with_exe(&goal::bind(
+        "Keep working toward this goal. Record progress with `saipen checkpoint`. \
          When it is achieved and verified, run `saipen goal done`. If only a genuine external \
          dependency blocks you, run `saipen goal block \"<what and who>\"`. If the user asked \
-         you to stop or pause, run `saipen goal pause`.",
-    );
-    Some(format!("SAIPEN: the goal is still open. Checkpointed next step: {}\n{}", store::one_line(&next), how))
+         you to stop or pause, run `saipen goal pause`. If this is not the goal you were working \
+         on, another session replaced yours: do not carry your work into this one; read `saipen goal` \
+         and tell the user.",
+        &gid,
+    ));
+    Some(format!(
+        "SAIPEN: goal {} is still open: {}\nCheckpointed next step: {}\n{}",
+        gid,
+        goal::headline(&g),
+        store::one_line(&next),
+        how
+    ))
 }

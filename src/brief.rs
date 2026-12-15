@@ -102,16 +102,19 @@ pub fn render(st: &Store) -> String {
         o.push_str("The voice never changes code, commands, file contents, JSON, evidence or explicit user instructions.\n\n");
     }
 
-    match goal::load_goal(st) {
+    // One read of the goal for the whole brief: the checkpoint and the
+    // command lines below all belong to this very goal.
+    let current = goal::load_goal(st);
+    match &current {
         None => o.push_str(&with_exe("## Goal\nnone. For work that spans sessions, record it: saipen goal set \"<objective>\" [--accept \"...\"]\n\n")),
         Some(g) => {
             let status = g.get("status").unwrap_or("?");
             let auto = if g.get("auto") == Some("off") { ", manual" } else { "" };
-            o.push_str(&format!("## Goal ({}{}, set {}, id {})\n", status, auto, store::age(g.get("created").unwrap_or("")), goal::id(&g)));
+            o.push_str(&format!("## Goal ({}{}, set {}, id {})\n", status, auto, store::age(g.get("created").unwrap_or("")), goal::id(g)));
             if let Some(b) = g.get("blocked") {
                 o.push_str(&format!("BLOCKED: {}\n", b));
             }
-            let obj = goal::objective(&g);
+            let obj = goal::objective(g);
             if obj.len() > OBJECTIVE_CAP {
                 let mut cut = OBJECTIVE_CAP;
                 while !obj.is_char_boundary(cut) {
@@ -128,7 +131,7 @@ pub fn render(st: &Store) -> String {
                 o.push_str(&obj);
                 o.push('\n');
             }
-            for (label, items) in [("Constraints", goal::constraints(&g)), ("Acceptance", goal::acceptance(&g))] {
+            for (label, items) in [("Constraints", goal::constraints(g)), ("Acceptance", goal::acceptance(g))] {
                 if !items.is_empty() {
                     o.push_str(&format!("{}:\n", label));
                     for i in items {
@@ -138,7 +141,7 @@ pub fn render(st: &Store) -> String {
             }
             o.push('\n');
             if status == "open" || status == "blocked" {
-                let s = goal::load_state(st);
+                let s = goal::load_state_of(st, Some(g));
                 o.push_str(&format!("## Checkpoint ({})\n", store::age(s.get("updated").unwrap_or(""))));
                 let next = store::section(&s.body, "Next");
                 o.push_str(&format!("Next: {}\n", if next.is_empty() { "(not recorded)" } else { next.as_str() }));
@@ -199,13 +202,8 @@ pub fn render(st: &Store) -> String {
     }
     // Writes name the goal they belong to, so a late one is refused once
     // another goal has replaced it.
-    let tools = match goal::load_goal(st).filter(goal::is_open) {
-        Some(g) => {
-            let gid = goal::id(&g);
-            TOOLS
-                .replace("checkpoint --next", &format!("checkpoint --goal {} --next", gid))
-                .replace("goal done [", &format!("goal done --goal {} [", gid))
-        }
+    let tools = match current.as_ref().filter(|g| goal::is_open(g) || g.get("status") == Some("blocked")) {
+        Some(g) => goal::bind(TOOLS, &goal::id(g)),
         None => TOOLS.to_string(),
     };
     o.push_str(&with_exe(&tools));

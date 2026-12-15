@@ -247,7 +247,14 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
         "json" => {
             match Store::find(&cwd()) {
                 None => println!("{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":false}}", json::esc(env!("CARGO_PKG_VERSION"))),
-                Some(st) => println!("{}", snapshot_json(&st)),
+                Some(st) => {
+                    // Under the store lock every writer's read-modify-write
+                    // is either wholly in the snapshot or wholly out of it.
+                    // Without it (read-only store, lock held for over 20 s)
+                    // goal and checkpoint still come from one goal read.
+                    let _lock = st.lock().ok();
+                    println!("{}", snapshot_json(&st));
+                }
             }
             Ok(0)
         }
@@ -381,7 +388,7 @@ fn init(cli: &Cli) -> Result<i32, Fail> {
     }
     if root.join(".saipen").is_dir() {
         println!("legacy .saipen/ found: untouched. To bring its knowledge over: saipen import-legacy");
-        println!("8.x hooks (guard of 2026-12-15 or later) stand down here while .saipen0/ exists; rollback: remove .saipen0/");
+        println!("8.x hooks (guard of 2026-12-15 or later) stand down here while .saipen0/ exists; rollback without losing memory: rename .saipen0/ to .saipen0-off/ (rename back to return)");
     }
     if cli.flag("--claude") {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -428,25 +435,26 @@ fn entry_json(e: &memory::Entry, score: Option<u32>, body: bool) -> String {
 fn snapshot_json(st: &Store) -> String {
     let jlist = |v: &[String]| v.iter().map(|x| json::esc(x)).collect::<Vec<_>>().join(",");
     let opt = |v: Option<&str>| v.map(json::esc).unwrap_or_else(|| "null".into());
-    let goal = match goal::load_goal(st) {
+    let current = goal::load_goal(st);
+    let goal = match &current {
         None => "null".to_string(),
         Some(g) => format!(
             "{{\"id\":{},\"status\":{},\"auto\":{},\"created\":{},\"updated\":{},\"objective\":{},\"constraints\":[{}],\"acceptance\":[{}],\"blocked\":{},\"closed\":{},\"closed_by\":{},\"evidence\":{}}}",
-            json::esc(&goal::id(&g)),
+            json::esc(&goal::id(g)),
             json::esc(g.get("status").unwrap_or("")),
             g.get("auto") != Some("off"),
             json::esc(g.get("created").unwrap_or("")),
             json::esc(g.get("updated").unwrap_or("")),
-            json::esc(&goal::objective(&g)),
-            jlist(&goal::constraints(&g)),
-            jlist(&goal::acceptance(&g)),
+            json::esc(&goal::objective(g)),
+            jlist(&goal::constraints(g)),
+            jlist(&goal::acceptance(g)),
             opt(g.get("blocked")),
             opt(g.get("closed")),
-            opt(goal::closed_by(&g)),
+            opt(goal::closed_by(g)),
             opt(g.get("evidence")),
         ),
     };
-    let s = goal::load_state(st);
+    let s = goal::load_state_of(st, current.as_ref());
     let list = |name: &str| jlist(&store::bullets(&store::section(&s.body, name)));
     let state = format!(
         "{{\"goal\":{},\"updated\":{},\"head\":{},\"next\":{},\"done\":[{}],\"notes\":[{}]}}",

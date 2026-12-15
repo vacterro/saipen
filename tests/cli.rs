@@ -112,12 +112,20 @@ fn init_is_non_destructive_and_leaves_legacy_alone() {
     p.write(".saipen/STATE.md", "legacy state\n");
     let first = p.ok(&["init"]);
     assert!(first.contains("legacy .saipen/ found: untouched"));
-    assert!(first.contains("stand down here while .saipen0/ exists; rollback: remove .saipen0/"));
+    assert!(first.contains("stand down here while .saipen0/ exists; rollback without losing memory: rename .saipen0/ to .saipen0-off/"));
+    assert!(!first.contains("remove .saipen0"), "rollback advice must never delete memory");
     p.write(".saipen0/checks", "custom\n");
     let second = p.ok(&["init"]);
     assert!(second.contains("nothing overwritten"));
     assert_eq!(p.read(".saipen0/checks"), "custom\n");
     assert_eq!(p.read(".saipen/STATE.md"), "legacy state\n");
+    // the advised rollback disables 0.x and keeps everything it learned
+    p.ok(&["remember", "learned during the pilot", "--body", "keep me"]);
+    fs::rename(p.root.join(".saipen0"), p.root.join(".saipen0-off")).unwrap();
+    assert!(p.ok(&["json"]).contains("\"present\":false"));
+    assert_eq!(p.hook("SessionStart"), "", "hooks are silent while rolled back");
+    fs::rename(p.root.join(".saipen0-off"), p.root.join(".saipen0")).unwrap();
+    assert!(p.ok(&["recall", "pilot"]).contains("keep me"));
 }
 
 #[test]
@@ -815,6 +823,100 @@ fn a_second_change_inside_a_dirty_submodule_invalidates_evidence() {
     // git itself only says "sub is dirty", the same text both times
     p.write("sub/lib.txt", "v3\n");
     assert_eq!(code(&p.run(&["goal", "done"])), 3, "a second change inside the submodule went unseen");
+    p.ok(&["check", "--", PASS]);
+    p.ok(&["goal", "done"]);
+}
+
+// ------------------------------------------------ SAIHANDOFF XXI regressions
+
+/// The id in `"<key>":{"id":"..."` / `"<key>":{"goal":"..."` of a snapshot.
+fn field_after(j: &str, prefix: &str) -> String {
+    let i = j.find(prefix).unwrap_or_else(|| panic!("{} not in {}", prefix, j)) + prefix.len();
+    j[i..].split('"').next().unwrap().to_string()
+}
+
+#[test]
+fn generated_instructions_bind_every_write_to_their_goal() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    let o = p.hook_prompt("UserPromptSubmit", "cc port the parser");
+    let a = goal_id(&p);
+    for cmd in ["checkpoint", "goal done", "goal block"] {
+        assert!(o.contains(&format!("{} --goal {}", cmd, a)), "cc text leaves `{}` unbound: {}", cmd, o);
+    }
+    let stop = p.hook("Stop");
+    assert!(stop.contains(&format!("goal {} is still open", a)) && stop.contains("port the parser"), "{}", stop);
+    for cmd in ["checkpoint", "goal done", "goal block", "goal pause"] {
+        assert!(stop.contains(&format!("{} --goal {}", cmd, a)), "Stop text leaves `{}` unbound: {}", cmd, stop);
+    }
+    let brief = p.ok(&["brief"]);
+    for cmd in ["checkpoint", "goal done", "goal block", "goal pause"] {
+        assert!(brief.contains(&format!("{} --goal {}", cmd, a)), "brief leaves `{}` unbound: {}", cmd, brief);
+    }
+    p.ok(&["goal", "pause", "--goal", &a]);
+    assert!(p.hook_prompt("UserPromptSubmit", "cc").contains(&format!("goal done --goal {}", a)));
+    // another session replaces the goal; the first session's instructions
+    // now name a goal that is gone, and acting on them changes nothing
+    p.ok(&["goal", "set", "goal B"]);
+    for args in [&["checkpoint", "--goal", &a, "--done", "A work"][..], &["goal", "done", "--goal", &a, "--evidence", "A verified"], &["goal", "pause", "--goal", &a]] {
+        assert_eq!(code(&p.run(args)), 3, "{:?}", args);
+    }
+    let j = p.ok(&["json"]);
+    assert!(!j.contains("A work") && !j.contains("A verified") && j.contains("\"auto\":true"), "{}", j);
+}
+
+#[test]
+fn json_never_pairs_a_goal_with_another_goals_checkpoint() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "g0"]);
+    let exe = env!("CARGO_BIN_EXE_saipen");
+    let root = p.root.clone();
+    let writer = std::thread::spawn(move || {
+        for i in 1..=25 {
+            let ok = Command::new(exe)
+                .args(["goal", "set", &format!("g{}", i)])
+                .current_dir(&root)
+                .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap())
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok);
+        }
+    });
+    let mut reads = 0;
+    while !writer.is_finished() || reads == 0 {
+        let j = p.ok(&["json"]);
+        let g = field_after(&j, "\"goal\":{\"id\":\"");
+        let c = field_after(&j, "\"checkpoint\":{\"goal\":\"");
+        assert_eq!(g, c, "snapshot pairs goal {} with the checkpoint of {}: {}", g, c, j);
+        reads += 1;
+    }
+    writer.join().unwrap();
+    assert!(reads > 1);
+}
+
+#[test]
+fn changes_git_is_told_to_ignore_still_invalidate_evidence() {
+    let p = Proj::new(true);
+    p.write("cfg.txt", "v1\n");
+    p.write("sparse.txt", "s1\n");
+    p.git(&["add", "cfg.txt", "sparse.txt"]);
+    p.git(&["commit", "-q", "-m", "c"]);
+    p.git(&["update-index", "--assume-unchanged", "cfg.txt"]);
+    p.git(&["update-index", "--skip-worktree", "sparse.txt"]);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "g"]);
+    p.ok(&["check", "--", PASS]);
+    p.write("cfg.txt", "v2\n");
+    assert_eq!(code(&p.run(&["goal", "done"])), 3, "an assume-unchanged file changed unseen");
+    p.ok(&["check", "--", PASS]);
+    p.write("sparse.txt", "s2\n");
+    assert_eq!(code(&p.run(&["goal", "done"])), 3, "a skip-worktree file changed unseen");
+    p.ok(&["check", "--", PASS]);
+    fs::remove_file(p.root.join("sparse.txt")).unwrap();
+    assert_eq!(code(&p.run(&["goal", "done"])), 3, "a skip-worktree file vanished unseen");
     p.ok(&["check", "--", PASS]);
     p.ok(&["goal", "done"]);
 }

@@ -55,13 +55,25 @@ fn split(s: &str) -> (&str, &str) {
     }
 }
 
-pub const RESUME: &str = "SAIPEN cc: resume the goal from the checkpoint and carry it to the end, until it is done and clean. \
-Work autonomously through every actionable step, checkpoint as you go, verify honestly, \
-close with `saipen goal done` only on evidence; stop early only for a genuine external dependency (`saipen goal block`).";
+/// The `cc` instruction. Every command in it carries `--goal <gid>`
+/// (see `goal::bind`), so it can only ever act on the goal it names.
+pub fn resume(gid: &str) -> String {
+    format!(
+        "SAIPEN cc: resume the goal {} from the checkpoint and carry it to the end, until it is done and clean. \
+Work autonomously through every actionable step, checkpoint as you go (`saipen checkpoint`), verify honestly, \
+close with `saipen goal done` only on evidence; stop early only for a genuine external dependency (`saipen goal block`).",
+        gid
+    )
+}
 
-pub const NEW_GOAL: &str = "SAIPEN cc: the text after `cc` is now the goal (recorded verbatim). \
-Carry it to the end autonomously: checkpoint as you go, verify honestly, close with `saipen goal done` \
-only on evidence; stop early only for a genuine external dependency (`saipen goal block`).";
+pub fn new_goal(gid: &str) -> String {
+    format!(
+        "SAIPEN cc: the text after `cc` is now goal {} (recorded verbatim). \
+Carry it to the end autonomously: checkpoint as you go (`saipen checkpoint`), verify honestly, close with `saipen goal done` \
+only on evidence; stop early only for a genuine external dependency (`saipen goal block`).",
+        gid
+    )
+}
 
 #[cfg(test)]
 mod tests {
