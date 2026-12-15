@@ -165,6 +165,7 @@ def main():
         note("done", outcome="killed", steps=0, calls=0, stops=0, secs=round(time.time() - t0))
         print(f"{o.label}: killed before the first model call")
         return
+    steps = calls = stops = 0
     outcome = "max-steps"
     while steps < o.max_steps:
         if o.fail_provider_after and calls >= o.fail_provider_after:

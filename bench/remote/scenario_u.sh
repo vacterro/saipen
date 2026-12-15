@@ -5,7 +5,9 @@
 # bare `cc` in empty sessions, killed at random points.
 # usage: scenario_u.sh <remote project dir> <label> <local copy dir>
 S="$(cd "$(dirname "$0")" && pwd)"; P="$1"; T="$2"; L="$3"; LOG="$S/sessions-$T.jsonl"; : > "$LOG"
+# saipen on the test machine as PowerShell reads it; SAIPEN_TEST_EXE overrides
 EXE='"$env:USERPROFILE\.cargo\bin\saipen.exe"'
+[ -n "$SAIPEN_TEST_EXE" ] && EXE="$SAIPEN_TEST_EXE"
 cd "$S"
 python setup_proj.py "$P" | tail -1
 run() { python dshost.py --project "$P" --saipen "$EXE" --log "$LOG" "$@"; }
