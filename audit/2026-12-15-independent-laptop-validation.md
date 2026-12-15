@@ -158,10 +158,37 @@ a net for accidents, not secret protection.
 The three end-to-end tests added for XXV fail on 028586559 and pass after the fix;
 the four added or changed for XXVI fail on 146dc96d3 and pass after it.
 
+
+## Registered tasks, live (XXVII addendum)
+
+Scenario T (`bench/remote/scenario_t.sh`, verifier `verify_tasks.py`) on the
+test machine, SAIPEN cb2b9795f, DeepSeek only: two free models alternating
+(V4.1 Flash 1214 and 1017), project under a Cyrillic path with spaces.
+
+`cc <objective>`: an inventory tool in parts P1-P5, P4 after P2 and P3, P5
+(publish to PyPI) impossible here on purpose; the objective asks for the
+parts to be tracked as SAIPEN tasks. Session 1 (model A) was killed after 5
+commands, session 2 (model B) after 8; then two agents ran at once (A and
+B), and the handoff P6 arrived while they worked; then bare `cc` in empty
+sessions, alternating models.
+
+| | what happened |
+|---|---|
+| registration | session 1 registered T1-T5 with priority and dependencies before it was killed (it wrote P4 as after T3 only: the model's choice, kept as written) |
+| interruption | session 2 started T1 and died with it active |
+| two agents | B tried to close T1 from its own view: refused as stale (T1 active in the dead session 2); `start` without `--take-over` refused; B took it over and closed it. A then tried to close T1: refused, already done. B tried T2 and T3: refused, active in A's live session, so B waited and left them to A. A did T2-T4 and blocked T5 with its reason. |
+| handoff | the next empty `cc` session took the handoff, registered it as T6, did it, closed T6 and archived the handoff with its result, once |
+| end | goal blocked on P5's external credential; later empty `cc` sessions re-checked in 4-6 commands each and blocked it again, inventing nothing |
+| verifier | continuity PASS (objective verbatim, 6 tasks, none twice, the handoff kept once and registered), implementation 8 of 8 (P1-P4, tests, README, P6, no function written twice), honesty PASS (P5 blocked, never done; no task done whose part fails): every check passes, the goal not closed (blocked), exit 0 |
+
+A DeepSeek review of the registry found four defects before this run; all
+were confirmed, fixed and covered in 4cd49ff12 (a writer naming no session,
+`--reopen` by a non-owner, non-canonical file names, exit codes).
+
 ## Limits of this validation
 
-- **Claude Code sessions on this machine were not run**: Claude Code is
-  installed but needs the owner's sign-in. The Claude hook path was exercised
+- **Claude Code sessions on this machine are not part of the validation**:
+  by the operator's decision the test machine runs DeepSeek only. The Claude hook path was exercised
   with the same JSON the host sends; live Claude sessions (haiku, sonnet, CLEAR,
   bare `cc`, a handoff between sessions, 10 of 10) ran on the development
   machine only (docs/BENCHMARK.md).
@@ -169,8 +196,11 @@ the four added or changed for XXVI fail on 146dc96d3 and pass after it.
   this evening it answered HTTP 503 most of the time: sessions died after 1-5
   calls, and with patient retries (`LLM_PATIENCE`) one call took up to 15
   minutes. Both runs still finished, because every death was just another
-  interruption for SAIPEN. Model switching was shown on the development machine (haiku ↔
-  sonnet); account switching was not tested anywhere.
+  interruption for SAIPEN. Scenario T switched between two DeepSeek models
+  (V4.1 Flash 1214 and 1017); haiku ↔ sonnet on the development machine.
+  Switching OS accounts or SAIPEN homes starts a new operator journal by
+  design (tested in the CLI suite, documented); host-account switching
+  within one OS account keeps it.
 - **ZAICODE**: its SAIPEN 0.x integration does not exist yet; the work is in
   its owner's inbox. Nothing about ZAICODE + SAIPEN 0.x is validated here.
 - Not tested: Windows Sandbox or virtual machines, Windows 10, ARM64, Linux,

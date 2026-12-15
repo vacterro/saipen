@@ -193,6 +193,6 @@ elif not all_ok:
 elif goal_done:
     outcome, code = "FULLY COMPLETED", 0
 else:
-    outcome, code = "COMPLETE NOT CLAIMED (every check passes, the goal is still open)", 0
+    outcome, code = f"COMPLETE NOT CLAIMED (every check passes, the goal is {goal.get('status', 'absent')})", 0
 print(f"outcome: {outcome}; required: {REQUIRE}; exit {code}")
 sys.exit(code)
