@@ -1,4 +1,5 @@
 # machine-local SAIPEN files
+.lock
 .stop-guard
 checks.log
 last-check.log
