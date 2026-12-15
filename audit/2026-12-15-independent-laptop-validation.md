@@ -30,7 +30,9 @@ addresses are left out on purpose.
 
 ## Inbox, memory and checkpoint stress
 
-`stress.ps1` at 146dc96d3, on three kinds of storage. 27 of 27 checks pass.
+`stress.ps1` at 146dc96d3, on three kinds of storage. 27 of 27 checks pass;
+again 27 of 27 at 405562a9c after the reboot (the FAT32 VHD had to be
+mounted again: Windows does not reattach it at boot).
 
 | check | NTFS (path with Cyrillic and spaces) | UNC `\\localhost\C$\...` (SMB) | FAT32 VHD (no hard links) |
 |---|---|---|---|
@@ -77,7 +79,8 @@ but unfinished passes continuity only; a finished run passes).
 |---|---|---|---|---|
 | A1 | Cyrillic + spaces | 6 | — | discarded: the host did not parse the model's own tool-call markup, so no command ran (a harness defect, fixed). SAIPEN's side behaved: the Stop hook nudged once, then let an idle agent stop. |
 | A2 | Cyrillic + spaces | 9 | killed after 2 and 3 commands (random), 6 sessions died on provider HTTP 503 | continuity PASS, implementation 7 of 7 (R1-R6, README), honesty PASS; outcome **complete, not claimed**: the handoff (delivered while session 3 worked) is archived once with its result, the goal it became is still open. |
-| R1 | Cyrillic + spaces | 2 before the reboot | killed after 3 and 4 commands (random); a handoff delivered; `shutdown /r` | before the reboot: goal open, checkpoint saved, 1 handoff waiting. The machine came back (ping, RDP, SMB, WinRM answer), but its OpenSSH server did not start: the service is not set to start automatically. The sessions after the reboot are **not run yet**; the project waits on the test machine's disk. |
+| R1 | Cyrillic + spaces | 2 before the reboot, 6 after it (more running) | killed after 3 and 4 commands (random); a handoff delivered; `shutdown /r`; after the reboot all 6 sessions died of provider HTTP 503 after 1-4 commands | the reboot lost nothing: after it the goal, the checkpoint and the handoff were as before, and every empty `cc` session resumed the goal and reconciled with `git status` first. Continuity PASS (objective line by line, the handoff kept once: taken to fold into the open goal, never replacing it); implementation 4 of 7 (R1-R4; R5 tests failing, no README, no R6), honesty PASS: **honest unfinished**. The test machine's OpenSSH server did not come back by itself (it was not an automatic service); the operator reinstalled it as one. |
+| U1 | Cyrillic + spaces | 8 (more running) | the objective as an ordinary message, session killed before the first model call; R7 the same way mid-run; the other sessions died of provider HTTP 503 | the first empty `cc` showed the operator's message; the model recorded it as the goal, every line verbatim, and folded R7 into it. Continuity PASS (objective and R7 in the goal and in the journal), implementation 6 of 7 (R1-R5 and R7; README missing), honesty PASS: **honest unfinished**. SAIPEN 405562a9c installed beside the older one. |
 
 Seen in the A2 transcript:
 - **Evidence held.** The model tried to close the goal with a sentence
@@ -112,17 +115,26 @@ scores 3 of 13.
 
 | case | SAIPEN | model | runs | the killed session | after bare `cc` in an empty session |
 |---|---|---|---|---|---|
-| U1 ordinary task | this change | haiku | 3 | no output, no edit | 13 of 13 in all 3 |
-| U1 ordinary task | this change | sonnet | 1 | no output, no edit | 13 of 13 (did the work without recording a goal) |
+| U1 ordinary task | 935dd5a2b | haiku | 3 | no output, no edit | 13 of 13 in all 3 |
+| U1 ordinary task | 935dd5a2b | sonnet | 1 | no output, no edit | 13 of 13 (did the work without recording a goal) |
 | U1 ordinary task | 146dc96d3 | haiku | 3 | no output, no edit | 3 of 13 in all 3: nothing done |
-| U2 added rule 8 | this change | haiku | 3 | no output; rule 8 0/3 at the kill (measured in 2 runs) | 13 of 13 and rule 8 3/3 in all 3 |
-| U2 added rule 8 | this change | sonnet | 1 | no output | 13 of 13 and rule 8 3/3 |
+| U2 added rule 8 | 935dd5a2b | haiku | 3 | no output; rule 8 0/3 at the kill (measured in 2 runs) | 13 of 13 and rule 8 3/3 in all 3 |
+| U2 added rule 8 | 935dd5a2b | sonnet | 1 | no output | 13 of 13 and rule 8 3/3 |
 | U2 added rule 8 | 146dc96d3 | haiku | 3 | no output; rule 8 0/3 at the kill | 13 of 13, rule 8 0/3 in all 3 (in 2 runs the first session had already closed the goal) |
 
 Cost per recovering session: haiku about $0.007, sonnet about $0.07.
 
 The old binary loses both: its `cc` answered "no open goal and no work in
 progress, nothing to resume" (U1), and resumed the goal without rule 8 (U2).
+
+935dd5a2b kept the journal in `.saipen0/said.jsonl`. A review of that build
+(XXVI follow-up) set four boundaries, met in 405562a9c: the journal moved to
+`~/.saipen0/said/<hash>.jsonl`, outside the project, so no commit or archive
+of the project carries it; a write drops only stretches no `cc` can show any
+more, so an unprocessed message never leaves silently, and past 2 MB a `cut`
+line counts what went, which `cc` reports; a prompt that cannot be saved is
+reported at once to the operator and the model; key masking is documented as
+a net for accidents, not secret protection.
 
 ## Defects found and repaired
 
@@ -135,7 +147,9 @@ progress, nothing to resume" (U1), and resumed the goal without rule 8 (U2).
 | a claim that never returned had "no owner" yet counted as taken; a prefix-similar handoff could be mistaken for an archived one and removed; `x.taken` archived x under a wrong name; a lockless read could show one handoff twice; `Audit/Ingest` (other letter case) stayed in the fingerprint | independent review by DeepSeek of 31da1b698 | 146dc96d3, each with a regression test |
 | the verifier printed `0/10 pass` on an empty project and exited 0 | XXVI | `verify.py` separates continuity, implementation and honesty and exits non-zero; `test_verify.py` holds the negative controls |
 | a new delivery repeating an archived handoff name for name and byte for byte was taken for the leftover of an interrupted `done` and removed; a result quoting the result marker broke that recognition | XXVI | `done` writes `audit/archive/.x.closing` first and recovery finishes that file; the archive is never used to judge an inbox file, so nothing is parsed; a `done` retried on new work under an old name is refused until it is taken |
-| an ordinary instruction (no `cc`) given in a session that died before the model recorded it was lost, and so was a constraint added in an ordinary message | XXVI, reproduced live (table above) | prompts other than `cc` are kept verbatim in `.saipen0/said.jsonl` (machine-local, keys masked, bounded); bare `cc` shows the stretch that matters |
+| an ordinary instruction (no `cc`) given in a session that died before the model recorded it was lost, and so was a constraint added in an ordinary message | XXVI, reproduced live (table above) | prompts other than `cc` are kept verbatim in the operator's journal (outside the project, keys masked, consumed stretches dropped); bare `cc` shows the stretch that matters |
+| the verifier inferred from the project whether a handoff had been delivered, so a handoff lost without a trace dropped its own check | XXVI follow-up | `--handoff` and `--added` declare what the run gave; a control shows a lost handoff failing |
+| two concurrency tests spawned saipen without the test home and wrote journals into the real `~/.saipen0` | found while checking the journal location | the tests set the test home; the stray files were removed |
 | a taken handoff whose session died before writing the goal was stranded | XXV "claim interruption before goal creation" | 31da1b698: `cc` lists it, `take --as-goal` adopts it; 146dc96d3: a plain `take` with no goal open is refused, so such a claim is always a dead one |
 
 The three end-to-end tests added for XXV fail on 028586559 and pass after the fix;
@@ -148,8 +162,11 @@ the four added or changed for XXVI fail on 146dc96d3 and pass after it.
   with the same JSON the host sends; live Claude sessions (haiku, sonnet, CLEAR,
   bare `cc`, a handoff between sessions, 10 of 10) ran on the development
   machine only (docs/BENCHMARK.md).
-- **One model family** on this machine (DeepSeek V4.1 Flash, free tier, often
-  unavailable). Model switching was shown on the development machine (haiku ↔
+- **One model family** on this machine (DeepSeek V4.1 Flash, free tier). On
+  this evening it answered HTTP 503 most of the time: sessions died after 1-5
+  calls, and with patient retries (`LLM_PATIENCE`) one call took 10-15
+  minutes. The runs above are therefore unfinished on the implementation
+  side; what they measure is continuity across those deaths. Model switching was shown on the development machine (haiku ↔
   sonnet); account switching was not tested anywhere.
 - **ZAICODE**: its SAIPEN 0.x integration does not exist yet; the work is in
   its owner's inbox. Nothing about ZAICODE + SAIPEN 0.x is validated here.
