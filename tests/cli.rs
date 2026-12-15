@@ -1025,7 +1025,10 @@ fn a_handoff_waits_across_sessions_and_leaves_only_with_its_result() {
     to.ok(&["handoff", "take", &stem, "--as-goal"]);
     let g = to.ok(&["goal"]);
     assert!(g.contains("ACCEPT: fixtures 1-30 green") && g.contains(&format!("audit/ingest/{}.taken.md", stem)), "{}", g);
-    assert_eq!(inbox_names(&to, "audit/ingest"), vec![format!("{}.md", other), format!("{}.taken.md", stem)]);
+    // the two names may straddle a second, so compare them as a set
+    let mut want = vec![format!("{}.md", other), format!("{}.taken.md", stem)];
+    want.sort();
+    assert_eq!(inbox_names(&to, "audit/ingest"), want);
     assert_ne!(code(&to.run(&["handoff", "take", &stem])), 0, "a second agent cannot take it again");
     // a new file never replaces the open goal on its own
     let o = to.run(&["handoff", "take", &other, "--as-goal"]);
@@ -1290,10 +1293,38 @@ fn say(p: &Proj, s: &str, prompt: &str) -> String {
 
 /// The operator's journal of this project: in the user's SAIPEN home.
 fn journal(p: &Proj) -> PathBuf {
-    let dir = p.root.join("no-user-home/said");
-    let files: Vec<PathBuf> = fs::read_dir(&dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
-    assert_eq!(files.len(), 1, "one journal in {}", dir.display());
+    let files = journals(&p.root.join("no-user-home"));
+    assert_eq!(files.len(), 1, "one journal in {}", p.root.display());
     files[0].clone()
+}
+
+/// The journals in SAIPEN home `home` (their lock files aside).
+fn journals(home: &Path) -> Vec<PathBuf> {
+    fs::read_dir(home.join("said"))
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|f| f.extension().is_some_and(|x| x == "jsonl")).collect())
+        .unwrap_or_default()
+}
+
+/// A hook call with environment changes: `Some` sets a variable, `None` removes it.
+fn hook_env(p: &Proj, env: &[(&str, Option<&Path>)], session: &str, prompt: &str) -> String {
+    let mut c = p.cmd(&["hook", "claude"]);
+    for (k, v) in env {
+        match v {
+            Some(v) => c.env(k, v),
+            None => c.env_remove(k),
+        };
+    }
+    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let payload = format!(
+        "{{\"session_id\":{:?},\"hook_event_name\":\"UserPromptSubmit\",\"cwd\":{:?},\"prompt\":{:?}}}",
+        session,
+        p.root.display().to_string(),
+        prompt
+    );
+    child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success());
+    out(&o)
 }
 
 #[test]
@@ -1362,4 +1393,110 @@ fn what_the_operator_said_stays_bounded_and_says_what_it_dropped() {
     assert!(size <= 2 * 1024 * 1024, "{}", size);
     let cc = say(&p, "s", "cc");
     assert!(cc.contains("message 59:") && cc.contains("were dropped when the journal passed 2 MB"), "{}", &cc[..300.min(cc.len())]);
+}
+
+/// XXVII: the journal has its own short lock, so a busy store never makes a
+/// message wait or go unsaved, and writers that trim at the cap while others
+/// append lose nothing silently: every message is kept or counted.
+#[test]
+fn concurrent_messages_are_kept_or_counted_while_the_store_is_busy() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    // another saipen process holds the store lock all along
+    let held = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(p.root.join(".saipen0/.lock")).unwrap();
+    held.lock().unwrap();
+    let big = "y".repeat(60 * 1024);
+    let started = std::time::Instant::now();
+    let kids: Vec<_> = (0..48)
+        .map(|i| {
+            let mut c = p.cmd(&["hook", "claude"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let payload = format!(
+                "{{\"session_id\":\"s{}\",\"hook_event_name\":\"UserPromptSubmit\",\"cwd\":{:?},\"prompt\":\"m{:02} {}\"}}",
+                i,
+                p.root.display().to_string(),
+                i,
+                big
+            );
+            c.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+            c
+        })
+        .collect();
+    for k in kids {
+        let o = k.wait_with_output().unwrap();
+        assert!(o.status.success());
+        assert_eq!(out(&o).trim(), "", "a message was reported as not saved");
+    }
+    let took = started.elapsed();
+    drop(held);
+    assert!(took < std::time::Duration::from_secs(15), "the messages waited for the store lock: {:?}", took);
+    let j = fs::read_to_string(journal(&p)).unwrap();
+    let mut kept = std::collections::HashSet::new();
+    let mut cuts = vec![];
+    for l in j.lines() {
+        if let Some(rest) = l.split("\"text\":\"").nth(1) {
+            assert!(kept.insert(rest[..3].to_string()), "{} twice", &rest[..3]);
+        }
+        if let Some(n) = l.split("\"dropped\":\"").nth(1) {
+            cuts.push(n.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<usize>().unwrap());
+        }
+    }
+    assert_eq!(cuts.len(), 1, "one cut line, counting all: {:?}", cuts);
+    assert_eq!(kept.len() + cuts[0], 48, "kept {} + counted {}", kept.len(), cuts[0]);
+    assert!(fs::metadata(journal(&p)).unwrap().len() <= 2 * 1024 * 1024);
+}
+
+/// XXVII: what finds an ordinary message again. The same OS account and
+/// SAIPEN home find it from any host session, host account or model; another
+/// home (another OS account, or a changed SAIPEN0_HOME) or a moved project
+/// starts afresh, and the old journal stays untouched where it was.
+#[test]
+fn the_journal_follows_the_account_home_and_path_not_the_session() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    let base = p.root.parent().unwrap().to_path_buf();
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    let (home, other) = (base.join(format!("home-{}-{}", std::process::id(), n)), base.join(format!("other-{}-{}", std::process::id(), n)));
+    let task = "Port the parser to Rust; keep the CLI flags.";
+    hook_env(&p, &[("SAIPEN0_HOME", Some(&home))], "first", task);
+    // another host session and host account (its own config dir), same OS account and home
+    let config = base.join(format!("claude-config-{}", n));
+    let cc = hook_env(&p, &[("SAIPEN0_HOME", Some(&home)), ("CLAUDE_CONFIG_DIR", Some(&config))], "second", "cc");
+    assert!(cc.contains(task), "{}", cc);
+    // another home: another OS account, or SAIPEN0_HOME changed
+    let cc = hook_env(&p, &[("SAIPEN0_HOME", Some(&other))], "third", "cc");
+    assert!(!cc.contains(task) && cc.contains("Do not invent work"), "{}", cc);
+    // the project moved
+    let moved = Proj::new(false);
+    fs::remove_dir_all(&moved.root).unwrap();
+    fs::rename(&p.root, &moved.root).unwrap();
+    let cc = hook_env(&moved, &[("SAIPEN0_HOME", Some(&home))], "fourth", "cc");
+    assert!(!cc.contains(task) && cc.contains("Do not invent work"), "{}", cc);
+    let old = journals(&home);
+    assert_eq!(old.len(), 1);
+    let kept = fs::read_to_string(&old[0]).unwrap();
+    assert!(kept.contains(task) && kept.lines().next().unwrap().contains(&format!("{:?}", p.root.display().to_string())[1..20]), "{}", kept);
+    for d in [&home, &other] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+/// XXVII: with no user home the journal falls back to the store, and a store
+/// made before the journal existed is taught to ignore it first.
+#[test]
+fn the_store_fallback_journal_never_reaches_a_commit() {
+    let p = Proj::new(true);
+    p.ok(&["init"]);
+    // .gitignore as 0.0.1 wrote it before the journal existed
+    p.write(".saipen0/.gitignore", "# machine-local SAIPEN files\n.lock\n.stop-guard\nchecks.log\nlast-check.log\nimport/\n.*.tmp");
+    let no_home: &[(&str, Option<&Path>)] = &[("SAIPEN0_HOME", None), ("USERPROFILE", None), ("HOME", None)];
+    assert_eq!(hook_env(&p, no_home, "s", "Keep the API stable.").trim(), "");
+    assert!(p.read(".saipen0/said.jsonl").contains("Keep the API stable."));
+    let ignore = p.read(".saipen0/.gitignore");
+    assert!(ignore.starts_with("# machine-local SAIPEN files\n.lock\n") && ignore.ends_with(".*.tmp\nsaid.jsonl\nsaid.jsonl.lock\n"), "{}", ignore);
+    let st = Command::new("git").arg("-C").arg(&p.root).args(["status", "--porcelain", "--untracked-files=all"]).output().unwrap();
+    let st = String::from_utf8_lossy(&st.stdout);
+    assert!(!st.contains("said"), "{}", st);
+    // a second message changes nothing more
+    hook_env(&p, no_home, "s", "And document it.");
+    assert_eq!(p.read(".saipen0/.gitignore"), ignore);
 }

@@ -117,16 +117,23 @@ prefer `saipen json`; the file layout may change between schemas.
 | `history.md` | closed and replaced goals with their evidence |
 | `style.md` | optional project voice (else `~/.saipen0/style.md`) |
 
-Machine-local, git-ignored: `.lock`, `.stop-guard`, `checks.log`, `last-check.log`, `import/`.
+Machine-local, git-ignored: `.lock`, `.stop-guard`, `checks.log`, `last-check.log`, `import/`, and only when no user home is known `said.jsonl`, `said.jsonl.lock`.
 
 The operator's journal is not in the project: `~/.saipen0/said/<FNV-1a 64 of
 the canonical project root>.jsonl` (`$SAIPEN0_HOME/said/...`; in the store as
-`said.jsonl`, git-ignored, only when no home is known). One JSON object a
+`said.jsonl` only when no home is known, and then the store's `.gitignore`
+is made to list it first, so git and exports that follow git's ignore rules
+leave it out; a plain copy or zip of the folder still takes it along). One JSON object a
 line: `{"project"}` first, `{"t","s","text"}` for a prompt other than `cc`
 (verbatim, known key formats masked), `{"t","goal","event"}` when a goal is
 `set` or `closed`, `{"t","event":"cut","dropped"}` when the 2 MB cap dropped
 messages. Only a bare `cc` reads it back. A write drops the stretches no
-`cc` can show any more (those of closed or replaced goals).
+`cc` can show any more (those of closed or replaced goals). Every append and
+trim holds an exclusive OS lock on `<journal>.lock`, not the store lock, and
+a message is synced to disk before the hook stays silent; a failed write is
+reported. The key is the OS account's home and the canonical path: another
+account, home or path does not see it (by design for accounts; a moved
+project does not take its unrecorded messages along).
 Writers take an exclusive OS lock on `.lock` for each read-modify-write; a program
 that edits files directly should do the same or use the CLI. Check evidence is bound to a tree fingerprint, so a fresh clone re-earns it.
 The fingerprint covers what git does not ignore, nested repositories and

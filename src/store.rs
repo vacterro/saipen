@@ -54,22 +54,7 @@ impl Store {
     /// it when the process ends, so a crash never leaves a stale lock.
     pub fn lock(&self) -> Result<Lock, String> {
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        let p = self.dir.join(LOCK);
-        let f = patient(|| fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&p))
-            .map_err(|e| format!("cannot open {}: {}", p.display(), e))?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            match f.try_lock() {
-                Ok(()) => return Ok(Lock(f)),
-                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(fs::TryLockError::WouldBlock) => {
-                    return Err(format!("{} is held by another saipen process for over 20 s", p.display()))
-                }
-                Err(fs::TryLockError::Error(e)) => return Err(format!("cannot lock {}: {}", p.display(), e)),
-            }
-        }
+        lock_file(&self.dir.join(LOCK))
     }
 
     pub fn append(&self, rel: &str, text: &str) -> io::Result<()> {
@@ -79,6 +64,26 @@ impl Store {
         }
         let mut f = fs::OpenOptions::new().create(true).append(true).open(p)?;
         f.write_all(text.as_bytes())
+    }
+}
+
+/// Exclusive OS lock on the file `p` (created if absent), waited for up to
+/// 20 s; released on drop or when the process ends.
+pub fn lock_file(p: &Path) -> Result<Lock, String> {
+    let f = patient(|| fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(p))
+        .map_err(|e| format!("cannot open {}: {}", p.display(), e))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(Lock(f)),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(format!("{} is held by another saipen process for over 20 s", p.display()))
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(format!("cannot lock {}: {}", p.display(), e)),
+        }
     }
 }
 

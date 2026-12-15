@@ -83,8 +83,7 @@ pub fn claude() -> i32 {
             // records an instruction loses nothing.
             let prompt = payload.str_of("prompt").unwrap_or("");
             if shortcuts::parse(prompt).is_none() {
-                let lock = st.lock();
-                if let Err(e) = said::record(&st, session, prompt, lock.is_ok()) {
+                if let Err(e) = said::record(&st, session, prompt) {
                     // Never claim a capture that did not happen.
                     println!(
                         "{{\"systemMessage\":{},\"hookSpecificOutput\":{{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":{}}}}}",

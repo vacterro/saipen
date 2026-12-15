@@ -6,12 +6,19 @@
 //!
 //! The journal lives in the user's SAIPEN home (`~/.saipen0/said/<hash of the
 //! project root>.jsonl`), outside the project, so no commit, copy or archive
-//! of the project carries it; only when no home is known, in the store
-//! (git-ignored). Lines are JSON: `{"project"}` first, then `{"t","s","text"}`
+//! of the project carries it; only when no home is known, in the store, whose
+//! `.gitignore` is then made to list it. It is keyed by this OS account, home
+//! and project path: another account, another home or a moved project starts
+//! a new journal (the old one stays where it was). Lines are JSON: `{"project"}` first, then `{"t","s","text"}`
 //! for a message and `{"t","goal","event"}` when a goal is `set` or `closed`.
 //! Those marks cut it into stretches: an open goal is shown the stretch
 //! before it was set (where its task was usually given) and everything
 //! since; with no goal open, what came after the last goal ended.
+//!
+//! Every write holds the journal's own lock (`<journal>.lock`) for the
+//! append and the trim, never the store lock, so a message waits for no
+//! other saipen work and no writer can replace the file under another's
+//! append. A message counts as saved only once it is flushed to disk.
 //!
 //! Only what `cc` can still show is kept: every write drops the stretches
 //! before it, so messages leave once their goal is closed or replaced, never
@@ -26,6 +33,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 pub const FILE: &str = "said.jsonl";
+const LOCK_FILE: &str = "said.jsonl.lock";
 const HARD_CAP: usize = 2 * 1024 * 1024;
 const MAX_MESSAGE: usize = 64 * 1024;
 /// What one `cc` shows at most; older messages are named, not shown.
@@ -49,9 +57,8 @@ pub fn path(st: &Store) -> PathBuf {
     }
 }
 
-/// Keep one prompt. `locked`: the caller holds the store lock (else the
-/// line is appended but nothing is dropped).
-pub fn record(st: &Store, session: &str, prompt: &str, locked: bool) -> Result<(), String> {
+/// Keep one prompt; an error means it is not saved.
+pub fn record(st: &Store, session: &str, prompt: &str) -> Result<(), String> {
     let text = prompt.trim();
     if text.is_empty() {
         return Ok(());
@@ -73,10 +80,10 @@ pub fn record(st: &Store, session: &str, prompt: &str, locked: bool) -> Result<(
         json::esc(&session),
         json::esc(&text)
     );
-    append(st, &line, locked)
+    append(st, &line)
 }
 
-/// A goal was set or closed. Callers hold the store lock.
+/// A goal was set or closed.
 pub fn mark(st: &Store, gid: &str, event: &str) -> Result<(), String> {
     let line = format!(
         "{{\"t\":{},\"goal\":{},\"event\":{}}}\n",
@@ -84,14 +91,20 @@ pub fn mark(st: &Store, gid: &str, event: &str) -> Result<(), String> {
         json::esc(gid),
         json::esc(event)
     );
-    append(st, &line, true)
+    append(st, &line)
 }
 
-fn append(st: &Store, line: &str, locked: bool) -> Result<(), String> {
+fn append(st: &Store, line: &str) -> Result<(), String> {
     let p = path(st);
     let fail = |e: std::io::Error| format!("{}: {}", p.display(), e);
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d).map_err(fail)?;
+    }
+    let mut lock_name = p.clone().into_os_string();
+    lock_name.push(".lock");
+    let _lock = store::lock_file(std::path::Path::new(&lock_name))?;
+    if p.parent() == Some(st.dir.as_path()) {
+        ignored_in_store(st).map_err(fail)?;
     }
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p).map_err(fail)?;
     let head = if f.metadata().map(|m| m.len() == 0).unwrap_or(false) {
@@ -100,8 +113,25 @@ fn append(st: &Store, line: &str, locked: bool) -> Result<(), String> {
         String::new()
     };
     f.write_all(format!("{}{}", head, line).as_bytes()).map_err(fail)?;
+    f.sync_data().map_err(fail)?;
     drop(f);
-    if locked { trim(st) } else { Ok(()) }
+    trim(st)
+}
+
+/// The store fallback must never reach a commit: stores made before the
+/// journal existed lack its lines in `.gitignore`.
+fn ignored_in_store(st: &Store) -> std::io::Result<()> {
+    let have = st.read(".gitignore").unwrap_or_default();
+    let missing: String = [FILE, LOCK_FILE]
+        .iter()
+        .filter(|n| !have.lines().any(|l| l.trim() == **n))
+        .map(|n| format!("{}\n", n))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let sep = if have.is_empty() || have.ends_with('\n') { "" } else { "\n" };
+    st.write(".gitignore", &format!("{}{}{}", have, sep, missing))
 }
 
 /// Drop what `cc` can no longer show, and past `HARD_CAP` the oldest kept

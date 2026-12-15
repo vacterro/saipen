@@ -5,3 +5,5 @@ checks.log
 last-check.log
 import/
 .*.tmp
+said.jsonl
+said.jsonl.lock

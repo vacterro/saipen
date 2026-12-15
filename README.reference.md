@@ -134,10 +134,17 @@ three hooks, all silent in projects without `.saipen0/`:
   an ordinary task given in a session that died at once is recovered. The
   model decides what is a task, a constraint or a question. Messages leave
   the journal when their goal is closed or replaced, never before; only past
-  2 MB do the oldest go, and `cc` then says how many. A message that cannot
-  be saved is reported to the operator and the model at once. Known key
-  formats are masked before writing; that is a net for accidents, not secret
-  protection: the journal holds what the operator typed.
+  2 MB do the oldest go, and `cc` then says how many. A message counts as
+  saved once it is on disk under the journal's own lock (never the store's,
+  so it waits for no other SAIPEN work); one that cannot be saved is reported
+  to the operator and the model at once. The journal belongs to this OS
+  account, SAIPEN home and project path: a new host session, host account
+  (e.g. another `CLAUDE_CONFIG_DIR`) or model finds it, but another OS
+  account, a changed `SAIPEN0_HOME` or a moved project starts a new one, so a
+  message not yet recorded as the goal is not shown there (the old journal
+  stays in place). Known key formats are masked before writing; that is a
+  net for accidents, not secret protection: the journal holds what the
+  operator typed.
 
 > [!TIP]
 > The hooks name the binary that wrote them, so run `init --claude` from a

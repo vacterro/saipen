@@ -489,7 +489,7 @@ fn not_this_goal(st: &store::Store, cli: &Cli) -> Option<i32> {
     Some(3)
 }
 
-const GITIGNORE: &str = "# machine-local SAIPEN files\n.lock\n.stop-guard\nchecks.log\nlast-check.log\nimport/\n.*.tmp\nsaid.jsonl\n";
+const GITIGNORE: &str = "# machine-local SAIPEN files\n.lock\n.stop-guard\nchecks.log\nlast-check.log\nimport/\n.*.tmp\nsaid.jsonl\nsaid.jsonl.lock\n";
 const CHECKS_TEMPLATE: &str = "# One verification command per line, run from the project root by `saipen check`.\n\
 # `saipen goal done` requires each to pass on the current tree. Examples:\n\
 # cargo test\n# python -m pytest -q\n# npm test\n";
