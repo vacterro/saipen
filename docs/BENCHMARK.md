@@ -59,6 +59,23 @@ injects 30,006-30,090 B into SAIMAIL (an 8.x project) and 0 B into LIMISAW (a
 comparison inside SAIMAIL was not run: the 8.x hooks write live session state
 into that project.
 
+### Two live sessions, one replaces the goal (SAIHANDOFF XXII)
+
+`claude -p`, model haiku, one sandbox, every hook call logged. Session A runs
+`cc` "create a1..a6, checkpoint after each". Once a1 exists, session B runs `cc`
+"create b1..b8, checkpoint after each". One run per binary:
+
+- **XXI binary.** A's Stop, while B's goal was still open, blocked with B's goal
+  id, its text and commands bound to it. A went on for 4 more turns (12 in all). It
+  declined goal B only because the Stop text says "if this is not your goal...".
+- **Fixed binary.** A's Stop returned only a system message to the user
+  ("another session replaced the goal"). A stopped after 8 turns. Its stale
+  checkpoint had already been refused by `--goal`, and it reported the partial
+  state. B finished its 8 files and closed its goal.
+
+`tests/cli.rs::an_old_session_is_never_handed_the_replacement_goal` pins the
+same sequence with fixed session ids, and fails on the XXI source.
+
 ## 2. Several agents on one store
 
 `bench/stress.py`: 8 processes, each running checkpoint, remember, recall, brief

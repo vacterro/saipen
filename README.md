@@ -85,6 +85,12 @@ three hooks, all silent in projects without `.saipen0/`:
   is refused (exit 3, nothing written) instead of filing its checkpoint or
   completion under the new goal; the Stop text names the open goal so a
   model can see it is not its own.
+- The Stop hook only carries on sessions that know the open goal: sessions
+  that were shown it at SessionStart, or set or resumed it (`cc`, or
+  `goal set|resume` run from that session's shell). If another session
+  replaced the goal, the old session is let go with a note to the user. It
+  is never handed the new goal's id. A goal set from a plain terminal, which
+  no session has met yet, is carried by whichever session stops, as before.
 - UserPromptSubmit: the chat shortcut `cc` (or `сс`). `cc` resumes the goal
   and carries it to the end, until it is done and clean; `cc <text>` records
   `<text>` verbatim as the goal and carries it to the end. `cc all`,

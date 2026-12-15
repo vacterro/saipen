@@ -48,6 +48,8 @@ impl Proj {
         c.env("GIT_CEILING_DIRECTORIES", self.root.parent().unwrap());
         c.env("SAIPEN0_HOME", self.root.join("no-user-home"));
         c.env_remove("SAIPEN_HOME");
+        // The tests run inside agent sessions too: never inherit their id.
+        c.env_remove("CLAUDE_CODE_SESSION_ID");
         c
     }
     fn run(&self, args: &[&str]) -> Output {
@@ -62,9 +64,14 @@ impl Proj {
         self.hook_prompt(event, "")
     }
     fn hook_prompt(&self, event: &str, prompt: &str) -> String {
+        self.hook_as(event, "s", prompt)
+    }
+    /// A hook call from host session `session`.
+    fn hook_as(&self, event: &str, session: &str, prompt: &str) -> String {
         let mut child = self.cmd(&["hook", "claude"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let payload = format!(
-            "{{\"session_id\":\"s\",\"hook_event_name\":\"{}\",\"cwd\":{:?},\"stop_hook_active\":false,\"prompt\":{:?}}}",
+            "{{\"session_id\":{:?},\"hook_event_name\":\"{}\",\"cwd\":{:?},\"stop_hook_active\":false,\"prompt\":{:?}}}",
+            session,
             event,
             self.root.display().to_string(),
             prompt
@@ -919,4 +926,50 @@ fn changes_git_is_told_to_ignore_still_invalidate_evidence() {
     assert_eq!(code(&p.run(&["goal", "done"])), 3, "a skip-worktree file vanished unseen");
     p.ok(&["check", "--", PASS]);
     p.ok(&["goal", "done"]);
+}
+
+// ----------------------------------------------- SAIHANDOFF XXII regression
+
+/// Two host sessions in one project. Session B replaces the goal while
+/// session A is still running. A's next Stop must not hand it the new goal
+/// (its id, its text or commands bound to it): A never saw that goal.
+#[test]
+fn an_old_session_is_never_handed_the_replacement_goal() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.hook_as("UserPromptSubmit", "A", "cc goal A: port the lexer");
+    let a = goal_id(&p);
+    p.hook_as("SessionStart", "B", "");
+    p.write("work.txt", "step 1\n");
+    assert!(p.hook_as("Stop", "A", "").contains(&format!("goal {} is still open", a)));
+    // B replaces the goal while A is mid-turn
+    p.hook_as("UserPromptSubmit", "B", "cc goal B: rewrite the docs");
+    let b = goal_id(&p);
+    assert_ne!(a, b);
+    let stop_a = p.hook_as("Stop", "A", "");
+    assert!(!stop_a.contains(&b) && !stop_a.contains("rewrite the docs"), "old session handed the new goal: {}", stop_a);
+    assert!(!stop_a.contains("\"decision\":\"block\""), "old session kept running for a goal it never saw: {}", stop_a);
+    assert!(stop_a.contains("replaced"), "the user is told why A stopped: {}", stop_a);
+    // B, the session that set it, is carried on
+    p.write("work.txt", "step 2\n");
+    assert!(p.hook_as("Stop", "B", "").contains(&format!("goal {} is still open", b)));
+    // A session started after the replacement was shown the goal: it may carry it
+    p.hook_as("SessionStart", "C", "");
+    p.write("work.txt", "step 3\n");
+    assert!(p.hook_as("Stop", "C", "").contains(&format!("goal {} is still open", b)));
+    // A resumed: its new SessionStart showed it goal B, so from now on B is its goal
+    p.hook_as("SessionStart", "A", "");
+    p.write("work.txt", "step 4\n");
+    assert!(p.hook_as("Stop", "A", "").contains(&format!("goal {} is still open", b)));
+    // a goal set from an agent's shell names that session; others are not handed it
+    let o = p.cmd(&["goal", "set", "goal D: from a shell"]).env("CLAUDE_CODE_SESSION_ID", "D").output().unwrap();
+    assert!(o.status.success());
+    let d = goal_id(&p);
+    p.write("work.txt", "step 5\n");
+    assert!(p.hook_as("Stop", "D", "").contains(&format!("goal {} is still open", d)));
+    assert!(!p.hook_as("Stop", "B", "").contains(&d));
+    // set from a plain terminal (no session): any session may carry it, as before
+    p.ok(&["goal", "set", "goal E: from the user's terminal"]);
+    p.write("work.txt", "step 6\n");
+    assert!(p.hook_as("Stop", "B", "").contains("is still open"));
 }

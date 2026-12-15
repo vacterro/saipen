@@ -8,6 +8,12 @@
 //!       Continuation lives inside the host session: when the session ends,
 //!       nothing runs; the next session resumes from the checkpoint.
 //! UserPromptSubmit: only the `cc` shortcut.
+//!
+//! Host sessions: the guard file remembers which sessions were shown or set
+//! the current goal (SessionStart, `cc`, `goal set|resume` from an agent's
+//! shell). A Stop from a session the goal never met is not continued: that
+//! session was working on a goal another session has since replaced, and
+//! handing it the new goal would make it adopt work it never saw.
 
 use crate::brief;
 use crate::check;
@@ -23,6 +29,8 @@ pub const GUARD: &str = ".stop-guard";
 const TALK_LIMIT: u32 = 2;
 /// Substantive states remembered to recognise a tree flapping back and forth.
 const SEEN: usize = 16;
+/// Host sessions remembered per goal.
+const SESSIONS: usize = 16;
 
 pub fn claude() -> i32 {
     let mut input = String::new();
@@ -35,9 +43,19 @@ pub fn claude() -> i32 {
         .unwrap_or_else(|| PathBuf::from("."));
     // No store: this project does not use SAIPEN. Stay silent.
     let Some(st) = Store::find(&cwd) else { return 0 };
+    let session = payload.str_of("session_id").unwrap_or("");
     match payload.str_of("hook_event_name").unwrap_or("") {
         "SessionStart" => {
+            // Under the lock the goal this brief shows is the goal recorded
+            // as known to this session.
+            let lock = st.lock().ok();
             let text = brief::render(&st);
+            if lock.is_some() {
+                if let Some(g) = goal::load_goal(&st) {
+                    know(&st, &goal::id(&g), session);
+                }
+            }
+            drop(lock);
             println!(
                 "{{\"hookSpecificOutput\":{{\"hookEventName\":\"SessionStart\",\"additionalContext\":{}}}}}",
                 esc(&text)
@@ -46,8 +64,13 @@ pub fn claude() -> i32 {
         }
         "Stop" => {
             let Ok(_lock) = st.lock() else { return 0 };
-            if let Some(reason) = stop_decision(&st) {
-                println!("{{\"decision\":\"block\",\"reason\":{}}}", esc(&reason));
+            match stop_decision(&st, session) {
+                Stop::Continue(reason) => println!("{{\"decision\":\"block\",\"reason\":{}}}", esc(&reason)),
+                Stop::Replaced => println!(
+                    "{{\"systemMessage\":{}}}",
+                    esc("SAIPEN: another session replaced the goal this session was working on, so this session is not continued. `saipen goal` shows the current goal.")
+                ),
+                Stop::Allow => {}
             }
             0
         }
@@ -67,7 +90,7 @@ pub fn claude() -> i32 {
                     return 0;
                 }
             };
-            if let Some(text) = prompt_shortcut(&st, prompt) {
+            if let Some(text) = prompt_shortcut(&st, prompt, session) {
                 println!(
                     "{{\"hookSpecificOutput\":{{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":{}}}}}",
                     esc(&text)
@@ -82,13 +105,14 @@ pub fn claude() -> i32 {
 /// `cc` / `сс`: resume the goal, or `cc <text>`: record <text> verbatim as
 /// the goal. Either way autonomy is switched on here, mechanically, so the
 /// Stop hook carries the work to the end even if the model forgets.
-pub fn prompt_shortcut(st: &Store, prompt: &str) -> Option<String> {
+pub fn prompt_shortcut(st: &Store, prompt: &str, session: &str) -> Option<String> {
     match shortcuts::parse(prompt)? {
         shortcuts::Cc::NewGoal(text) => {
             if let Err(e) = goal::set(st, &text, &[], &[], false) {
                 return Some(format!("SAIPEN cc: could not record the goal ({}). Treat the text after `cc` as the goal anyway.", e));
             }
             let gid = goal::load_goal(st).map(|g| goal::id(&g)).unwrap_or_default();
+            know(st, &gid, session);
             Some(brief::with_exe(&goal::bind(&shortcuts::new_goal(&gid), &gid)))
         }
         shortcuts::Cc::Resume => {
@@ -97,9 +121,13 @@ pub fn prompt_shortcut(st: &Store, prompt: &str) -> Option<String> {
                 return Some(brief::with_exe("SAIPEN cc: there is no open goal. Continue the work in progress from this conversation; if it spans sessions, record it with `saipen goal set \"...\"`."));
             };
             let _ = goal::set_flag(st, Some("open"), Some("on"), None);
-            // An explicit `cc` restarts the progress judgement.
-            let _ = std::fs::remove_file(st.path(GUARD));
             let gid = goal::id(&g);
+            // An explicit `cc` restarts the progress judgement; the sessions
+            // that know the goal stay, this one joins them.
+            let mut guard = Guard::load(st, &gid);
+            guard.restart();
+            guard.save(st);
+            know(st, &gid, session);
             Some(brief::with_exe(&goal::bind(&shortcuts::resume(&gid), &gid)))
         }
     }
@@ -146,6 +174,28 @@ struct Guard {
     talk_only: u32,
     nudges: u64,
     seen: Vec<String>,
+    sessions: Vec<String>,
+}
+
+fn list(field: Option<&str>) -> Vec<String> {
+    field.unwrap_or("").split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect()
+}
+
+/// Record that host session `session` was shown or set goal `gid`. Callers
+/// hold the store lock. Ids that could break the file format are ignored.
+pub fn know(st: &Store, gid: &str, session: &str) {
+    let ok = !session.is_empty() && session.len() <= 128 && session.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    if gid.is_empty() || !ok {
+        return;
+    }
+    let mut g = Guard::load(st, gid);
+    if !g.sessions.iter().any(|s| s == session) {
+        g.sessions.push(session.to_string());
+        if g.sessions.len() > SESSIONS {
+            g.sessions.remove(0);
+        }
+        g.save(st);
+    }
 }
 
 impl Guard {
@@ -158,41 +208,78 @@ impl Guard {
             talk: f.next().unwrap_or("").to_string(),
             talk_only: f.next().and_then(|n| n.parse().ok()).unwrap_or(0),
             nudges: f.next().and_then(|n| n.parse().ok()).unwrap_or(0),
-            seen: f.next().unwrap_or("").split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect(),
+            seen: list(f.next()),
+            sessions: list(f.next()),
         };
         if g.goal == goal_id {
             g
         } else {
-            Guard { goal: goal_id.to_string(), work: String::new(), talk: String::new(), talk_only: 0, nudges: 0, seen: Vec::new() }
+            let mut fresh = Guard { goal: goal_id.to_string(), sessions: Vec::new(), ..g };
+            fresh.restart();
+            fresh
         }
+    }
+    /// Forget the progress history, keep the sessions.
+    fn restart(&mut self) {
+        self.work.clear();
+        self.talk.clear();
+        self.talk_only = 0;
+        self.nudges = 0;
+        self.seen.clear();
     }
     fn save(&self, st: &Store) {
         let _ = st.write(
             GUARD,
-            &format!("{}\t{}\t{}\t{}\t{}\t{}\n", self.goal, self.work, self.talk, self.talk_only, self.nudges, self.seen.join(",")),
+            &format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                self.goal,
+                self.work,
+                self.talk,
+                self.talk_only,
+                self.nudges,
+                self.seen.join(","),
+                self.sessions.join(",")
+            ),
         );
     }
 }
 
-/// `Some(reason)` to keep the model working, `None` to let it stop.
+pub enum Stop {
+    /// Keep the model working, with this reason.
+    Continue(String),
+    /// Let it stop.
+    Allow,
+    /// Let it stop: the open goal is not the one this session knows.
+    Replaced,
+}
+
+/// Whether host session `session` should keep working.
+///
+/// A session that the open goal never met (another session set or resumed it
+/// after this one started) is let go: continuing it would hand it a goal it
+/// never saw. A goal no session has met (set from a plain terminal) is
+/// carried by whichever session stops, as before.
 ///
 /// The model may stop when nothing moved since the last nudge, when the
 /// tree/memory came back to a state already seen (a loop), or when only the
 /// checkpoint wording changed for more than TALK_LIMIT nudges in a row.
 /// There is no fixed cap: productive work continues as long as it produces
 /// new states.
-pub fn stop_decision(st: &Store) -> Option<String> {
-    let g = goal::load_goal(st)?;
+pub fn stop_decision(st: &Store, session: &str) -> Stop {
+    let Some(g) = goal::load_goal(st) else { return Stop::Allow };
     if !goal::is_open(&g) || g.get("auto") == Some("off") {
-        return None;
+        return Stop::Allow;
     }
     let state = goal::load_state_of(st, Some(&g));
     let next = goal::next(&state);
     if next.trim().is_empty() {
-        return None;
+        return Stop::Allow;
+    }
+    let mut guard = Guard::load(st, &goal::id(&g));
+    if !session.is_empty() && !guard.sessions.is_empty() && !guard.sessions.iter().any(|s| s == session) {
+        return Stop::Replaced;
     }
     let (work, talk) = progress(st, &g, &state);
-    let mut guard = Guard::load(st, &goal::id(&g));
     let new_work = work != guard.work && !guard.seen.contains(&work);
     if new_work {
         guard.talk_only = 0;
@@ -206,7 +293,7 @@ pub fn stop_decision(st: &Store) -> Option<String> {
         guard.work = work;
         guard.talk = talk;
         guard.save(st);
-        return None;
+        return Stop::Allow;
     }
     guard.work = work;
     guard.talk = talk;
@@ -222,7 +309,7 @@ pub fn stop_decision(st: &Store) -> Option<String> {
          and tell the user.",
         &gid,
     ));
-    Some(format!(
+    Stop::Continue(format!(
         "SAIPEN: goal {} is still open: {}\nCheckpointed next step: {}\n{}",
         gid,
         goal::headline(&g),

@@ -310,6 +310,7 @@ fn goal_cmd(cli: &Cli) -> Result<i32, Fail> {
                 std::io::stdin().read_to_string(&mut text).map_err(|e| e.to_string())?;
             }
             let replaced = goal::set(&st, &text, &cli.all("--constraint"), &cli.all("--accept"), cli.flag("--manual"))?;
+            know_this_session(&st);
             if let Some(r) = replaced {
                 println!("previous goal moved to history: {}", r);
             }
@@ -346,10 +347,19 @@ fn goal_cmd(cli: &Cli) -> Result<i32, Fail> {
         }
         "resume" => {
             goal::set_flag(&st, Some("open"), Some("on"), None)?;
+            know_this_session(&st);
             println!("goal open, autonomous continuation on");
             Ok(0)
         }
         other => Err(Fail::Usage(format!("unknown goal action '{}'", other))),
+    }
+}
+
+/// Run from an agent's shell inside a Claude Code session: that session set
+/// or resumed the current goal, so its Stop hook may carry it on.
+fn know_this_session(st: &store::Store) {
+    if let (Some(g), Ok(sid)) = (goal::load_goal(st), std::env::var("CLAUDE_CODE_SESSION_ID")) {
+        hook::know(st, &goal::id(&g), &sid);
     }
 }
 
