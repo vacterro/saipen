@@ -357,6 +357,7 @@ fn init(cli: &Cli) -> Result<i32, Fail> {
     }
     if root.join(".saipen").is_dir() {
         println!("legacy .saipen/ found: untouched. To bring its knowledge over: saipen import-legacy");
+        println!("8.x hooks (guard of 2026-12-15 or later) stand down here while .saipen0/ exists; rollback: remove .saipen0/");
     }
     if cli.flag("--claude") {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;

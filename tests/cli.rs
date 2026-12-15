@@ -112,6 +112,7 @@ fn init_is_non_destructive_and_leaves_legacy_alone() {
     p.write(".saipen/STATE.md", "legacy state\n");
     let first = p.ok(&["init"]);
     assert!(first.contains("legacy .saipen/ found: untouched"));
+    assert!(first.contains("stand down here while .saipen0/ exists; rollback: remove .saipen0/"));
     p.write(".saipen0/checks", "custom\n");
     let second = p.ok(&["init"]);
     assert!(second.contains("nothing overwritten"));
