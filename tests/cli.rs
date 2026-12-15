@@ -1548,6 +1548,10 @@ fn registered_tasks_keep_their_order_dependencies_and_ids() {
     for n in 5..=20 {
         assert!(p.read(&format!(".saipen0/tasks/T{}.md", n)).contains(&format!("progress: step {}", n)));
     }
+    // a stray non-canonical name is not a second T1; a missing task is refused
+    p.write(".saipen0/tasks/T01.md", "---\ntitle: impostor\nstatus: todo\n---\n");
+    assert_eq!(p.ok(&["task", "list", "--all"]).matches("T1 [").count(), 1);
+    assert_eq!(code(&p.run(&["task", "start", "T99"])), 3);
     // a deleted task's id never comes back
     fs::remove_file(p.root.join(".saipen0/tasks/T20.md")).unwrap();
     assert_eq!(p.ok(&["task", "add", "after the deletion"]).trim(), "added T21");
@@ -1580,6 +1584,10 @@ fn a_stale_session_cannot_close_or_overwrite_a_task() {
     assert_eq!(as_session(&p, "aaaa1111-old", &["task", "done", "T1", "--evidence", "x"]).0, 3);
     assert_eq!(p.read(".saipen0/tasks/T1.md"), before);
     assert_eq!(code(&p.run(&["task", "done", "T1"])), 2, "done needs evidence");
+    // a writer that names no session, or reopens the task, is not its session either
+    assert_eq!(code(&p.run(&["task", "note", "T1", "from nowhere"])), 3);
+    assert_eq!(as_session(&p, "aaaa1111-old", &["task", "set", "T1", "--reopen"]).0, 3);
+    assert_eq!(p.read(".saipen0/tasks/T1.md"), before);
     assert_eq!(as_session(&p, "bbbb2222-new", &["task", "done", "T1", "--evidence", "migration ran on a copy"]).0, 0);
     let (c, o) = as_session(&p, "cccc3333", &["task", "done", "T1", "--evidence", "again"]);
     assert!(c == 3 && o.contains("already done") && o.contains("migration ran on a copy"), "{}", o);

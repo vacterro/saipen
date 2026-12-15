@@ -64,6 +64,10 @@ pub fn load_all(st: &Store) -> Vec<Task> {
         .into_iter()
         .filter_map(|name| {
             let n: u32 = name.strip_prefix('T')?.strip_suffix(".md")?.parse().ok().filter(|n| *n > 0)?;
+            // Only the canonical name: `T01.md` or `T+1.md` would be a second T1.
+            if name != format!("T{}.md", n) {
+                return None;
+            }
             let text = st.read(&rel(n))?;
             Some(Task { n, doc: Doc::parse(&text) })
         })
@@ -241,8 +245,9 @@ pub fn change(st: &Store, id: &str, what: Change) -> Result<Outcome, String> {
     let tid = t.id();
     let me = this_session();
     let owner = t.get("session").to_string();
-    // Another session started it after this one last looked: this view is stale.
-    let stale = t.status() == "active" && !owner.is_empty() && me.as_deref().is_some_and(|m| m != owner);
+    // Another session started it after this one last looked: this view is
+    // stale. A writer that names no session is not that session either.
+    let stale = t.status() == "active" && !owner.is_empty() && me.as_deref() != Some(owner.as_str());
     let stale_refusal = || {
         Outcome::Refused(format!(
             "{} is being worked on by session {} (since {}); this session's view of it is stale. \
@@ -253,7 +258,7 @@ If that session has stopped, take the task over first: saipen task start {}",
             tid
         ))
     };
-    if stale && matches!(what, Change::Note(_) | Change::Block(_) | Change::Finish { .. }) && t.status() != "done" {
+    if stale && matches!(what, Change::Note(_) | Change::Block(_) | Change::Finish { .. } | Change::Set { reopen: true, .. }) {
         return Ok(stale_refusal());
     }
     let msg = match what {

@@ -385,12 +385,13 @@ fn task_cmd(cli: &Cli) -> Result<i32, Fail> {
     let st = need_store()?;
     let action = cli.pos.first().map(|s| s.as_str()).unwrap_or("list");
     let id = || cli.pos.get(1).map(|s| s.as_str()).ok_or_else(|| Fail::Usage(format!("task {} needs a task id", action)));
-    let outcome = |o: task::Outcome| match o {
-        task::Outcome::Done(m) => {
+    // A refusal and a task that is not there alike: exit 3, nothing written.
+    let outcome = |o: Result<task::Outcome, String>| match o {
+        Ok(task::Outcome::Done(m)) => {
             println!("{}", m);
             0
         }
-        task::Outcome::Refused(m) => {
+        Ok(task::Outcome::Refused(m)) | Err(m) => {
             println!("REFUSED: {}", m);
             3
         }
@@ -415,7 +416,10 @@ fn task_cmd(cli: &Cli) -> Result<i32, Fail> {
         }
         "show" => {
             let all = task::load_all(&st);
-            let t = task::find(&all, id()?)?;
+            let t = match task::find(&all, id()?) {
+                Ok(t) => t,
+                Err(e) => return Ok(outcome(Err(e))),
+            };
             println!("{}", task::line(&all, t));
             for a in t.doc.all("accept") {
                 println!("accept: {}", a);
@@ -441,17 +445,11 @@ fn task_cmd(cli: &Cli) -> Result<i32, Fail> {
                 priority: cli.opt("--priority"),
                 accept: cli.all("--accept"),
             };
-            match task::add(&st, new) {
-                Ok(tid) => {
-                    println!("added {}", tid);
-                    Ok(0)
-                }
-                Err(e) => Ok(outcome(task::Outcome::Refused(e))),
-            }
+            Ok(outcome(task::add(&st, new).map(|tid| task::Outcome::Done(format!("added {}", tid)))))
         }
         "start" => {
             let _lock = st.lock()?;
-            Ok(outcome(task::change(&st, id()?, task::Change::Start { take_over: cli.flag("--take-over") })?))
+            Ok(outcome(task::change(&st, id()?, task::Change::Start { take_over: cli.flag("--take-over") })))
         }
         "note" | "block" => {
             let text = cli.text(2);
@@ -460,7 +458,7 @@ fn task_cmd(cli: &Cli) -> Result<i32, Fail> {
             }
             let _lock = st.lock()?;
             let what = if action == "note" { task::Change::Note(&text) } else { task::Change::Block(&text) };
-            Ok(outcome(task::change(&st, id()?, what)?))
+            Ok(outcome(task::change(&st, id()?, what)))
         }
         "done" => {
             let evidence = cli.opt("--evidence").filter(|e| !e.trim().is_empty());
@@ -477,7 +475,7 @@ fn task_cmd(cli: &Cli) -> Result<i32, Fail> {
                     Some(p) => format!("checks not proven on this tree: {}", store::one_line(p)),
                 }
             };
-            Ok(outcome(task::change(&st, id()?, task::Change::Finish { evidence, checks })?))
+            Ok(outcome(task::change(&st, id()?, task::Change::Finish { evidence, checks })))
         }
         "set" => {
             let _lock = st.lock()?;
@@ -488,10 +486,7 @@ fn task_cmd(cli: &Cli) -> Result<i32, Fail> {
                 accept: cli.all("--accept"),
                 reopen: cli.flag("--reopen"),
             };
-            match task::change(&st, id()?, what) {
-                Ok(o) => Ok(outcome(o)),
-                Err(e) => Ok(outcome(task::Outcome::Refused(e))),
-            }
+            Ok(outcome(task::change(&st, id()?, what)))
         }
         other => Err(Fail::Usage(format!("unknown task action '{}'", other))),
     }
