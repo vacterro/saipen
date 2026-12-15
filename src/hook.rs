@@ -147,6 +147,18 @@ and carry it to the end; reconcile with the project first and never redo finishe
                         said::render(&said, dropped)
                     ));
                 }
+                let tasks = crate::task::summary(&crate::task::load_all(st));
+                if !tasks.is_empty() {
+                    parts.push(format!(
+                        "Registered tasks not done, in working order (an active one was interrupted; then ready ones by priority; then those waiting on others or blocked):\n{}\n\
+The operator's `cc` authorizes continuing them. Reconcile each with the project first and never redo finished work: \
+`saipen task start <id>` the first actionable one \
+(an active one whose session stopped is yours with `--take-over`; one another live session works on is left to it), keep `saipen task note <id> \"...\"` current, close it with `saipen task done <id> --evidence \"...\"`, \
+then go on to the next until none is actionable; one that waits on something outside your reach gets `saipen task block <id> \"<why>\"`. \
+For a long unattended run, a goal naming these tasks lets the Stop hook carry the work.",
+                        tasks.iter().map(|l| format!("- {}", l)).collect::<Vec<_>>().join("\n")
+                    ));
+                }
                 let ib = inbox::scan(&st.root);
                 if !ib.is_empty() {
                     // No goal carries a taken handoff here: its session stopped
@@ -168,7 +180,7 @@ take the one to do now with `saipen handoff take <name> --as-goal` (it becomes t
                 }
                 if parts.is_empty() {
                     return Some(brief::with_exe(
-                        "SAIPEN cc: there is no open goal, no message from the operator since the last one ended, and nothing waits in audit/ingest/. \
+                        "SAIPEN cc: there is no open goal, no unfinished registered task, no message from the operator since the last goal ended, and nothing waits in audit/ingest/. \
 Do not invent work: if this conversation has work in progress, continue it (record it with `saipen goal set \"...\"` if it spans sessions); \
 otherwise say that nothing authorized remains.",
                     ));
@@ -190,6 +202,14 @@ otherwise say that nothing authorized remains.",
 A requirement or constraint in them binds this goal as if it were written in it; a question needs an answer, not a new goal:\n{}",
                     text,
                     said::render(&said, dropped)
+                );
+            }
+            let tasks = crate::task::summary(&crate::task::load_all(st));
+            if !tasks.is_empty() {
+                text = format!(
+                    "{}\nRegistered tasks not done, in working order:\n{}",
+                    text,
+                    tasks.iter().map(|l| format!("- {}", l)).collect::<Vec<_>>().join("\n")
                 );
             }
             let incoming = inbox::reminder(&st.root);

@@ -1500,3 +1500,119 @@ fn the_store_fallback_journal_never_reaches_a_commit() {
     hook_env(&p, no_home, "s", "And document it.");
     assert_eq!(p.read(".saipen0/.gitignore"), ignore);
 }
+
+/// `saipen ...` as host session `session` would run it from its shell.
+fn as_session(p: &Proj, session: &str, args: &[&str]) -> (i32, String) {
+    let o = p.cmd(args).env("CLAUDE_CODE_SESSION_ID", session).output().unwrap();
+    (code(&o), out(&o))
+}
+
+/// XXVII addendum: registered tasks keep their order, dependencies and ids,
+/// also when many writers work at once.
+#[test]
+fn registered_tasks_keep_their_order_dependencies_and_ids() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    assert!(p.ok(&["task"]).contains("no unfinished tasks"));
+    assert_eq!(p.ok(&["task", "add", "Lexer", "--do", "Tokenize the grammar.", "--priority", "2"]).trim(), "added T1");
+    p.ok(&["task", "add", "Parser", "--after", "T1", "--priority", "1", "--accept", "fixtures 1-30 green"]);
+    p.ok(&["task", "add", "Docs", "--priority", "3"]);
+    p.ok(&["task", "add", "Publish", "--after", "t2, 3"]);
+    let list = p.ok(&["task"]);
+    let order: Vec<&str> = list.lines().map(|l| &l[..2]).collect();
+    assert_eq!(order, ["T1", "T3", "T2", "T4"], "{}", list);
+    assert!(list.contains("T4 [todo, after T2 (todo), T3 (todo)] Publish"), "{}", list);
+    // a real dependency is respected; a cycle or an unknown task is refused
+    let o = p.run(&["task", "start", "T2"]);
+    assert_eq!(code(&o), 3, "{}", out(&o));
+    assert!(out(&o).contains("waits for T1"));
+    assert_eq!(code(&p.run(&["task", "set", "T1", "--after", "T4"])), 3);
+    assert_eq!(code(&p.run(&["task", "add", "Ghost", "--after", "T99"])), 3);
+    // a blocked task goes last; independent work stays first
+    p.ok(&["task", "start", "T1"]);
+    p.ok(&["task", "block", "T3", "needs the operator's style guide"]);
+    let list = p.ok(&["task"]);
+    assert!(list.starts_with("T1 [active, p2] Lexer") && list.trim_end().ends_with("blocked: needs the operator's style guide"), "{}", list);
+    p.ok(&["task", "done", "T1", "--evidence", "lexer fixtures pass"]);
+    assert!(p.ok(&["task"]).starts_with("T2 [todo, p1] Parser"));
+    // sixteen agents register at once: sixteen distinct ids
+    let kids: Vec<_> = (0..16).map(|i| p.cmd(&["task", "add", &format!("parallel {}", i)]).stdout(Stdio::piped()).spawn().unwrap()).collect();
+    let mut ids: Vec<String> = kids.into_iter().map(|k| out(&k.wait_with_output().unwrap()).trim().replace("added ", "")).collect();
+    ids.sort_by_key(|s| s[1..].parse::<u32>().unwrap());
+    assert_eq!(ids, (5..=20).map(|n| format!("T{}", n)).collect::<Vec<_>>());
+    // and note progress at once on different tasks: none is lost
+    let kids: Vec<_> = (5..=20).map(|n| p.cmd(&["task", "note", &format!("T{}", n), &format!("step {}", n)]).stdout(Stdio::piped()).spawn().unwrap()).collect();
+    for k in kids {
+        assert!(k.wait_with_output().unwrap().status.success());
+    }
+    for n in 5..=20 {
+        assert!(p.read(&format!(".saipen0/tasks/T{}.md", n)).contains(&format!("progress: step {}", n)));
+    }
+    // a deleted task's id never comes back
+    fs::remove_file(p.root.join(".saipen0/tasks/T20.md")).unwrap();
+    assert_eq!(p.ok(&["task", "add", "after the deletion"]).trim(), "added T21");
+    // the same list for a program, through saipen.v1
+    let j = p.ok(&["json"]);
+    assert!(j.contains("\"task_order\":[\"T2\",") && j.contains("\"id\":\"T4\",\"title\":\"Publish\",\"status\":\"todo\",\"priority\":null,\"after\":[\"T2\",\"T3\"],\"waiting_on\":[\"T2\",\"T3\"]"), "{}", j);
+}
+
+/// XXVII addendum: a session that only saw a task earlier cannot close or
+/// overwrite it once another session has taken it on; a done task is not
+/// closed twice.
+#[test]
+fn a_stale_session_cannot_close_or_overwrite_a_task() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.ok(&["task", "add", "Migrate the schema"]);
+    assert_eq!(as_session(&p, "aaaa1111-old", &["task", "start", "T1"]).0, 0);
+    let (c, o) = as_session(&p, "bbbb2222-new", &["task", "done", "T1", "--evidence", "looks done"]);
+    assert!(c == 3 && o.contains("session aaaa1111") && o.contains("stale"), "{}", o);
+    // two live agents: the second start is refused, it picks other work
+    let (c, o) = as_session(&p, "bbbb2222-new", &["task", "start", "T1"]);
+    assert!(c == 3 && o.contains("active in session aaaa1111") && o.contains("--take-over"), "{}", o);
+    assert!(p.ok(&["task"]).contains("T1 [active, session aaaa1111, updated"));
+    // the old session stopped: the new one takes the task over
+    let (c, o) = as_session(&p, "bbbb2222-new", &["task", "start", "T1", "--take-over"]);
+    assert!(c == 0 && o.contains("taken over from session aaaa1111"), "{}", o);
+    // the old session wakes up with its old view: refused, nothing written
+    let before = p.read(".saipen0/tasks/T1.md");
+    assert_eq!(as_session(&p, "aaaa1111-old", &["task", "note", "T1", "all done"]).0, 3);
+    assert_eq!(as_session(&p, "aaaa1111-old", &["task", "done", "T1", "--evidence", "x"]).0, 3);
+    assert_eq!(p.read(".saipen0/tasks/T1.md"), before);
+    assert_eq!(code(&p.run(&["task", "done", "T1"])), 2, "done needs evidence");
+    assert_eq!(as_session(&p, "bbbb2222-new", &["task", "done", "T1", "--evidence", "migration ran on a copy"]).0, 0);
+    let (c, o) = as_session(&p, "cccc3333", &["task", "done", "T1", "--evidence", "again"]);
+    assert!(c == 3 && o.contains("already done") && o.contains("migration ran on a copy"), "{}", o);
+    p.ok(&["task", "set", "T1", "--reopen"]);
+    assert!(p.ok(&["task"]).starts_with("T1 [todo] Migrate the schema"));
+}
+
+/// XXVII addendum: bare `cc` brings the unfinished tasks back, with or
+/// without a goal, and invents nothing once they are done.
+#[test]
+fn bare_cc_brings_back_unfinished_tasks_and_invents_none() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.ok(&["task", "add", "Lexer"]);
+    p.ok(&["task", "add", "Parser", "--after", "T1"]);
+    p.ok(&["task", "start", "T1"]);
+    p.ok(&["task", "note", "T1", "numbers and strings done; comments next"]);
+    let cc = say(&p, "fresh", "cc");
+    assert!(cc.contains("no open goal") && cc.contains("Registered tasks not done"), "{}", cc);
+    assert!(cc.contains("- T1 [active] Lexer | progress: numbers and strings done; comments next\\n- T2 [todo, after T1 (active)] Parser"), "{}", cc);
+    assert!(!cc.contains("Do not invent work"));
+    assert!(p.ok(&[]).contains("## Tasks (2 not done of 2"));
+    // with a goal open the list comes with it
+    p.ok(&["goal", "set", "Ship the parser"]);
+    let cc = say(&p, "fresh2", "cc");
+    assert!(cc.contains("resume the goal"), "{}", cc);
+    assert!(cc.contains("Registered tasks not done, in working order:\\n- T1 [active] Lexer"), "{}", cc);
+    p.ok(&["goal", "done", "--override", "test"]);
+    // everything done: nothing to invent
+    p.ok(&["task", "done", "T1", "--evidence", "lexer fixtures"]);
+    p.ok(&["task", "start", "T2"]);
+    p.ok(&["task", "done", "T2", "--evidence", "parser fixtures"]);
+    let cc = say(&p, "fresh3", "cc");
+    assert!(cc.contains("no unfinished registered task") && cc.contains("Do not invent work"), "{}", cc);
+    assert!(!p.ok(&[]).contains("## Tasks"));
+}

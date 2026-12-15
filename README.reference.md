@@ -12,7 +12,7 @@
 [![dependencies](https://img.shields.io/badge/dependencies-0-D4B86A?style=flat-square)](Cargo.lock)
 [![license](https://img.shields.io/badge/license-MIT-D4B86A?style=flat-square)](LICENSE)
 
-[Use](#use) · [Hosts](#hosts) · [Handoffs](#handoffs) · [Interface](docs/INTERFACE.md) · [Benchmark](docs/BENCHMARK.md) · [Coming from 8.x](#coming-from-8x) · [Turning it off](#turning-it-off)
+[Use](#use) · [Hosts](#hosts) · [Tasks](#tasks) · [Handoffs](#handoffs) · [Interface](docs/INTERFACE.md) · [Benchmark](docs/BENCHMARK.md) · [Coming from 8.x](#coming-from-8x) · [Turning it off](#turning-it-off)
 
 </div>
 
@@ -42,6 +42,7 @@ How to think, plan and work is left to the model.
 | goal | `.saipen0/goal.md` | the user's objective byte for byte (a pasted handoff with its own headings included), constraints, acceptance criteria |
 | checkpoint | `.saipen0/state.md` | next step, recent done items, notes; bound to the goal it belongs to |
 | memory | `.saipen0/memory/*.md` | one fact per file: `fact`, `hypothesis` or `stale`; the session sees titles only and recalls bodies on demand |
+| tasks | `.saipen0/tasks/T<n>.md` | optional work list for work in parts: title, status (todo, active, blocked, done), priority, the tasks it waits for, progress, evidence; the brief and `cc` show the unfinished ones in working order |
 | evidence | `.saipen0/checks.log` | your project's own test commands, exit codes, and a fingerprint of the tree they ran on |
 | voice | `.saipen0/style.md` or `~/.saipen0/style.md` | optional personality; `reply_language` and `max_lines` in its frontmatter; never touches code, commands, JSON or evidence |
 
@@ -155,6 +156,23 @@ Any other host (Codex, opencode, Gemini, scripts): run `saipen` at session
 start and put its output in front of the model, for example from `AGENTS.md`:
 "At session start run `saipen` and follow it." Programs integrate through
 `saipen json` (schema `saipen.v1`, see [docs/INTERFACE.md](docs/INTERFACE.md)).
+
+## Tasks
+
+When work comes in parts that outlive a session, register them:
+`saipen task add "Parser" --after T1 --priority 1 [--do "..."] [--accept "..."]`.
+`saipen task start|note|block|done <id>` keep each current (`done` wants
+`--evidence` and records whether the project's checks pass on the tree);
+`saipen task` lists the unfinished ones in working order: an interrupted
+(active) one first, then ready ones by priority, then those waiting on
+others, then blocked ones. A task cannot start before the tasks it waits for
+are done, ids are never reused, a done task is not closed twice, a second
+agent cannot start a task another session has active (it picks other work;
+`saipen task start <id> --take-over` adopts one whose session stopped), and
+a session that only saw a task earlier cannot close or overwrite it once
+another session has taken it on. Bare `cc` brings the list back with or without a goal; the
+goal stays the one objective the Stop hook carries, so for a long unattended
+run make a goal of the tasks. Small work needs no tasks.
 
 ## Handoffs
 

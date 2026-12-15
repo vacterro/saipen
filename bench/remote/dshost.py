@@ -137,7 +137,10 @@ def main():
     a.add_argument("--stop-rounds", type=int, default=4)
     a.add_argument("--fail-provider-after", type=int, default=0, help="simulate the provider dying after N calls")
     a.add_argument("--log", default=str(HERE / "sessions.jsonl"))
+    a.add_argument("--model", default="", help="the model for this session (default LLM_MODEL)")
     o = a.parse_args()
+    global LLM_MODEL
+    LLM_MODEL = o.model or LLM_MODEL
     sid = str(uuid.uuid4())
     proj = o.project
     log = open(o.log, "a", encoding="utf-8")
@@ -167,7 +170,7 @@ def main():
     extra = (submit.get("hookSpecificOutput") or {}).get("additionalContext", "")
     user = o.prompt + (f"\n\n<system-reminder>\nUserPromptSubmit hook additional context:\n{extra}\n</system-reminder>" if extra else "")
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
-    note("start", prompt=o.prompt, context_chars=len(context), submit_chars=len(extra))
+    note("start", prompt=o.prompt, model=LLM_MODEL, context_chars=len(context), submit_chars=len(extra))
     if o.kill_at_start:
         note("killed", why="process killed before the first model call", steps=0)
         note("done", outcome="killed", steps=0, calls=0, stops=0, secs=round(time.time() - t0))
@@ -195,7 +198,8 @@ def main():
         if m:
             steps += 1
             cmd = m.group(1).strip()
-            code, out = remote(o.host, f"Set-Location -LiteralPath '{proj}'\n{cmd}")
+            # Like Claude Code, the session's commands carry its id.
+            code, out = remote(o.host, f"$env:CLAUDE_CODE_SESSION_ID = '{sid}'\nSet-Location -LiteralPath '{proj}'\n{cmd}")
             note("step", n=steps, cmd=cmd[:1500], code=code, out=out[:1500])
             if len(out) > 8000:
                 out = out[:4000] + "\n...(cut)...\n" + out[-3000:]

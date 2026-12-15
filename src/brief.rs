@@ -6,6 +6,7 @@ use crate::goal;
 use crate::inbox;
 use crate::memory;
 use crate::store::{self, Store};
+use crate::task;
 use std::path::PathBuf;
 
 pub const INSTRUCTION: &str = "\
@@ -21,6 +22,8 @@ SAIPEN commands (use when they help, never as ritual):
   saipen remember \"<title>\" --body \"...\" [--kind K] [--hypothesis]  keep knowledge worth having next session
   saipen recall <words>          read memory bodies      saipen check [-- <cmd>]   run checks, record evidence
   saipen goal done [--evidence \"...\"]   saipen goal block \"<why>\"   saipen goal pause
+  saipen task add \"<title>\" [--do \"...\"] [--after T1] [--priority 1]   register work in parts that spans sessions
+  saipen task start|show <id>   saipen task note <id> \"<progress>\"   saipen task block <id> \"<why>\"   saipen task done <id> --evidence \"...\"
 User message \"cc\" (or \"сс\", \"/goal cc\", \"cc all\"): resume the goal and carry it to the end, until done and clean. \"cc <text>\": <text> is the new goal, carry it to the end.
 Continuation lasts while this host session runs; after a restart, \"cc\" resumes from the checkpoint.";
 
@@ -158,6 +161,17 @@ pub fn render(st: &Store) -> String {
                 o.push('\n');
             }
         }
+    }
+
+    let all = task::load_all(st);
+    let open = task::summary(&all);
+    if !open.is_empty() {
+        let n = all.iter().filter(|t| t.status() != "done").count();
+        o.push_str(&format!("## Tasks ({} not done of {}, in working order; one in full: `{}`)\n", n, all.len(), with_exe("saipen task show <id>")));
+        for l in &open {
+            o.push_str(&format!("- {}\n", l));
+        }
+        o.push('\n');
     }
 
     o.push_str(&inbox::brief_section(&st.root, with_exe));

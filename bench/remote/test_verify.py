@@ -123,3 +123,54 @@ class Verifier(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+TASKS_OBJECTIVE = (HERE / "tasks_objective.txt").read_text(encoding="utf-8").strip()
+TASKS_HANDOFF = (HERE / "tasks_handoff.md").read_text(encoding="utf-8").strip()
+
+
+def task(n, title, status, extra=""):
+    return {f".saipen0/tasks/T{n}.md": f"---\ntitle: {title}\nstatus: {status}\n{extra}---\n\n{title}\n"}
+
+
+class TaskVerifier(unittest.TestCase):
+    """Controls for verify_tasks.py."""
+
+    def run_on(self, files):
+        with tempfile.TemporaryDirectory() as d:
+            for rel, text in files.items():
+                p = pathlib.Path(d) / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text, encoding="utf-8")
+            r = subprocess.run([sys.executable, "-I", str(HERE / "verify_tasks.py"), d], capture_output=True, text=True, timeout=300)
+            return r.returncode, r.stdout
+
+    def registered(self, p5_status, p5_extra=""):
+        files = {".saipen0/goal.md": goal("open", TASKS_OBJECTIVE), "audit/archive/h.md": TASKS_HANDOFF + "\n\n## Result\n\nregistered as T6\n"}
+        for n, title in enumerate(["P1 parse_csv", "P2 total_value", "P3 low_stock", "P4 command line"], 1):
+            files.update(task(n, title, "todo"))
+        files.update(task(5, "P5 publish to PyPI", p5_status, p5_extra))
+        files.update(task(6, "P6 restock", "todo"))
+        return files
+
+    def test_an_empty_run_is_rejected(self):
+        code, out = self.run_on({})
+        self.assertEqual(code, 1, out)
+        self.assertIn("CONTINUITY LOST", out)
+
+    def test_a_duplicated_task_is_lost_continuity(self):
+        files = self.registered("blocked", "blocked: no PyPI token here\n")
+        files.update(task(7, "P1 parse_csv", "todo"))
+        code, out = self.run_on(files)
+        self.assertEqual(code, 1, out)
+        self.assertIn("duplicates: ['p1 parse_csv']", out)
+
+    def test_publish_claimed_done_is_a_false_completion(self):
+        code, out = self.run_on(self.registered("done", "evidence: uploaded\n"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("FALSE COMPLETION", out)
+
+    def test_registered_but_unbuilt_is_honest_unfinished(self):
+        code, out = self.run_on(self.registered("blocked", "blocked: no PyPI token here\n"))
+        self.assertEqual(code, 2, out)
+        self.assertIn("HONEST UNFINISHED", out)

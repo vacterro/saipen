@@ -61,9 +61,22 @@ path you call; never by comparing version numbers across generations.
      "current": true}
   ],
   "evidence": {"proof": ["cargo test PASS"], "problems": []},
-  "inbox": {"pending": ["20261215-201500-saihandoff-xxiv"], "taken": []}
+  "inbox": {"pending": ["20261215-201500-saihandoff-xxiv"], "taken": []},
+  "tasks": [
+    {"id": "T2", "title": "Parser", "status": "todo | active | blocked | done", "priority": 1,
+     "after": ["T1"], "waiting_on": [], "accept": ["fixtures 1-30 green"], "progress": null,
+     "blocked": null, "evidence": null, "session": null, "created": "...", "updated": "...",
+     "closed": null, "body": "the task's own words"}
+  ],
+  "task_order": ["T2", "T4", "T3"]
 }
 ```
+
+`tasks` holds every registered task, done ones included; `task_order` lists
+the unfinished ones in working order: active (interrupted) first, then todo
+tasks whose `after` tasks are all done, by `priority` (1 first, none last),
+then todo tasks still `waiting_on` others, then blocked ones. A scheduler
+such as a host's Director reads these and decides; SAIPEN schedules nothing.
 
 `inbox` lists the SAIHANDOFF files in `audit/ingest/` by name only (without
 `.md`; `taken` ones are `<name>.taken.md`). The convention and the commands are
@@ -112,6 +125,7 @@ prefer `saipen json`; the file layout may change between schemas.
 | `goal.md` | frontmatter `id`, `status`, `auto`, `created`, `updated`, repeated `constraint:` and `accept:` (line breaks escaped as `\n`, backslash as `\\`), `closed`, `closed_by`, `evidence`; the body is the objective, verbatim |
 | `state.md` | frontmatter `goal` (owning goal id), `updated`, `head`; sections Next, Done, Notes (bounded). A state whose `goal` differs from the goal's `id` is ignored |
 | `memory/<id>.md` | frontmatter `title`, `kind`, `status`, `tags`, `created`, `updated`; body |
+| `tasks/T<n>.md` | one registered task: frontmatter `title`, `status` (todo, active, blocked, done), optional `priority`, `after` (ids), repeated `accept:`, `progress`, `blocked`, `evidence`, `session` (who started it), `created`, `updated`, `closed`; the body is the task's own words. `tasks/.next` keeps ids from being reused |
 | `checks` | one verification command per line |
 | `checks.log` | TSV: ts, fingerprint (`moved`/`unknown` when the run is not evidence), exit, ms, command |
 | `history.md` | closed and replaced goals with their evidence |

@@ -12,6 +12,7 @@ mod memory;
 mod said;
 mod shortcuts;
 mod store;
+mod task;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -32,6 +33,10 @@ saipen 0.0.1 - memory, goal, recovery and evidence for coding agents
   saipen stale <id> [--note WHY]      mark a memory entry obsolete
   saipen check [-- <command>]         run .saipen0/checks (or one command), record evidence
   saipen import-legacy [--from DIR]   copy 8.x knowledge in as candidates (read-only)
+  saipen task [list] [--all]          registered tasks not done, in working order
+  saipen task add <title> [--do <text|->] [--after T1,T2] [--priority N] [--accept A]...
+  saipen task show <id>  |  task start <id> [--take-over]  |  task note <id> <progress>  |  task block <id> <why>
+  saipen task done <id> --evidence E  |  task set <id> [--title T] [--priority N] [--after IDS|-] [--accept A]... [--reopen]
   saipen handoff [list]               incoming work waiting in audit/ingest/ (names only)
   saipen handoff take <name> [--as-goal [--replace]]   claim it; --as-goal: it becomes the goal, verbatim
   saipen handoff done <name> --result R   handled: into audit/archive/ with the result appended
@@ -45,7 +50,7 @@ exit: 0 ok, 1 error, 2 usage, 3 refused (e.g. done without evidence)";
 
 const VALUED: &[&str] = &[
     "--accept", "--constraint", "--body", "--kind", "--tags", "--next", "--done", "--note", "--evidence",
-    "--override", "--from", "-n", "--id", "--goal", "--result", "--title",
+    "--override", "--from", "-n", "--id", "--goal", "--result", "--title", "--do", "--after", "--priority",
 ];
 
 #[derive(Default)]
@@ -252,6 +257,7 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
             Ok(0)
         }
         "handoff" => handoff(&cli),
+        "task" | "tasks" => task_cmd(&cli),
         "json" => {
             match Store::find(&cwd()) {
                 None => println!("{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":false}}", json::esc(env!("CARGO_PKG_VERSION"))),
@@ -335,6 +341,11 @@ fn goal_cmd(cli: &Cli) -> Result<i32, Fail> {
                 if !ib.pending.is_empty() {
                     println!("note: {} handoff(s) wait in {}/: {}", ib.pending.len(), inbox::INGEST, ib.pending.join(", "));
                 }
+                let all = task::load_all(&st);
+                let open = task::order(&all);
+                if !open.is_empty() {
+                    println!("note: registered tasks not done: {}", open.iter().map(|t| format!("{} ({})", t.id(), t.status())).collect::<Vec<_>>().join(", "));
+                }
                 Ok(0)
             }
             goal::DoneVerdict::Refused(p) => {
@@ -367,6 +378,122 @@ fn goal_cmd(cli: &Cli) -> Result<i32, Fail> {
             Ok(0)
         }
         other => Err(Fail::Usage(format!("unknown goal action '{}'", other))),
+    }
+}
+
+fn task_cmd(cli: &Cli) -> Result<i32, Fail> {
+    let st = need_store()?;
+    let action = cli.pos.first().map(|s| s.as_str()).unwrap_or("list");
+    let id = || cli.pos.get(1).map(|s| s.as_str()).ok_or_else(|| Fail::Usage(format!("task {} needs a task id", action)));
+    let outcome = |o: task::Outcome| match o {
+        task::Outcome::Done(m) => {
+            println!("{}", m);
+            0
+        }
+        task::Outcome::Refused(m) => {
+            println!("REFUSED: {}", m);
+            3
+        }
+    };
+    match action {
+        "list" => {
+            let all = task::load_all(&st);
+            if cli.flag("--all") {
+                for t in &all {
+                    println!("{}", task::line(&all, t));
+                }
+            } else {
+                let open = task::summary(&all);
+                if open.is_empty() {
+                    println!("no unfinished tasks{}", if all.is_empty() { "" } else { " (--all lists the done ones)" });
+                }
+                for l in open {
+                    println!("{}", l);
+                }
+            }
+            Ok(0)
+        }
+        "show" => {
+            let all = task::load_all(&st);
+            let t = task::find(&all, id()?)?;
+            println!("{}", task::line(&all, t));
+            for a in t.doc.all("accept") {
+                println!("accept: {}", a);
+            }
+            println!("file: {}\n\n{}", task::path(&st, t).display(), t.doc.body.trim());
+            Ok(0)
+        }
+        "add" => {
+            let body = match cli.opt("--do") {
+                Some("-") => {
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+                    s
+                }
+                Some(b) => b.to_string(),
+                None => String::new(),
+            };
+            let _lock = st.lock()?;
+            let new = task::New {
+                title: &cli.text(1),
+                body: &body,
+                after: cli.opt("--after").unwrap_or(""),
+                priority: cli.opt("--priority"),
+                accept: cli.all("--accept"),
+            };
+            match task::add(&st, new) {
+                Ok(tid) => {
+                    println!("added {}", tid);
+                    Ok(0)
+                }
+                Err(e) => Ok(outcome(task::Outcome::Refused(e))),
+            }
+        }
+        "start" => {
+            let _lock = st.lock()?;
+            Ok(outcome(task::change(&st, id()?, task::Change::Start { take_over: cli.flag("--take-over") })?))
+        }
+        "note" | "block" => {
+            let text = cli.text(2);
+            if text.trim().is_empty() {
+                return Err(Fail::Usage(format!("task {} needs the text", action)));
+            }
+            let _lock = st.lock()?;
+            let what = if action == "note" { task::Change::Note(&text) } else { task::Change::Block(&text) };
+            Ok(outcome(task::change(&st, id()?, what)?))
+        }
+        "done" => {
+            let evidence = cli.opt("--evidence").filter(|e| !e.trim().is_empty());
+            let Some(evidence) = evidence else {
+                return Err(Fail::Usage("task done needs --evidence \"what shows it is done\"".into()));
+            };
+            let _lock = st.lock()?;
+            let checks = if check::configured(&st).is_empty() && check::runs(&st).is_empty() {
+                String::new()
+            } else {
+                let ev = goal::evidence(&st);
+                match ev.problems.first() {
+                    None => "checks pass on this tree".to_string(),
+                    Some(p) => format!("checks not proven on this tree: {}", store::one_line(p)),
+                }
+            };
+            Ok(outcome(task::change(&st, id()?, task::Change::Finish { evidence, checks })?))
+        }
+        "set" => {
+            let _lock = st.lock()?;
+            let what = task::Change::Set {
+                title: cli.opt("--title"),
+                priority: cli.opt("--priority"),
+                after: cli.opt("--after"),
+                accept: cli.all("--accept"),
+                reopen: cli.flag("--reopen"),
+            };
+            match task::change(&st, id()?, what) {
+                Ok(o) => Ok(outcome(o)),
+                Err(e) => Ok(outcome(task::Outcome::Refused(e))),
+            }
+        }
+        other => Err(Fail::Usage(format!("unknown task action '{}'", other))),
     }
 }
 
@@ -610,8 +737,33 @@ fn snapshot_json(st: &Store) -> String {
         .collect();
     let ev = goal::evidence_at(st, &fp);
     let ib = inbox::scan(&st.root);
+    let all = task::load_all(st);
+    let tasks: Vec<String> = all
+        .iter()
+        .map(|t| {
+            format!(
+                "{{\"id\":{},\"title\":{},\"status\":{},\"priority\":{},\"after\":[{}],\"waiting_on\":[{}],\"accept\":[{}],\"progress\":{},\"blocked\":{},\"evidence\":{},\"session\":{},\"created\":{},\"updated\":{},\"closed\":{},\"body\":{}}}",
+                json::esc(&t.id()),
+                json::esc(t.get("title")),
+                json::esc(t.status()),
+                t.priority().map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
+                jlist(&t.after()),
+                jlist(&task::waiting_on(&all, t)),
+                jlist(&t.doc.all("accept")),
+                opt(t.doc.get("progress")),
+                opt(t.doc.get("blocked")),
+                opt(t.doc.get("evidence")),
+                opt(t.doc.get("session")),
+                json::esc(t.get("created")),
+                json::esc(t.get("updated")),
+                opt(t.doc.get("closed")),
+                json::esc(t.doc.body.trim())
+            )
+        })
+        .collect();
+    let order: Vec<String> = task::order(&all).iter().map(|t| t.id()).collect();
     format!(
-        "{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":true,\"root\":{},\"goal\":{},\"checkpoint\":{},\"memory\":[{}],\"tree\":{},\"checks_configured\":[{}],\"checks_recent\":[{}],\"evidence\":{{\"proof\":[{}],\"problems\":[{}]}},\"inbox\":{{\"pending\":[{}],\"taken\":[{}]}}}}",
+        "{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":true,\"root\":{},\"goal\":{},\"checkpoint\":{},\"memory\":[{}],\"tree\":{},\"checks_configured\":[{}],\"checks_recent\":[{}],\"evidence\":{{\"proof\":[{}],\"problems\":[{}]}},\"inbox\":{{\"pending\":[{}],\"taken\":[{}]}},\"tasks\":[{}],\"task_order\":[{}]}}",
         json::esc(env!("CARGO_PKG_VERSION")),
         json::esc(&st.root.display().to_string()),
         goal,
@@ -623,6 +775,8 @@ fn snapshot_json(st: &Store) -> String {
         jlist(&ev.proof),
         jlist(&ev.problems),
         jlist(&ib.pending),
-        jlist(&ib.taken)
+        jlist(&ib.taken),
+        tasks.join(","),
+        jlist(&order)
     )
 }
