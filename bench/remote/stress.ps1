@@ -2,7 +2,7 @@
 # Prints one line per check: PASS/FAIL <where> <what> <detail>.
 $ErrorActionPreference = 'Continue'
 $env:PATH = [Environment]::GetEnvironmentVariable('PATH','Machine') + ';' + [Environment]::GetEnvironmentVariable('PATH','User')
-$exe = "$env:USERPROFILE\.cargo\bin\saipen.exe"
+$exe = if ($env:SAIPEN_TEST_EXE) { $env:SAIPEN_TEST_EXE } else { "$env:USERPROFILE\.cargo\bin\saipen.exe" }
 $script:fails = 0
 
 function Check($where, $what, $ok, $detail) {
