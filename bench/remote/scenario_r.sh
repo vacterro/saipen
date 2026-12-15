@@ -11,7 +11,7 @@ python dshost.py --project "$P" --saipen "$EXE" --label "$T-s2" --log "$LOG" --k
 python - "$P" <<'PY'
 import sys, pathlib, dshost
 text = pathlib.Path("handoff.md").read_text(encoding="utf-8")
-code, out = dshost.remote(dshost.HOST, "$t = @'\n" + text + "\n'@\n$t | & \"$env:USERPROFILE\\.cargo\\bin\\saipen.exe\" handoff send '" + sys.argv[1] + "' -")
+code, out = dshost.remote(dshost.HOST, "$t = @'\n" + text + "\n'@\n$t | & " + dshost.EXE + " handoff send '" + sys.argv[1] + "' -")
 print("handoff before reboot:", out.strip()[-120:])
 PY
 echo "state before reboot: $(python status.py "$P")"

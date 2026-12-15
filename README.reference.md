@@ -96,13 +96,22 @@ three hooks, all silent in projects without `.saipen0/`:
 
 - SessionStart: injects the brief (about 1-2 KB) at startup, resume, clear and
   after compaction.
-- Stop: while the goal is open and autonomous, asks the model to keep going
-  as long as the work moves: a tree, memory or goal state not seen before
-  continues without any fixed limit; a state seen before (a loop), nothing
-  changed, or more than two nudges in a row where only the checkpoint wording
-  changed lets the model stop. Timestamps never count as progress. This runs
-  inside the host session only: when the session ends nothing continues, and
-  the next session resumes from the checkpoint (`cc`).
+- Stop: asks the model to keep going while there is work it can do: the
+  open autonomous goal, and in a session the operator put on the project
+  with `cc` (any form, or `goal set|resume` from that session's shell) the
+  registered tasks actionable for it (todo or its own active ones whose
+  dependencies are done; not one another session has active, not a blocked
+  one) and handoffs waiting in the inbox. `cc` thus works as a standing
+  goal: a blocked goal or task never holds up independent work, and with
+  nothing left that the session can do it stops instead of inventing work.
+  It keeps going as long as the work moves: a tree, memory, goal or task
+  state (status, dependencies, evidence) not seen before continues without
+  any fixed limit; a state seen before (a loop), nothing changed, or more
+  than two nudges in a row where only the checkpoint or task notes changed
+  lets the model stop. Timestamps never count as progress. `saipen goal
+  pause` (with or without a goal) stops all of it until the next `cc`. This
+  runs inside the host session only: when the session ends nothing
+  continues, and the next session resumes from the checkpoint (`cc`).
 - Every instruction these hooks and the brief give names the goal id
   (`saipen checkpoint --goal <id>`, `saipen goal done --goal <id>`, ...). If
   another session replaces the goal, a session still acting on the old one
@@ -163,16 +172,50 @@ When work comes in parts that outlive a session, register them:
 `saipen task add "Parser" --after T1 --priority 1 [--do "..."] [--accept "..."]`.
 `saipen task start|note|block|done <id>` keep each current (`done` wants
 `--evidence` and records whether the project's checks pass on the tree);
-`saipen task` lists the unfinished ones in working order: an interrupted
+`saipen task` lists every unfinished one in working order: an interrupted
 (active) one first, then ready ones by priority, then those waiting on
-others, then blocked ones. A task cannot start before the tasks it waits for
-are done, ids are never reused, a done task is not closed twice, a second
-agent cannot start a task another session has active (it picks other work;
-`saipen task start <id> --take-over` adopts one whose session stopped), and
-a session that only saw a task earlier cannot close or overwrite it once
-another session has taken it on. Bare `cc` brings the list back with or without a goal; the
-goal stays the one objective the Stop hook carries, so for a long unattended
-run make a goal of the tasks. Small work needs no tasks.
+others, then blocked ones (`--all` adds the done ones; the brief, `cc` and
+the Stop hook show at most 20 and say how many more; `saipen json` holds
+every task). There is no limit on how many tasks are registered.
+
+What the registry enforces, and nothing more (the model decides the rest):
+
+- Dependencies are task ids (`T2`, `t2` or `2`; `--after T2,T3` or
+  `--after T2 --after T3`). Anything else (`P2`) is refused with nothing
+  written, never dropped; one written by hand that names no task keeps the
+  task waiting, shown as `not a task id`. Cycles and unknown tasks are
+  refused. An option that holds one value (`--priority`, `--title`, ...)
+  given twice is refused.
+- A task starts and closes only when everything it waits for is done.
+  `done` closes an active task: a todo one is started first, a blocked one
+  is started again once its blocker is gone. A done task is not closed
+  twice. Reopening a task names the active or done tasks that waited for it
+  (no cascade); a done task cannot be given an unfinished dependency unless
+  it is reopened in the same call; an active one given one is told it now
+  waits.
+- Ids are never reused. A blocker needs a reason (`task block <id> "<what
+  and who>"`).
+- An active task belongs to the session that started it. Any other writer,
+  including one that names no session, has a stale view: every change to
+  it (`note`, `block`, `done`, `set`) is refused, exit 3, until it takes the
+  task over with `saipen task start <id> --take-over` (for a session that
+  stopped). A second agent's plain `start` is refused, so it picks other
+  work. After a take-over, a block or a reopen, the old writer cannot close
+  the task: it is someone else's, blocked, or not started.
+
+Session identity comes from the host: `CLAUDE_CODE_SESSION_ID` in the
+environment of the agent's commands. Claude Code sets it for every command
+its agent runs; another host gives its agent's commands the same variable
+(the `session_id` it sends to the hooks). An id that is empty, over 128
+characters or not `[A-Za-z0-9._-]` counts as none. Without session ids the
+registry cannot tell two agents apart: every writer is the same writer, so
+two such agents could both start or close one task; the dependency, blocker,
+done-once, id and lock rules still hold, and a sessionless writer is still
+refused on a task a named session has active.
+
+Bare `cc` brings the list back with or without a goal, and from then on the
+Stop hook carries the session through the actionable tasks (see Hosts).
+Small work needs no tasks.
 
 ## Handoffs
 

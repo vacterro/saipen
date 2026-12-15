@@ -30,6 +30,8 @@ SSH_KEY = os.environ.get("SAIPEN_TEST_SSH_KEY", "")  # identity file, optional
 LLM_URL = os.environ.get("LLM_URL", "")  # an OpenAI-compatible /v1/chat/completions URL
 LLM_MODEL = os.environ.get("LLM_MODEL", "")
 LLM_KEY_FILE = os.environ.get("LLM_KEY_FILE", "")  # a file holding the provider key; never logged
+# saipen on the test machine, as PowerShell reads it (SAIPEN_TEST_EXE: a build under test)
+EXE = os.environ.get("SAIPEN_TEST_EXE") or '"$env:USERPROFILE\\.cargo\\bin\\saipen.exe"'
 
 
 def read_stream(reply):
@@ -128,7 +130,7 @@ def main():
     a = argparse.ArgumentParser()
     a.add_argument("--host", default=HOST)
     a.add_argument("--project", required=True)
-    a.add_argument("--saipen", default='"$env:USERPROFILE\\.cargo\\bin\\saipen.exe"', help="saipen on the test machine, as PowerShell reads it")
+    a.add_argument("--saipen", default=EXE, help="saipen on the test machine, as PowerShell reads it")
     a.add_argument("--prompt", default="cc")
     a.add_argument("--label", default="s")
     a.add_argument("--max-steps", type=int, default=40)

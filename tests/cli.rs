@@ -1614,7 +1614,7 @@ fn bare_cc_brings_back_unfinished_tasks_and_invents_none() {
     p.ok(&["goal", "set", "Ship the parser"]);
     let cc = say(&p, "fresh2", "cc");
     assert!(cc.contains("resume the goal"), "{}", cc);
-    assert!(cc.contains("Registered tasks not done, in working order:\\n- T1 [active] Lexer"), "{}", cc);
+    assert!(cc.contains("Registered tasks not done, in working order (they are part of the work this session carries; a blocked one never holds up the others):\\n- T1 [active] Lexer"), "{}", cc);
     p.ok(&["goal", "done", "--override", "test"]);
     // everything done: nothing to invent
     p.ok(&["task", "done", "T1", "--evidence", "lexer fixtures"]);
@@ -1623,4 +1623,202 @@ fn bare_cc_brings_back_unfinished_tasks_and_invents_none() {
     let cc = say(&p, "fresh3", "cc");
     assert!(cc.contains("no unfinished registered task") && cc.contains("Do not invent work"), "{}", cc);
     assert!(!p.ok(&[]).contains("## Tasks"));
+}
+
+/// XXVIII P1: a dependency that was asked for survives: a malformed id is
+/// refused instead of dropped, `done` cannot jump over an unfinished
+/// prerequisite or a blocker, and changes to dependencies of active or done
+/// tasks stay consistent. Tasks with no real dependency stay independent.
+#[test]
+fn a_required_dependency_cannot_be_dropped_or_bypassed() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    for t in ["P1 parse_csv", "P2 total_value", "P3 low_stock"] {
+        p.ok(&["task", "add", t]);
+    }
+    // the parts' own names are not task ids: refused, nothing registered
+    let o = p.run(&["task", "add", "P4 command line", "--after", "P2, P3"]);
+    assert!(code(&o) == 3 && out(&o).contains("'P2' is not a task id"), "{}", out(&o));
+    let o = p.run(&["task", "add", "P4 command line", "--after", "T2, P3"]);
+    assert!(code(&o) == 3 && out(&o).contains("'P3' is not a task id"), "{}", out(&o));
+    assert!(!p.root.join(".saipen0/tasks/T4.md").exists());
+    // what the model wrote in scenario T (run T1): the flag twice. Both count.
+    assert_eq!(p.ok(&["task", "add", "P4 command line", "--do", "prints JSON", "--after", "T2", "--after", "T3"]).trim(), "added T4");
+    assert!(p.read(".saipen0/tasks/T4.md").contains("after: T2, T3\n"));
+    p.ok(&["task", "set", "T4", "--after", "T2 t3, 2"]);
+    assert!(p.read(".saipen0/tasks/T4.md").contains("after: T2, T3\n"));
+    // an option that holds one value, given twice: refused, never one picked silently
+    let o = p.run(&["task", "set", "T4", "--priority", "1", "--priority", "2"]);
+    assert!(code(&o) == 2 && String::from_utf8_lossy(&o.stderr).contains("--priority given twice"), "{:?}", o);
+    // done directly, without the prerequisites: refused, nothing written
+    let before = p.read(".saipen0/tasks/T4.md");
+    let o = p.run(&["task", "done", "T4", "--evidence", "cli works"]);
+    assert!(code(&o) == 3 && out(&o).contains("never started"), "{}", out(&o));
+    let o = p.run(&["task", "start", "T4"]);
+    assert!(code(&o) == 3 && out(&o).contains("waits for T2 (todo), T3 (todo)"), "{}", out(&o));
+    assert_eq!(p.read(".saipen0/tasks/T4.md"), before);
+    // independent parts go on in any order meanwhile
+    for t in ["T3", "T1", "T2"] {
+        p.ok(&["task", "start", t]);
+        p.ok(&["task", "done", t, "--evidence", "unit tests"]);
+    }
+    p.ok(&["task", "start", "T4"]);
+    // a prerequisite reopened under an active task: named, and the task cannot close
+    let o = p.ok(&["task", "set", "T2", "--reopen"]);
+    assert!(o.contains("T4 (active) wait for T2 and went ahead"), "{}", o);
+    let o = p.run(&["task", "done", "T4", "--evidence", "cli works"]);
+    assert!(code(&o) == 3 && out(&o).contains("T4 waits for T2 (todo)"), "{}", out(&o));
+    assert!(p.ok(&["task"]).contains("T4 [active, after T2 (todo)]"));
+    p.ok(&["task", "start", "T2"]);
+    p.ok(&["task", "done", "T2", "--evidence", "fixed rounding"]);
+    p.ok(&["task", "done", "T4", "--evidence", "cli works"]);
+    // a done task cannot be made to wait; reopened in the same call it can
+    p.ok(&["task", "add", "P6 restock"]);
+    let o = p.run(&["task", "set", "T4", "--after", "T5"]);
+    assert!(code(&o) == 3 && out(&o).contains("a done task cannot wait for T5 (todo)"), "{}", out(&o));
+    let o = p.ok(&["task", "set", "T4", "--reopen", "--after", "T2,T3,T5"]);
+    assert!(o.contains("T4 updated"), "{}", o);
+    assert!(p.ok(&["task", "show", "T4"]).starts_with("T4 [todo, after T5 (todo)]"));
+    // an active task given a new prerequisite is told it now waits
+    p.ok(&["task", "set", "T4", "--after", "T2"]);
+    p.ok(&["task", "start", "T4"]);
+    let o = p.ok(&["task", "set", "T4", "--after", "T2, T5"]);
+    assert!(o.contains("T4 now waits for T5 (todo)"), "{}", o);
+    assert_eq!(code(&p.run(&["task", "set", "T4", "--after", "T2 P9"])), 3, "a malformed id is never dropped on a change either");
+    assert!(p.read(".saipen0/tasks/T4.md").contains("after: T2, T5\n"));
+    // a blocker is a prerequisite too: done cannot jump over it
+    p.ok(&["task", "add", "P5 publish to PyPI", "--after", "T4"]);
+    let o = p.run(&["task", "block", "T6", " - "]);
+    assert_eq!(code(&o), 2, "a reason with no words is no reason");
+    p.ok(&["task", "block", "T6", "no PyPI API token on this machine; the operator must provide one"]);
+    let o = p.run(&["task", "done", "T6", "--evidence", "published"]);
+    assert!(code(&o) == 3 && out(&o).contains("T6 is blocked: no PyPI API token"), "{}", out(&o));
+    // a dependency written by hand that names no task keeps the task waiting
+    p.write(".saipen0/tasks/T8.md", "---\ntitle: hand written\nstatus: todo\nafter: P2\n---\n");
+    let o = p.run(&["task", "start", "T8"]);
+    assert!(code(&o) == 3 && out(&o).contains("waits for P2 (not a task id)"), "{}", out(&o));
+    assert!(p.ok(&["task"]).contains("T8 [todo, after P2 (not a task id)] hand written"));
+    assert!(p.ok(&["json"]).contains("\"id\":\"T8\",\"title\":\"hand written\",\"status\":\"todo\",\"priority\":null,\"after\":[\"P2\"],\"waiting_on\":[\"P2\"]"));
+}
+
+/// XXVIII P2: the model's context lists at most 20 unfinished tasks and says
+/// how to see the rest; `saipen task list` shows every one of them; no cap on
+/// how many tasks are registered.
+#[test]
+fn every_unfinished_task_can_be_listed() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    for i in 1..=25 {
+        p.write(&format!(".saipen0/tasks/T{}.md", i), &format!("---\ntitle: part {}\nstatus: todo\n---\n", i));
+    }
+    let brief = p.ok(&[]);
+    assert!(brief.contains("## Tasks (25 not done of 25"), "{}", brief);
+    assert!(brief.contains("... 5 more not shown here: `saipen task list` lists every unfinished task"), "{}", brief);
+    let list = p.ok(&["task", "list"]);
+    assert_eq!(list.lines().count(), 25, "{}", list);
+    assert!(list.contains("T25 [todo] part 25") && !list.contains("more"), "{}", list);
+    assert_eq!(p.ok(&["task"]), list);
+    assert_eq!(p.ok(&["json"]).matches("\"title\":\"part ").count(), 25);
+    assert_eq!(p.ok(&["task", "add", "part 26"]).trim(), "added T26");
+}
+
+/// XXVIII P2: ownership rests on the host's session id. An active task is
+/// written only by its session (any change, `set` included); an id that
+/// could not be stored is no session at all; after a block, a reopen or a
+/// take-over the old writer is refused or has to start the task again.
+#[test]
+fn only_the_owning_session_writes_an_active_task() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.ok(&["task", "add", "Migrate"]);
+    p.ok(&["task", "add", "Index"]);
+    assert_eq!(as_session(&p, "aaaa1111", &["task", "start", "T1"]).0, 0);
+    for change in [&["task", "set", "T1", "--title", "renamed"][..], &["task", "set", "T1", "--priority", "1"], &["task", "set", "T1", "--accept", "x"], &["task", "set", "T1", "--after", "T2"]] {
+        let (c, o) = as_session(&p, "bbbb2222", change);
+        assert!(c == 3 && o.contains("--take-over"), "{:?}: {}", change, o);
+        assert_eq!(code(&p.run(change)), 3, "{:?} from no session", change);
+    }
+    assert!(!p.read(".saipen0/tasks/T1.md").contains("renamed"));
+    assert_eq!(as_session(&p, "aaaa1111", &["task", "set", "T1", "--priority", "1"]).0, 0, "its own session may");
+    // an id that cannot be stored is no session: it does not own what it starts
+    let o = p.cmd(&["task", "start", "T2"]).env("CLAUDE_CODE_SESSION_ID", "bad id\nsession: forged").output().unwrap();
+    assert_eq!(code(&o), 0, "{}", out(&o));
+    let t2 = p.read(".saipen0/tasks/T2.md");
+    assert!(!t2.contains("session:") && !t2.contains("forged"), "{}", t2);
+    // taken over, then blocked by the new owner: the old writer cannot close it
+    assert_eq!(as_session(&p, "cccc3333", &["task", "start", "T1", "--take-over"]).0, 0);
+    assert_eq!(as_session(&p, "cccc3333", &["task", "block", "T1", "needs the DBA's sign-off"]).0, 0);
+    let (c, o) = as_session(&p, "aaaa1111", &["task", "done", "T1", "--evidence", "migrated"]);
+    assert!(c == 3 && o.contains("is blocked"), "{}", o);
+    // reopened by the operator: the old writer's late `done` is refused
+    p.ok(&["task", "set", "T1", "--reopen"]);
+    let (c, o) = as_session(&p, "aaaa1111", &["task", "done", "T1", "--evidence", "migrated"]);
+    assert!(c == 3 && o.contains("never started"), "{}", o);
+    let (c, o) = as_session(&p, "aaaa1111", &["task", "start", "T1"]);
+    assert!(c == 0 && o.contains("T1 active"), "{}", o);
+}
+
+/// Bare `cc` is the operator's word to work: the session carries the
+/// project's actionable tasks (and waiting handoffs) to the end, also with
+/// no goal or a blocked one, and stops when nothing it can do is left, when
+/// it stops moving, or when the operator pauses.
+#[test]
+fn cc_carries_actionable_tasks_to_the_end() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.ok(&["task", "add", "Lexer"]);
+    p.ok(&["task", "add", "Parser", "--after", "T1"]);
+    p.ok(&["task", "add", "Publish"]);
+    p.ok(&["task", "block", "T3", "no registry token here; the operator has it"]);
+    // a session nobody put on the work is left alone
+    p.hook_as("SessionStart", "B", "");
+    assert_eq!(p.hook_as("Stop", "B", ""), "");
+    // `cc` with no goal: the session is carried while tasks are actionable
+    let cc = say(&p, "A", "cc");
+    assert!(cc.contains("This session now carries them"), "{}", cc);
+    let stop = p.hook_as("Stop", "A", "");
+    assert!(stop.contains("\"decision\":\"block\"") && stop.contains("- T1 [todo] Lexer"), "{}", stop);
+    assert!(!stop.contains("T2 [") && !stop.contains("T3 ["), "waiting and blocked tasks are not offered: {}", stop);
+    assert_eq!(p.hook_as("Stop", "A", ""), "", "nothing moved since the nudge");
+    assert_eq!(p.hook_as("Stop", "B", ""), "", "still not B's");
+    // task moves are progress, not only file changes
+    assert_eq!(as_session(&p, "A", &["task", "start", "T1"]).0, 0);
+    assert!(p.hook_as("Stop", "A", "").contains("- T1 [active, session A, updated"));
+    assert_eq!(as_session(&p, "A", &["task", "done", "T1", "--evidence", "lexer fixtures"]).0, 0);
+    assert!(p.hook_as("Stop", "A", "").contains("- T2 [todo] Parser"));
+    // a task another live session works on is not handed to this one
+    assert_eq!(as_session(&p, "C", &["task", "start", "T2"]).0, 0);
+    assert_eq!(p.hook_as("Stop", "A", ""), "", "only T2 (C's) and the blocked T3 are left");
+    assert_eq!(as_session(&p, "C", &["task", "done", "T2", "--evidence", "parser fixtures"]).0, 0);
+    assert_eq!(p.hook_as("Stop", "A", ""), "", "only the blocked one is left: nothing to invent");
+    // a goal that is blocked does not hold up the independent tasks
+    p.ok(&["task", "add", "Docs"]);
+    say(&p, "A", "cc ship the release");
+    p.ok(&["goal", "block", "the release needs the registry token"]);
+    let stop = p.hook_as("Stop", "A", "");
+    assert!(stop.contains("put this session on this project's work") && stop.contains("- T4 [todo] Docs"), "{}", stop);
+    // the operator's pause stops it; the next `cc` puts it back on the work
+    p.write("docs.md", "draft\n");
+    p.ok(&["goal", "pause"]);
+    assert_eq!(p.hook_as("Stop", "A", ""), "");
+    say(&p, "A", "cc");
+    p.ok(&["goal", "done", "--override", "test"]);
+    p.write("docs.md", "draft 2\n");
+    assert!(p.hook_as("Stop", "A", "").contains("- T4 [todo] Docs"));
+    let o = p.ok(&["goal", "pause"]);
+    assert!(o.contains("no session carries"), "{}", o);
+    p.write("docs.md", "draft 3\n");
+    assert_eq!(p.hook_as("Stop", "A", ""), "", "paused with no goal open");
+    // handoffs waiting in the inbox are work too, once `cc` was given
+    say(&p, "A", "cc");
+    assert_eq!(as_session(&p, "A", &["task", "start", "T4"]).0, 0);
+    assert_eq!(as_session(&p, "A", &["task", "done", "T4", "--evidence", "docs reviewed"]).0, 0);
+    let me = p.root.display().to_string();
+    p.ok(&["handoff", "send", &me, "add a changelog"]);
+    let stop = p.hook_as("Stop", "A", "");
+    assert!(stop.contains("Incoming: 1 handoff(s) waiting"), "{}", stop);
+    // a host that names no session is carried the same way
+    p.ok(&["task", "add", "Changelog"]);
+    say(&p, "", "cc");
+    assert!(p.hook_as("Stop", "", "").contains("- T5 [todo] Changelog"));
 }

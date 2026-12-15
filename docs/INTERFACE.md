@@ -75,8 +75,12 @@ path you call; never by comparing version numbers across generations.
 `tasks` holds every registered task, done ones included; `task_order` lists
 the unfinished ones in working order: active (interrupted) first, then todo
 tasks whose `after` tasks are all done, by `priority` (1 first, none last),
-then todo tasks still `waiting_on` others, then blocked ones. A scheduler
-such as a host's Director reads these and decides; SAIPEN schedules nothing.
+then tasks still `waiting_on` others, then blocked ones. `after` holds what
+the task waits for as written: task ids, or, in a file edited by hand, an
+entry that names no task (it is never done, so the task keeps waiting). A
+scheduler such as a host's Director reads these and decides; SAIPEN
+schedules nothing. `session` is the host session that started an active
+task: only that session writes it (see Writes).
 
 `inbox` lists the SAIHANDOFF files in `audit/ingest/` by name only (without
 `.md`; `taken` ones are `<name>.taken.md`). The convention and the commands are
@@ -104,6 +108,9 @@ saipen checkpoint [--next N] [--done D]... [--note N]...
 saipen remember "<title>" --body "<text>" [--kind K] [--tags a,b] [--hypothesis]
 saipen check [-- <command>]
 saipen goal done [--evidence E] | block "<why>" | pause | resume
+saipen task add "<title>" [--do <text|->] [--after T1,T2]... [--priority N] [--accept A]...
+saipen task start <id> [--take-over] | note <id> "<progress>" | block <id> "<why>" | done <id> --evidence E
+saipen task set <id> [--title T] [--priority N] [--after IDS|-]... [--accept A]... [--reopen]
 saipen handoff take <name> [--as-goal [--replace]] | done <name> --result R | release <name>
 saipen handoff send <project-dir> <text|-> [--title T]
 ```
@@ -114,6 +121,20 @@ refused with exit `3` and nothing is written. A program or agent acting for
 a goal it read earlier (from `saipen json` or the brief) must pass its id, so
 a replacement goal never inherits its checkpoint or its completion. Every
 command text SAIPEN itself generates (brief, `cc`, Stop hook) already does.
+
+Task writes carry their session in the environment instead:
+`CLAUDE_CODE_SESSION_ID`, the id the host also sends to the hooks as
+`session_id` (Claude Code sets it for every command its agent runs; a host
+such as ZAICODE sets it for its agent's shell commands too). An active task
+is written only by the session that started it: any other writer, one with
+no session included, is refused with exit `3` and must take the task over
+(`task start <id> --take-over`) first. Without an id, writers cannot be
+told apart (see the [reference](../README.reference.md#tasks)). A task
+dependency that is not a task id, a `done` whose task is not active or still
+waits for another, and an option that holds one value given twice are
+refused (exit `3`, or `2` for the option), never silently dropped. `goal
+pause` with no goal open stops the Stop hook from carrying tasks and the
+inbox until the next `cc`.
 
 ## Files (`.saipen0/`)
 

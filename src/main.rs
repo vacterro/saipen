@@ -26,14 +26,14 @@ saipen 0.0.1 - memory, goal, recovery and evidence for coding agents
   saipen goal                         show the goal
   saipen goal set <text|-> [--accept A]... [--constraint C]... [--manual]   (- reads stdin)
   saipen goal done [--evidence E] [--override WHY]
-  saipen goal block <why> | pause | resume
+  saipen goal block <why> | pause | resume   (pause: no session carries work on its own until `cc`)
   saipen checkpoint [--next N] [--done D]... [--note N]...
   saipen remember <title> [--body B|-] [--kind K] [--tags a,b] [--hypothesis] [--id ID]
   saipen recall <words> [-n 5] [--all] [--json]
   saipen stale <id> [--note WHY]      mark a memory entry obsolete
   saipen check [-- <command>]         run .saipen0/checks (or one command), record evidence
   saipen import-legacy [--from DIR]   copy 8.x knowledge in as candidates (read-only)
-  saipen task [list] [--all]          registered tasks not done, in working order
+  saipen task [list] [--all]          every registered task not done, in working order (--all: done ones too)
   saipen task add <title> [--do <text|->] [--after T1,T2] [--priority N] [--accept A]...
   saipen task show <id>  |  task start <id> [--take-over]  |  task note <id> <progress>  |  task block <id> <why>
   saipen task done <id> --evidence E  |  task set <id> [--title T] [--priority N] [--after IDS|-] [--accept A]... [--reopen]
@@ -52,6 +52,10 @@ const VALUED: &[&str] = &[
     "--accept", "--constraint", "--body", "--kind", "--tags", "--next", "--done", "--note", "--evidence",
     "--override", "--from", "-n", "--id", "--goal", "--result", "--title", "--do", "--after", "--priority",
 ];
+/// Options that may come more than once; each value counts (`--after T2
+/// --after T3` waits for both). Any other option given twice is refused:
+/// silently keeping one of two values is how a dependency got lost.
+const REPEATABLE: &[&str] = &["--accept", "--constraint", "--done", "--note", "--after"];
 
 #[derive(Default)]
 struct Cli {
@@ -71,6 +75,9 @@ impl Cli {
                 break;
             } else if VALUED.contains(&a.as_str()) {
                 let v = it.next().ok_or_else(|| format!("{} needs a value", a))?;
+                if !REPEATABLE.contains(&a.as_str()) && c.opts.iter().any(|(n, _)| *n == a) {
+                    return Err(format!("{} given twice: give it once", a));
+                }
                 c.opts.push((a, v));
             } else if a.starts_with("--") {
                 c.flags.push(a);
@@ -81,7 +88,12 @@ impl Cli {
         Ok(c)
     }
     fn opt(&self, k: &str) -> Option<&str> {
-        self.opts.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
+        self.opts.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
+    }
+    /// A repeatable list option as one list: `--after T2 --after T3` is `T2, T3`.
+    fn joined(&self, k: &str) -> Option<String> {
+        let v = self.all(k);
+        (!v.is_empty()).then(|| v.join(", "))
     }
     fn all(&self, k: &str) -> Vec<String> {
         self.opts.iter().filter(|(n, _)| n == k).map(|(_, v)| v.clone()).collect()
@@ -367,8 +379,16 @@ fn goal_cmd(cli: &Cli) -> Result<i32, Fail> {
             Ok(0)
         }
         "pause" => {
-            goal::set_flag(&st, None, Some("off"), None)?;
-            println!("goal paused: autonomous continuation off until `saipen goal resume`");
+            // The operator's stop: no session carries the goal, the tasks or
+            // the inbox on its own any more.
+            hook::withdraw(&st);
+            match goal::load_goal(&st) {
+                Some(g) if g.get("status") != Some("done") => {
+                    goal::set_flag(&st, None, Some("off"), None)?;
+                    println!("goal paused: autonomous continuation off until `saipen goal resume` or `cc`");
+                }
+                _ => println!("paused: no session carries the registered tasks or the inbox on its own until the next `cc`"),
+            }
             Ok(0)
         }
         "resume" => {
@@ -404,12 +424,13 @@ fn task_cmd(cli: &Cli) -> Result<i32, Fail> {
                     println!("{}", task::line(&all, t));
                 }
             } else {
-                let open = task::summary(&all);
+                // Every unfinished task: only the model's context is capped.
+                let open = task::order(&all);
                 if open.is_empty() {
                     println!("no unfinished tasks{}", if all.is_empty() { "" } else { " (--all lists the done ones)" });
                 }
-                for l in open {
-                    println!("{}", l);
+                for t in open {
+                    println!("{}", task::line(&all, t));
                 }
             }
             Ok(0)
@@ -441,7 +462,7 @@ fn task_cmd(cli: &Cli) -> Result<i32, Fail> {
             let new = task::New {
                 title: &cli.text(1),
                 body: &body,
-                after: cli.opt("--after").unwrap_or(""),
+                after: &cli.joined("--after").unwrap_or_default(),
                 priority: cli.opt("--priority"),
                 accept: cli.all("--accept"),
             };
@@ -453,8 +474,12 @@ fn task_cmd(cli: &Cli) -> Result<i32, Fail> {
         }
         "note" | "block" => {
             let text = cli.text(2);
-            if text.trim().is_empty() {
-                return Err(Fail::Usage(format!("task {} needs the text", action)));
+            if !text.chars().any(char::is_alphanumeric) {
+                return Err(Fail::Usage(if action == "block" {
+                    "task block needs the reason: what it waits for and who can resolve it".into()
+                } else {
+                    "task note needs the progress text".into()
+                }));
             }
             let _lock = st.lock()?;
             let what = if action == "note" { task::Change::Note(&text) } else { task::Change::Block(&text) };
@@ -479,10 +504,11 @@ fn task_cmd(cli: &Cli) -> Result<i32, Fail> {
         }
         "set" => {
             let _lock = st.lock()?;
+            let after = cli.joined("--after");
             let what = task::Change::Set {
                 title: cli.opt("--title"),
                 priority: cli.opt("--priority"),
-                after: cli.opt("--after"),
+                after: after.as_deref(),
                 accept: cli.all("--accept"),
                 reopen: cli.flag("--reopen"),
             };
@@ -587,11 +613,12 @@ fn handoff(cli: &Cli) -> Result<i32, Fail> {
     }
 }
 
-/// Run from an agent's shell inside a Claude Code session: that session set
-/// or resumed the current goal, so its Stop hook may carry it on.
+/// A goal set or resumed from an agent's shell: that session knows it and
+/// carries the project's work, as after `cc`.
 fn know_this_session(st: &store::Store) {
-    if let (Some(g), Ok(sid)) = (goal::load_goal(st), std::env::var("CLAUDE_CODE_SESSION_ID")) {
+    if let (Some(g), Some(sid)) = (goal::load_goal(st), hook::env_session()) {
         hook::know(st, &goal::id(&g), &sid);
+        hook::authorize(st, &goal::id(&g), &sid);
     }
 }
 

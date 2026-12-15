@@ -21,4 +21,4 @@ for i in 4 5 6 7 8; do
   run --label "$T-s$i" --max-steps 45 --prompt "cc"
 done
 python fetch.py "$P" "$L"
-python -I verify.py "$L" --added; echo "verify exit $?"
+python -I verify.py "$L" --added; rc=$?; echo "verify exit $rc"; exit $rc

@@ -27,7 +27,7 @@ sleep 120
 python - "$P" <<'PY'
 import sys, pathlib, dshost
 text = pathlib.Path("tasks_handoff.md").read_text(encoding="utf-8")
-code, out = dshost.remote(dshost.HOST, "$t = @'\n" + text + "\n'@\n$t | & \"$env:USERPROFILE\\.cargo\\bin\\saipen.exe\" handoff send '" + sys.argv[1] + "' -")
+code, out = dshost.remote(dshost.HOST, "$t = @'\n" + text + "\n'@\n$t | & " + dshost.EXE + " handoff send '" + sys.argv[1] + "' -")
 print("handoff during the two agents:", out.strip()[-120:])
 PY
 wait
@@ -41,4 +41,4 @@ for i in 4 5 6 7 8 9; do
 done
 echo "kills: s1 after $k1, s2 after $k2"
 python fetch.py "$P" "$L"
-python -I verify_tasks.py "$L"; echo "verify exit $?"
+python -I verify_tasks.py "$L"; rc=$?; echo "verify exit $rc"; exit $rc
