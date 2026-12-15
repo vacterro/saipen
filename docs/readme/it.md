@@ -29,6 +29,10 @@ cd saipen
 cargo install --path .
 ```
 
+> [!NOTE]
+> **Windows:** La toolchain predefinita di Rust esegue il linking con Visual Studio C++ Build Tools. Senza di esse, `cargo install` si ferma con `linker link.exe not found`. Installa le Build Tools (il carico di lavoro «Desktop development with C++») oppure usa invece la toolchain GNU autonoma di Rust:
+> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` e poi `cargo +stable-x86_64-pc-windows-gnu install --path .`
+
 Nella cartella del tuo progetto (sostituisci l’obiettivo di esempio con il tuo):
 
 ```sh

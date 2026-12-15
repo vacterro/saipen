@@ -1,4 +1,21 @@
-# ZAICODE - SAIHANDOFF - PIN SAIPEN GENERATION BEFORE MAIN RESET
+# ZAICODE - SAIHANDOFF
+
+CURRENT OBJECTIVE (XXIV, 2026-12-15): integrate SAIPEN 0.x through `saipen.v1`;
+no mandatory 8.x runtime, protocol injection, legacy Director integration or
+authority gates; ZAICODE fully working without SAIPEN; installation, update,
+repair, uninstall and existing installs migrated and verified. Delivered to the
+owning agent's inbox, still waiting there (not yet taken) at the last look:
+
+- `_ZAICODE/audit/ingest/20261215-181758-saihandoff-zaicode-saipen-0-0-1-integration.md`
+  (the objective, acceptance and the 8.x dependency map)
+- `_ZAICODE/audit/ingest/20261215-191523-saihandoff-xxv-zaicode-facts-for-the-saipen-0-x.md`
+  (XXV: crash-safe inbox, Windows toolchain facts from a clean laptop, the
+  state of a pre-pin install found there)
+
+Everything below is the historical 8.x pin, done and kept only so installs did
+not break while `main` changed. It is not the target.
+
+## History: pin SAIPEN generation before the main reset
 
 STATUS 2026-12-15 evening: pin pushed to GitLab `master` (004a5eb0, setup exe rebuilt with
 the pin embedded). Earlier: install/update/repair pin on branch

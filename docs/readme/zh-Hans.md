@@ -29,6 +29,10 @@ cd saipen
 cargo install --path .
 ```
 
+> [!NOTE]
+> **Windows:** Rust 的默认工具链通过 Visual Studio C++ Build Tools 进行链接。没有它们，`cargo install` 会因 `linker link.exe not found` 而停止。请安装 Build Tools（“Desktop development with C++”工作负载），或改用 Rust 自包含的 GNU 工具链：
+> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal`，然后 `cargo +stable-x86_64-pc-windows-gnu install --path .`
+
 在自己的项目目录中运行（将示例目标替换为自己的目标）：
 
 ```sh

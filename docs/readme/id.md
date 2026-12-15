@@ -29,6 +29,10 @@ cd saipen
 cargo install --path .
 ```
 
+> [!NOTE]
+> **Windows:** Toolchain default Rust menautkan dengan Visual Studio C++ Build Tools. Tanpanya, `cargo install` berhenti dengan `linker link.exe not found`. Pasang Build Tools (workload «Desktop development with C++»), atau gunakan toolchain GNU mandiri milik Rust sebagai gantinya:
+> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` lalu `cargo +stable-x86_64-pc-windows-gnu install --path .`
+
 Di direktori proyek Anda (ganti contoh tujuan dengan tujuan Anda):
 
 ```sh

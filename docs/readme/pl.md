@@ -29,6 +29,10 @@ cd saipen
 cargo install --path .
 ```
 
+> [!NOTE]
+> **Windows:** Domyślny toolchain Rusta linkuje z Visual Studio C++ Build Tools. Bez nich `cargo install` zatrzymuje się z `linker link.exe not found`. Zainstaluj Build Tools (obciążenie „Desktop development with C++”) lub użyj zamiast tego samodzielnego toolchaina GNU Rusta:
+> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal`, a następnie `cargo +stable-x86_64-pc-windows-gnu install --path .`
+
 W katalogu własnego projektu (zastąp przykładowy cel własnym):
 
 ```sh
