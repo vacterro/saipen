@@ -82,14 +82,22 @@ def remote(host, script, timeout=600):
     return int(m.group(2) or 0), out
 
 
-def chat(messages, tries=6):
+# Seconds to keep retrying an overloaded provider (backoff 5-60 s) before the
+# session dies of it; the default gives up after about two minutes.
+PATIENCE = float(os.environ.get("LLM_PATIENCE", "135"))
+
+
+def chat(messages):
     body = json.dumps({"model": LLM_MODEL, "messages": messages, "max_tokens": 16000, "temperature": 0.2,
                        "stream": True, "reasoning_effort": "low", "stream_options": {"include_usage": True}}).encode()
     headers = {"Content-Type": "application/json", "User-Agent": "saipen-test-host/1.0",
                "Authorization": "Bearer " + pathlib.Path(LLM_KEY_FILE).read_text(encoding="ascii").strip()}
     reason = ""
-    for turn in range(tries):
+    start = time.time()
+    for turn in range(10_000):
         if turn:
+            if time.time() - start > PATIENCE:
+                break
             time.sleep(min(5 * 2 ** (turn - 1), 60))
         try:
             req = urllib.request.Request(LLM_URL, data=body, headers=headers, method="POST")

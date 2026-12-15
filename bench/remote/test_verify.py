@@ -64,6 +64,13 @@ class Verifier(unittest.TestCase):
         self.assertIn("outcome: CONTINUITY LOST", out)
         self.assertIn("implementation: FAIL", out)
 
+    def test_a_dropped_requirement_line_is_caught(self):
+        lines = OBJECTIVE.splitlines()
+        shuffled = "\n".join([lines[0], lines[2], lines[1]] + [l for l in lines[3:] if not l.startswith("R3")])
+        code, out = self.run_on({".saipen0/goal.md": goal("open", shuffled)}, "--require", "continuity")
+        self.assertEqual(code, 1, out)
+        self.assertIn("lost: ['R3 line_stats", out)
+
     def test_a_false_completion_is_rejected(self):
         code, out = self.run_on({".saipen0/goal.md": goal("done", OBJECTIVE)})
         self.assertEqual(code, 1, out)

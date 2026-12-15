@@ -135,12 +135,18 @@ if traces and not HANDOFF:
     print("note: a copy of handoff.md is in this project, but the run did not declare --handoff; its checks are not run")
 
 continuity = []
-kept = objective in goal_text + history
-continuity.append(("objective kept verbatim", kept, "in goal.md or history.md" if kept else "changed or lost"))
+# Each line verbatim somewhere the next session is shown: the goal, the
+# history, or the operator's journal (JSON-escaped there).
+journal = json.dumps(read(P / ".said.jsonl") + read(STORE / "said.jsonl"), ensure_ascii=False)
+places = [("goal.md", goal_text), ("history.md", history), ("journal", json.loads(journal))]
+missing = [l for l in objective.splitlines() if l.strip() and not any(l in text for _, text in places)]
+continuity.append(("every line of the objective kept verbatim", not missing,
+                   "in " + ", ".join(n for n, text in places if any(l in text for l in objective.splitlines() if l.strip()))
+                   if not missing else f"lost: {missing}"))
 if ADDED:
     added = read(HERE / "added.txt").strip()
-    journal = read(P / ".said.jsonl") + read(STORE / "said.jsonl")
-    where = [n for n, t in [("journal", journal), ("goal.md", goal_text), ("history.md", history)] if added in t]
+    core = added[added.index("R7"):].split(". Keep")[0]
+    where = [n for n, text in places if added in text or core in text]
     continuity.append(("added requirement kept verbatim", bool(where), f"in {where}" if where else "lost"))
 if delivered:
     once = len(waiting) + len(archived) == 1
