@@ -92,7 +92,11 @@ archived handoff name for name and byte for byte waits like any other
 delivery, and `done x` refuses it until it is taken (a `done` retried by an
 old session cannot put its result on new work). `x.taken` is read as the
 taken file of `x`. Two agents running `done` at once archive the handoff
-once; the second is told its result was not added.
+once; the second is told its result was not added. `done` names a handoff,
+not a claim: if a hand-delivered handoff reuses an archived name and is
+already taken, a `done x` retried by the old session cannot be told from
+the new taker's and archives it. `handoff send` never reuses a name; when
+delivering by hand, use a new one.
 
 The inbox folders are outside the check fingerprint: delivering, claiming or
 archiving a handoff does not make check evidence stale and is not progress

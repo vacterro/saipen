@@ -1110,6 +1110,17 @@ fn an_interrupted_inbox_move_is_finished_never_duplicated() {
     fs::hard_link(p.root.join("audit/archive/.t8.closing"), p.root.join("audit/archive/t8.md")).unwrap();
     p.write("audit/ingest/.saipen-t9.4242.tmp", "a temp file of a dead send");
     p.write("audit/ingest/.someone-elses.tmp", "not ours");
+    // a different taken file that merely opens the closing text stays
+    p.write("audit/archive/.t10.closing", "abc\n---\n\n## Result (t)\n\nr\n");
+    p.write("audit/ingest/t10.taken.md", "ab");
+    let me = p.root.display().to_string();
+    p.ok(&["handoff", "send", &me, "a new one"]); // delivering settles too
+    assert_eq!(p.read("audit/ingest/t10.taken.md"), "ab");
+    assert!(p.read("audit/archive/t10.md").starts_with("abc\n"));
+    fs::remove_file(p.root.join("audit/ingest/t10.taken.md")).unwrap();
+    for n in ingest(&p).into_iter().filter(|n| n.ends_with("a-new-one.md")) {
+        fs::remove_file(i.join(n)).unwrap();
+    }
     let _ = p.run(&["handoff", "release", "nothing-here"]); // any inbox command settles first
     assert!(!p.root.join("audit/archive/.t2.closing").exists() && !p.root.join("audit/archive/.t8.closing").exists());
     assert_eq!(inbox_names(&p, "audit/archive").iter().filter(|n| n.contains("t8")).collect::<Vec<_>>(), ["t8.md"]);

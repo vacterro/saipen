@@ -170,18 +170,17 @@ pub fn redact(text: &str) -> String {
         ["sk-", "sk_", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "xoxb-", "xoxp-", "glpat-", "AKIA", "AIza", "hf_"];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    // Private key blocks, whole.
+    // Private key blocks, whole; other blocks (certificates) stay.
     while let Some(i) = rest.find("-----BEGIN") {
         let block = &rest[i..];
-        let end = block.find("-----END").and_then(|e| block[e + 8..].find("-----").map(|k| e + 8 + k + 5));
-        match end {
-            Some(e) if block[..e].contains("PRIVATE KEY") => {
-                out.push_str(&mask_tokens(&rest[..i], &PREFIXES));
-                out.push_str("[private key removed]");
-                rest = &block[e..];
-            }
-            _ => break,
+        let Some(e) = block.find("-----END").and_then(|e| block[e + 8..].find("-----").map(|k| e + 8 + k + 5)) else { break };
+        out.push_str(&mask_tokens(&rest[..i], &PREFIXES));
+        if block[..e].contains("PRIVATE KEY") {
+            out.push_str("[private key removed]");
+        } else {
+            out.push_str(&block[..e]);
         }
+        rest = &block[e..];
     }
     out.push_str(&mask_tokens(rest, &PREFIXES));
     out
@@ -222,7 +221,10 @@ mod tests {
         assert!(r.contains("[key removed] and [key removed] please") && r.contains("skip-the-tests-for-now stays"), "{}", r);
         let pem = "before\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3NzaC1\n-----END OPENSSH PRIVATE KEY-----\nafter";
         assert_eq!(redact(pem), "before\n[private key removed]\nafter");
-        assert_eq!(redact("-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----"), "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----");
+        let cert = "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----";
+        assert_eq!(redact(cert), cert);
+        let both = format!("{}\n{}", cert, pem.replace("before\n", "").replace("\nafter", ""));
+        assert_eq!(redact(&both), format!("{}\n[private key removed]", cert));
         assert_eq!(redact("Переведи README, сохрани таблицы"), "Переведи README, сохрани таблицы");
     }
 }

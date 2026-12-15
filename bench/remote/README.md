@@ -34,4 +34,7 @@ LLM_KEY_FILE         a file holding the provider key (read per call, never logge
 ```
 
 SAIPEN is expected at `%USERPROFILE%\.cargo\bin\saipen.exe` on the test machine
-(`cargo install --path .`, see the README).
+(`cargo install --path .`, see the README). The `.ps1` files hold Cyrillic
+paths and are UTF-8 without a BOM: send them with `dshost.remote` (as the
+scenarios do) or run them under PowerShell 7; Windows PowerShell 5.1 reads a
+BOM-less file in the ANSI code page.

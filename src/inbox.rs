@@ -171,16 +171,16 @@ fn same(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// `whole` exists and starts with the bytes of `part`: the closing text of
-/// that taken file.
+/// `whole` is the closing text of the taken file `part`: exactly its bytes,
+/// the newline `with_result` adds when they lack one, then the result marker.
 fn opens(part: &Path, whole: &Path) -> bool {
     if !whole.is_file() {
         return false;
     }
-    match (fs::read(part), fs::read(whole)) {
-        (Ok(p), Ok(w)) => w.starts_with(&p),
-        _ => false,
-    }
+    let (Ok(p), Ok(w)) = (fs::read(part), fs::read(whole)) else { return false };
+    let Some(rest) = w.strip_prefix(p.as_slice()) else { return false };
+    let rest = if p.ends_with(b"\n") { rest } else { rest.strip_prefix(b"\n").unwrap_or(b"") };
+    rest.starts_with(RESULT)
 }
 
 const RESULT: &[u8] = b"\n---\n\n## Result (";
@@ -348,6 +348,9 @@ pub fn send(project: &Path, text: &str, title_hint: Option<&str>) -> Result<Path
     let stem = format!("{}-{}-{}", &stamp[..8], &stamp[8..14.min(stamp.len())], slug(&head));
     let (ingest, archive) = (project.join(INGEST), project.join(ARCHIVE));
     let _lock = lock(project)?;
+    // A `done` a crash interrupted names its archive entry first, so the new
+    // file never takes that name.
+    settle(project)?;
     put_new(&ingest, &stem, text.as_bytes(), &[&ingest, &archive])
 }
 
