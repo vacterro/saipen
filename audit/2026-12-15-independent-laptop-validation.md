@@ -279,9 +279,10 @@ installed its pinned binary (sha256 60ac2be4...) to
 | `brief` there | exit 0, the profile's "store" | exit 1, no store |
 | `init` in the profile folder | exit 0, "already exists" | exit 3, refused: the user's SAIPEN home |
 
-So with its current pin, ZAICODE's own install makes every project below
-the user's profile a SAIPEN project. The re-pin is point A of its XXVIII
-handoff.
+So with its current pin, once ZAICODE has installed SAIPEN, any `saipen`
+command run in a project below the user's profile binds to the profile.
+ZAICODE's own detection (`projectHasSaipen0`) checks only the workspace root
+and is not misled. The re-pin is point A of its XXVIII handoff.
 
 Session identity, by source:
 - Claude Code: `CLAUDE_CODE_SESSION_ID` equals the hook's `session_id`
