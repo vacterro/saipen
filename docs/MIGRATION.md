@@ -206,12 +206,32 @@ passed. Results:
     refuses. Installed now: 05d58e4e5 (`~/.saipen0/bin/saipen.exe` sha256
     7b8e66f9…, adds the finished-request note to imports); da0c40bf and
     b9973994 are kept in `~/.saipen0/prev/`. A read-only audit of the 42 found no staged file among the
-    52 899 discarded ones. None of the 19 was migrated:
-    - 7 are quiet and their dry runs pass: _AUDAPACK, _LIMISAW, _SAIPLAN,
-      _SAISENT, _SMART_VAC_CLEANER, _VACZEN_CALENDAR, _VacWPlayer.
-      Migrate still refuses them, because at 19:51:52Z a live 8.x process
-      wired the 8.x guard into `~/.zcode/cli/config.json` again
-      (`_SAIPEN/tools/install_host_guard.py`; T7).
+    52 899 discarded ones. Then none of the 19 was migrated, because at
+    19:51:52Z the 8.x guard was wired into `~/.zcode/cli/config.json`
+    again (`_SAIPEN/tools/install_host_guard.py`, run with the 8.x machine
+    Python; the guard file equals machine runtime 3e89a209).
+  - Unwired 2026-12-16 21:24Z (SAIHANDOFF XXXVI, operator-approved): the
+    two guard entries (UserPromptSubmit, Stop) are removed and every other
+    setting is kept; the config now equals its state before the rewire
+    (`config.json.2cd91a422a18e84f.bak`). `~/.zcode/hooks/saipen-guard.py`
+    is the 8.x inert stand-in (`SAIPEN_RETIRED_HOST_HOOK = True`, exits 0),
+    so a ZAICODE session that loaded the old command keeps running, and 8.x
+    host checks read the hook as retired, not stale. Rollback: config,
+    guard and manifest in `~/.saipen-8x-retired/20261216/zcode-unwire/`,
+    plus `config.json.saipen0-unwire-20261216.bak`. No other host config
+    wires the guard. Not found: which live 8.x process ran the installer.
+    The self-repair markers (`~/.saipen/self-repair/`), the injection log,
+    the disabled `saipen-inject` task, the ZAICODE app and launcher, and
+    SAITULS's hook projection were all ruled out. An explicit 8.x install
+    would wire it again; migrate then refuses again, and nothing is lost.
+  - Then (21:25Z) the 7 quiet projects were migrated with 7b8e66f9:
+    _AUDAPACK, _LIMISAW, _SAIPLAN, _SAISENT, _SMART_VAC_CLEANER,
+    _VACZEN_CALENDAR, _VacWPlayer. In each: one store (`saipen-rebirth 1`),
+    no `.saipen0/`, RETENTION status complete, a rerun says nothing to do.
+    `saipen check` there reports the projects' own state, unchanged by
+    migrate: in _AUDAPACK, lint findings plus a registered test file the
+    owner's working tree deletes; in the others, no checks registered.
+  - Still deferred, 12 of 19:
     - 2 wait on their owners, because their own code reads the 8.x store
       at its old path: _SAIPENVIEW (tests and `tools/export_source.py`
       read `.saipen/STATE.md`, `BOARD.md` and `LOG.md`) and _BZ_MAP_MAG
@@ -219,10 +239,10 @@ passed. Results:
     - 10 are still active: _ZAICODE, __SAIMAIL__, __SAITULS, _BZDECOMP,
       _BZ_REA, _OCTANE_STUDY, _RESONIC_STUDY, _FastPrompter,
       _SAI_WEBSITE and Wintage.
-  - The rewired guard takes any folder that has `.saipen/STATE.md` for
-    8.x. On Windows the canonical store's `state.md` matches that name, so
-    ZAICODE CLI sessions in canonical projects meet the 8.x guard until it
-    is unwired again.
+  - While it was wired, the 8.x guard took any folder that has
+    `.saipen/STATE.md` for 8.x. On Windows the canonical store's
+    `state.md` matches that name. With the stand-in, no canonical store
+    is read as an 8.x store.
 - **Left as they are**:
   - `_AI_STUFF_AGENTIC`: a category folder. A store there would bind every
     store-less project below it.
