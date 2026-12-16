@@ -48,7 +48,10 @@ fn refused(mut text: String, why: &str) -> Outcome {
 }
 
 pub fn run(root: &Path, apply: bool) -> Result<Outcome, String> {
-    if store::is_user_home(&root.join(store::DIR)) {
+    // The user's SAIPEN home: named by the environment, or recognised by what
+    // only a home holds (the journal folder, installed binaries).
+    let home = root.join(store::DIR);
+    if store::is_user_home(&home) || home.join("said").is_dir() || home.join("bin").is_dir() {
         return Ok(refused(
             String::new(),
             "this is the user's home folder: its .saipen0/ is the SAIPEN home (binaries, journal, style), not a project store, and a .saipen/ here is the 8.x home. The user home moves in its own coordinated step, never by `saipen migrate`; nothing was changed",

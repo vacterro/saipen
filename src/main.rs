@@ -283,15 +283,17 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
         }
         "handoff" => handoff(&cli),
         "migrate" => {
-            // This folder when it holds a store of any kind (an 8.x project
-            // nested in a SAIPEN one is itself the project), else the store above.
+            // Only the folder it runs in, never a store found above it: a
+            // nested 8.x project is itself the project, and a walk upward
+            // could reach a store nobody meant to move.
             let here = cwd();
-            let root = match Store::locate(&here) {
-                Ok(Some(st)) if store::layout(&here) == store::Layout::Plain => st.root,
-                _ => here,
-            };
-            let out = migrate::run(&root, cli.flag("--apply")).map_err(Fail::Error)?;
+            let out = migrate::run(&here, cli.flag("--apply")).map_err(Fail::Error)?;
             print!("{}", out.text);
+            if store::layout(&here) == store::Layout::Plain {
+                if let Ok(Some(st)) = Store::locate(&here) {
+                    println!("the nearest store is {}: run `saipen migrate` in {}", st.dir.display(), st.root.display());
+                }
+            }
             Ok(out.code)
         }
         "task" | "tasks" => task_cmd(&cli),

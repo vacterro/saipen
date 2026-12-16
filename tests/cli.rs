@@ -2144,6 +2144,23 @@ fn migrate_refuses_competing_or_live_data_and_resumes_after_a_crash() {
     let o = p.cmd(&["migrate"]).current_dir(p.root.join("sub")).env("USERPROFILE", p.root.join("fake-home")).env("HOME", p.root.join("fake-home")).output().unwrap();
     assert!(out(&o).contains("layout: legacy") && out(&o).contains("sub"), "{}", out(&o));
 
+    // A folder without a store: the store above it is named, never migrated.
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    fs::create_dir_all(p.root.join("plain")).unwrap();
+    let o = p.cmd(&["migrate", "--apply"]).current_dir(p.root.join("plain")).env("USERPROFILE", p.root.join("fake-home")).env("HOME", p.root.join("fake-home")).output().unwrap();
+    assert!(out(&o).contains("run `saipen migrate` in"), "{}", out(&o));
+    assert!(p.root.join(".saipen0").is_dir() && !p.root.join(".saipen").exists(), "the store above was not moved");
+
+    // A SAIPEN home the environment does not name (a test or a tool that
+    // changed USERPROFILE and HOME) is still never migrated.
+    let p = Proj::new(false);
+    p.write(".saipen0/said/x.jsonl", "{}\n");
+    p.write(".saipen0/.lock", "");
+    let o = migrate(&p, &["--apply"]);
+    assert_eq!(code(&o), 3, "{}", out(&o));
+    assert!(p.root.join(".saipen0/said/x.jsonl").is_file() && !p.root.join(".saipen").exists());
+
     // The user's home folder: its .saipen0/ is the SAIPEN home, its .saipen/
     // the 8.x home. Never migrated as a project.
     let p = Proj::new(false);
