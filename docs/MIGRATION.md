@@ -201,10 +201,11 @@ passed. Results:
     Migrate refuses on its own while 8.x writes there, a guard is wired or
     an 8.x process works there.
   - Recheck 2026-12-16T20:35Z (T22), with a93a789a3 installed
-    (`~/.saipen0/bin/saipen.exe` sha256 da0c40bf…; b9973994 kept in
-    `~/.saipen0/prev/`). Since that build, a file that is only staged, or
+    (sha256 da0c40bf…). Since that build, a file that is only staged, or
     has a staged change, is kept, and a repository git cannot read
-    refuses. A read-only audit of the 42 found no staged file among the
+    refuses. Installed now: 05d58e4e5 (`~/.saipen0/bin/saipen.exe` sha256
+    7b8e66f9…, adds the finished-request note to imports); da0c40bf and
+    b9973994 are kept in `~/.saipen0/prev/`. A read-only audit of the 42 found no staged file among the
     52 899 discarded ones. None of the 19 was migrated:
     - 7 are quiet and their dry runs pass: _AUDAPACK, _LIMISAW, _SAIPLAN,
       _SAISENT, _SMART_VAC_CLEANER, _VACZEN_CALENDAR, _VacWPlayer.
