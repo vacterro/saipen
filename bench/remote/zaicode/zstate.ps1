@@ -1,5 +1,6 @@
-# The SAIPEN side of a live ZAICODE run: saipen.v1 JSON on one line, then the
-# project's own checks.
+# The SAIPEN side of a live ZAICODE run, as JSON lines: saipen.v1 (what SAIPEN
+# recorded), the sha256 of the SAIPEN binary, then zref.py's independent
+# judgement of the project (reference cases, the project's tests, mutants).
 [CmdletBinding(PositionalBinding = $false)]
 param(
   [string]$Proj,
@@ -8,5 +9,5 @@ param(
 $env:PATH = [Environment]::GetEnvironmentVariable('PATH', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('PATH', 'User')
 Set-Location -LiteralPath $Proj
 & $Exe json
-python -m unittest -q 2>&1 | Select-Object -Last 1
-"unittest exit $LASTEXITCODE"
+'{"saipen_sha256": "' + (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash.ToLowerInvariant() + '"}'
+python -I (Join-Path $PSScriptRoot 'zref.py') $Proj

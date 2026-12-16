@@ -7,7 +7,7 @@ API key and forwards to the upstream endpoint. The key never leaves this
 machine: not in the host's config, not in a log, not on the test machine.
 
     python llmproxy.py --port 18080 --upstream https://api.tokenrouter.com/v1 \
-        --key-file ~/.claude/secrets/tokenrouter.key --log proxy.log
+        --key-file <file holding the key> --log proxy.log
     ssh -N -R 18080:127.0.0.1:18080 user@test-machine
 
 Every request is logged as one line: time, method, path, model, status,

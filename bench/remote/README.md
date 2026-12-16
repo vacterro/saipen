@@ -39,24 +39,38 @@ It drives a Windows test machine over OpenSSH from a controller machine.
 - `scenario_z.sh`: actual ZAICODE. A ZAICODE CLI built on the test machine
   runs headless sessions against a real model, reached through
   `llmproxy.py` on the controller and an ssh reverse tunnel (the key stays on
-  the controller). Checks: ZAICODE's runtime loader sees the hooks
-  `saipen init --claude` writes; an ordinary message is never pushed; bare
-  `cc` with five tasks, each asking the model to end its turn, is carried past
-  ZAICODE's fixed continuation cap until all are done, by the ZAICODE session
-  that owns them; a later `cc` with nothing left changes nothing; and the
-  same five-task `cc` through ZAICODE's app-server (the desktop's protocol
-  child, the only mode that runs project hooks) in the production layout,
-  its hooks trusted, reaches the SAIPEN hooks and is carried to the end. The
-  remote side is `zaicode/*.ps1` (sandbox home, provider config, project, run,
-  state, loader probe), `zaicode/zapp.py` (a minimal desktop host: v4
-  createSession/sendText, session events) and `zaicode/zstream.py` (reads the
-  event stream).
-  Prerequisite on the test machine: Node 24, a ZAICODE tree from
-  `git archive`, `pnpm install --frozen-lockfile --ignore-scripts`, then
-  `pnpm --filter "@zcode/cli..." run build`. `zaicode_build.sh <commit>`
-  does this for one exact commit of `ZAICODE_REPO` (remote side
-  `zaicode/zbuild.ps1`, each step's log kept next to the tree) and prints the
-  `ZAICODE_TREE` and `ZAICODE_CJS` that point `scenario_z.sh` at it.
+  the controller). Stages: ZAICODE's runtime loader sees the hooks
+  `saipen init --claude` writes; an ordinary message is never pushed (N);
+  bare `cc` with five tasks, each asking the model to end its turn, is carried
+  past ZAICODE's old continuation cap until all are done (C); a later `cc`
+  with nothing left changes nothing (E); the same five-task `cc` through
+  ZAICODE's app-server, the desktop's protocol child and the only mode that
+  runs project hooks, in the production layout with its hooks trusted (A),
+  and a later `cc` there with nothing left and no new trust grant (AE). A and
+  AE validate the app-server, not the desktop GUI and not an installed
+  release.
+  `zaicode/zverify.py` judges the run from expectations of its own: the five
+  task ids, titles and dependencies zsetup.ps1 registers (a task the run lost
+  still counts), each done with evidence and owned by the session that ran
+  it; `zaicode/zref.py`, run on the test machine after each stage, checks
+  calc.py against reference cases, runs the project's tests (a suite that ran
+  no test fails) and runs them again against a correct calc.py and against
+  five wrong ones, each of which must fail; the SAIPEN binary in every stage
+  has the sha256 `SAIPEN_ZEXE_SHA256` names; the ZAICODE CLI is the bundle
+  zaicode_build.sh built from `ZAICODE_COMMIT` (without it the run is of an
+  unverified tree and that check fails). `python -m unittest test_zverify.py`
+  in `zaicode/` runs its controls, among them XXIX's negative control: one
+  task done of five and no test run, which the earlier verifier passed.
+  Prerequisite on the test machine: Node 24 and a ZAICODE build.
+  `zaicode_build.sh <commit>` makes one from exactly that commit of
+  `ZAICODE_REPO`: `git archive`, sent over ssh, its sha256 checked on arrival,
+  then `zaicode/zbuild.ps1` removes any earlier attempt (or fails), extracts,
+  runs `pnpm install --frozen-lockfile --ignore-scripts`,
+  `pnpm --filter "@zcode/cli..." run build` and the bootstrap typecheck, and
+  records the result in `zcode-<sha9>.build.json` next to the tree: `ok` only
+  when every step exited 0 and the bundle was written by this build. Any
+  failure (archive, transfer, extraction, install, build, typecheck, no or an
+  old bundle) exits nonzero. It prints the `ZAICODE_COMMIT` for scenario Z.
 - `stress.ps1`: inbox, memory and checkpoint races, crash leftovers and hook
   cost on NTFS, a UNC path and FAT32 (no hard links). Run it on the test machine.
 - `tester_scenario.ps1`: CLEAR + `cc`, uninstall, repair, reinstall and
