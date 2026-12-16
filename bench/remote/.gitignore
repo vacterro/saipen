@@ -1,2 +1,3 @@
 sessions-*.jsonl
 __pycache__/
+zaicode-*/

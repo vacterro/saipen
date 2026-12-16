@@ -288,11 +288,73 @@ Session identity, by source:
 - Claude Code: `CLAUDE_CODE_SESSION_ID` equals the hook's `session_id`
   (development machine, live).
 - dshost: sets it for every agent command.
-- ZAICODE, from its source and not from a run: it sets the variable for
-  hooks, MCP and custom commands, but not for the agent's own shell commands
-  (`buildExecutionEnv`). There a ZAICODE agent starts tasks with no owner,
-  and any session may write them. This is in its owner's inbox (XXVIII
-  handoff), with the re-pin of its installed binary.
+- ZAICODE: before 4458ed505 it set the variable for hooks, MCP and custom
+  commands, but not for the agent's own shell commands (`buildExecutionEnv`),
+  so a ZAICODE agent started tasks with no owner. Since 4458ed505 it does:
+  live on this machine, every task a ZAICODE session closed names that
+  session (next section).
+
+## Actual ZAICODE, live (XXVIII)
+
+ZAICODE as its owner delivered XXVIII A-C and addendum 2 (zcode aba280353),
+built on this machine from `git archive` (pnpm install, then
+`pnpm --filter "@zcode/cli..." run build`), run headless:
+`zcode --prompt ... --mode yolo --output-format stream-json`. The model is
+DeepSeek V4.1 Flash through `bench/remote/llmproxy.py` on the development
+machine and an ssh reverse tunnel: the provider key never reached this
+machine. ZAICODE ran under a sandbox home, so its user config and data never
+touched the profile's own ZAICODE folders. SAIPEN is ZAICODE's own pinned
+binary (sha256 ae9ed871..., rebirth/0.0.1 658e8964e). `bench/remote/scenario_z.sh`
+runs all of it; its run Z1:
+
+| check | result |
+|---|---|
+| production layout: the runtime's project-config loader sees the hooks `saipen init --claude` writes | **FAIL**: `config_file_invalid: hooks: Unrecognized keys: "SessionStart", "Stop", "UserPromptSubmit"`; 0 hook candidates, while trust review shows the 3 hooks |
+| N, ordinary message: hooks run, Stop never pushes it | PASS: SessionStart, UserPromptSubmit, Stop all ran; Stop let it go |
+| C, bare `cc`, five tasks that each ask the model to end its turn | PASS: Stop blocked 4 times, then let go; ZAICODE carried every block |
+| C, tasks | PASS: T1-T5 done with evidence, `python -m unittest` exit 0, no goal invented |
+| C, task ownership | PASS: every task names the ZAICODE session (`sess_...`), the hook's session id: `CLAUDE_CODE_SESSION_ID` reaches the agent's shell |
+| E, bare `cc` with nothing left | PASS: one Stop, let go; tree fingerprint unchanged |
+
+N, C and E ran with the SAIPEN hooks as user-level ZAICODE hooks, for two
+reasons found on the way. `zcode --prompt` never runs project hooks (only
+the app-server enables workspace hooks: `workspace_hooks_feature_disabled`
+in the log). And in the production layout the hooks do not run: the
+runtime loader (`loadProjectConfigs`) reads `.claude/settings.local.json`
+with ZAICODE's own config schema, without the Claude-shape conversion its
+trust review uses. A session in that layout ran no hook at all (no hook
+event, no journal entry, no guard). The same hooks moved to
+`.zcode/config.json` give 1 hook source with 3 events. The app-server path
+was not run here; by its code it loads project config through the same
+`createConfig` and so the same loader.
+
+Control for addendum 2: the same five-task `cc` with ZAICODE ceb951314 (before
+aba280353). SAIPEN blocked the fourth Stop too, but ZAICODE ended the turn
+after its third continuation (`MAX_STOP_HOOK_CONTINUATIONS`): T5 stayed todo.
+With aba280353, T5 was done and the fifth Stop let the session go.
+
+An earlier run with three plain tasks: the model did all three in one turn,
+and the single Stop let it go. A later `cc` with nothing left reshowed the
+operator's earlier question (kept in the journal, since no goal ever closed a
+stretch), and the model answered it again, read-only. That is wasted but
+bounded, and it is what the brief allows: "questions ... need no goal".
+
+ZAICODE's committed tree did not build. `continue-owner.ts` (the `cc`
+continue owner, since 5e6c7aabf) and `zaicodeSaipenMissionCard.ts` (since
+743cd9cbc) import `managedSuiteFromEnv` and others from
+`packages/shared/src/node/zaicodeManagedSuite.ts`, which was never
+committed. Its export line is also uncommitted. From a clean archive:
+
+| | ceb951314 / aba280353 as committed | plus the 2 uncommitted files |
+|---|---|---|
+| bootstrap `tsc --noEmit` | exit 2, TS2305 x3 (continue-owner.ts:26) | exit 0 |
+| load continue-owner.ts | SyntaxError: no export named 'managedSuiteFromEnv' | loads |
+| zaicodeSaipen0Live | 0 of 1 | 2 of 2 |
+
+Every live run above used aba280353 plus those two files. ZAICODE's other
+SAIPEN tests pass from the clean archive: services 31 of 32 (the one above),
+shared 3, adapters 3, core 7 (including addendum 2's 4), against its pinned
+binary. Both defects are in ZAICODE's inbox (XXVIII addenda 3 and 4).
 
 ## Limits of this validation
 
@@ -310,11 +372,11 @@ Session identity, by source:
   Switching OS accounts or SAIPEN homes starts a new operator journal by
   design (tested in the CLI suite, documented); host-account switching
   within one OS account keeps it.
-- **ZAICODE**: its owner has built the saipen.v1 reader, Director mapping,
-  per-project hook discovery and installer slices (development machine,
-  its own tests). Its agent's shell commands carry no session id yet, and its
-  pinned binary predates XXVIII; both are in its inbox. Nothing about ZAICODE +
-  SAIPEN 0.x is validated on this machine yet.
+- **ZAICODE**: headless sessions only (`zcode --prompt`), one model, with
+  the SAIPEN hooks as user-level hooks. The desktop's app-server path was not
+  driven, and the production hook layout runs nothing until ZAICODE's loader
+  reads `.claude/settings.local.json` (addendum 4). Its committed tree builds
+  only with two uncommitted files (addendum 3).
 - Not tested: Windows Sandbox or virtual machines, Windows 10, ARM64, Linux,
   macOS, a real network drive or USB stick (a local SMB share and a FAT32 VHD
   stood in), loss of the SSH link mid-command, days-long operation.

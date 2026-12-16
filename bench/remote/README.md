@@ -36,6 +36,19 @@ It drives a Windows test machine over OpenSSH from a controller machine.
   session without `cc` must never be pushed into the tasks, the `cc` session
   must be carried by the Stop hook until every task is done and then let go,
   and a later `cc` with nothing left must end at once. Exit 0 only when all hold.
+- `scenario_z.sh`: actual ZAICODE. A ZAICODE CLI built on the test machine
+  runs headless sessions against a real model, reached through
+  `llmproxy.py` on the controller and an ssh reverse tunnel (the key stays on
+  the controller). Checks: ZAICODE's runtime loader sees the hooks
+  `saipen init --claude` writes; an ordinary message is never pushed; bare
+  `cc` with five tasks, each asking the model to end its turn, is carried past
+  ZAICODE's fixed continuation cap until all are done, by the ZAICODE session
+  that owns them; a later `cc` with nothing left changes nothing. The remote
+  side is `zaicode/*.ps1` (sandbox home, provider config, project, run,
+  state, loader probe); `zaicode/zstream.py` reads the event stream.
+  Prerequisite on the test machine: Node 24, a ZAICODE tree from
+  `git archive`, `pnpm install --frozen-lockfile --ignore-scripts`, then
+  `pnpm --filter "@zcode/cli..." run build`.
 - `stress.ps1`: inbox, memory and checkpoint races, crash leftovers and hook
   cost on NTFS, a UNC path and FAT32 (no hard links). Run it on the test machine.
 - `tester_scenario.ps1`: CLEAR + `cc`, uninstall, repair, reinstall and
