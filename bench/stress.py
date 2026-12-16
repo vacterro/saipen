@@ -1,4 +1,4 @@
-"""Several agent processes share one .saipen0/ store at once.
+"""Several agent processes share one store at once.
 
 usage: python stress.py <saipen.exe> <scratch dir (recreated)> [workers] [iterations]
 
@@ -42,13 +42,14 @@ t = time.time()
 with cf.ThreadPoolExecutor(W) as ex:
     errs = [e for r in ex.map(worker, range(W)) for e in r]
 wall = time.time() - t
-state = open(os.path.join(root, ".saipen0", "state.md"), encoding="utf-8").read()
+store = os.path.join(root, ".saipen" if os.path.isfile(os.path.join(root, ".saipen", "format")) else ".saipen0")
+state = open(os.path.join(store, "state.md"), encoding="utf-8").read()
 per = collections.defaultdict(list)
 for w, s in re.findall(r"w(\d+)-s(\d+)", state.split("## Done", 1)[1]):
     per[int(w)].append(int(s))
 holes = {w: v for w, v in per.items() if sorted(v) != list(range(min(v), N))}
-mem = len(os.listdir(os.path.join(root, ".saipen0", "memory")))
-tmp = [f for f in os.listdir(os.path.join(root, ".saipen0")) if f.endswith(".tmp")]
+mem = len(os.listdir(os.path.join(store, "memory")))
+tmp = [f for f in os.listdir(store) if f.endswith(".tmp")]
 res = {"workers": W, "iterations": N, "commands": W * N * 5, "wall_s": round(wall, 1), "failed_commands": len(errs),
        "first_failures": errs[:3], "memory_entries": mem, "expected_entries": W * N, "leftover_tmp": tmp,
        "done_retained": sum(map(len, per.values())), "done_holes": holes}

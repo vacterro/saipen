@@ -13,6 +13,7 @@ function Check($where, $what, $ok, $detail) {
 function S([string]$dir) { Push-Location -LiteralPath $dir; try { & $exe @args 2>&1 | ForEach-Object { "$_" } } finally { Pop-Location } }
 
 # N copies of one saipen command at once; returns the exit codes and outputs.
+function Store([string]$dir) { if (Test-Path -LiteralPath (Join-Path $dir '.saipen\format')) { Join-Path $dir '.saipen' } else { Join-Path $dir '.saipen0' } }
 function Invoke-Many([string]$dir, [int]$n, [string[]]$cmd) {
   $procs = @()
   for ($i = 0; $i -lt $n; $i++) {
@@ -71,11 +72,11 @@ function Suite([string]$where, [string]$base) {
 
   # 30 memories and 30 checkpoints written at once: all kept
   $null = Invoke-Many $p 30 @('remember', 'fact number {i}', '--body', 'body {i}')
-  $mem = @(Get-ChildItem -LiteralPath (Join-Path $p '.saipen0\memory') -File).Count
+  $mem = @(Get-ChildItem -LiteralPath (Join-Path (Store $p) 'memory') -File).Count
   Check $where 'memory race' ($mem -eq 30) "memories=$mem of 30"
   # 12 checkpoints at once (the Done list keeps the 12 newest by design): all kept
   $null = Invoke-Many $p 12 @('checkpoint', '--done', 'step {i}')
-  $state = [IO.File]::ReadAllText((Join-Path $p '.saipen0\state.md'))
+  $state = [IO.File]::ReadAllText((Join-Path (Store $p) 'state.md'))
   $kept = @(0..11 | Where-Object { $state -match "step $_\b" }).Count
   Check $where 'checkpoint race' ($kept -eq 12) "done items kept=$kept of 12"
 

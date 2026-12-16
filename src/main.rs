@@ -23,7 +23,7 @@ const USAGE: &str = "\
 saipen 0.0.1 - memory, goal, recovery and evidence for coding agents
 
   saipen [brief]                      session brief (what a model should see first)
-  saipen init [--claude]              create .saipen0/ here (and Claude Code hooks)
+  saipen init [--claude]              create .saipen/ here (and Claude Code hooks)
   saipen migrate [--apply]            move the store to the canonical .saipen/ (dry run without --apply)
   saipen goal                         show the goal
   saipen goal set <text|-> [--accept A]... [--constraint C]... [--manual]   (- reads stdin)
@@ -152,7 +152,7 @@ fn cwd() -> PathBuf {
 fn need_store() -> Result<Store, Fail> {
     match Store::locate(&cwd()) {
         Ok(Some(st)) => Ok(st),
-        Ok(None) => Err(Fail::Error(format!("no {} store here or above; run `saipen init` in the project root", store::DIR))),
+        Ok(None) => Err(Fail::Error(format!("no {} store here or above; run `saipen init` in the project root", store::CANONICAL))),
         Err(why) => Err(Fail::Error(why)),
     }
 }
@@ -546,7 +546,7 @@ fn task_cmd(cli: &Cli) -> Result<i32, Fail> {
 }
 
 /// The inbox lives at the project root: the store's root, or here when the
-/// project has no `.saipen0/` (the convention works without SAIPEN).
+/// project has no store (the convention works without SAIPEN).
 fn handoff(cli: &Cli) -> Result<i32, Fail> {
     let root = Store::find(&cwd()).map(|s| s.root).unwrap_or_else(cwd);
     let name = || cli.pos.get(1).map(|s| s.as_str()).ok_or_else(|| Fail::Usage("handoff take|done|release needs a name".into()));
@@ -677,26 +677,38 @@ fn init(cli: &Cli) -> Result<i32, Fail> {
         println!("REFUSED: damaged SAIPEN store here: {}. Nothing was changed.", why);
         return Ok(3);
     }
-    let canonical = matches!(lay, store::Layout::Canonical | store::Layout::Parallel);
+    // A new store is canonical (.saipen/). Beside an 8.x .saipen/ it starts as
+    // .saipen0/ until `saipen migrate` parks the 8.x store and renames it.
+    let canonical = matches!(lay, store::Layout::Plain | store::Layout::Canonical | store::Layout::Parallel);
     let st = if canonical { Store::canonical(&root) } else { Store::at(&root) };
-    if store::is_user_home(&st.dir) {
+    // Neither name in the folder that holds the SAIPEN home is a project store.
+    if store::is_user_home(&st.dir) || store::is_user_home(&root.join(store::DIR)) {
         println!(
-            "REFUSED: {} is the user's SAIPEN home (journal, style, installed binaries), not a project store. Run `saipen init` in a project folder.",
-            st.dir.display()
+            "REFUSED: {} holds the user's SAIPEN home (journal, style, installed binaries), not a project store. Run `saipen init` in a project folder.",
+            root.display()
         );
         return Ok(3);
     }
     let fresh = !st.dir.is_dir();
-    if fresh {
+    // The marker first: a .saipen/ without it reads as 8.x history. The rest
+    // only where missing, so a run cut short is completed by the next one.
+    if canonical && !st.path(store::MARKER).exists() {
+        st.write(store::MARKER, &format!("{}\n", store::FORMAT))?;
+    }
+    if !st.path(".gitignore").exists() {
         st.write(".gitignore", GITIGNORE)?;
+    }
+    if !st.path(check::CHECKS).exists() {
         st.write(check::CHECKS, CHECKS_TEMPLATE)?;
-        std::fs::create_dir_all(st.path("memory")).map_err(|e| e.to_string())?;
+    }
+    std::fs::create_dir_all(st.path("memory")).map_err(|e| e.to_string())?;
+    if fresh {
         println!("created {}", st.dir.display());
     } else {
         println!("{} already exists; nothing overwritten", st.dir.display());
     }
     if matches!(lay, store::Layout::Legacy | store::Layout::Both) {
-        println!("legacy .saipen/ found: untouched. To bring its knowledge over: saipen import-legacy");
+        println!("an 8.x .saipen/ is here: untouched. `saipen migrate --apply` parks it inside the store and moves the store to .saipen/; `saipen import-legacy` brings its knowledge in as candidates");
         println!("8.x hooks (guard of 2026-12-15 or later) stand down here while .saipen0/ exists; rollback without losing memory: rename .saipen0/ to .saipen0-off/ (rename back to return)");
     }
     if cli.flag("--claude") {

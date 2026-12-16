@@ -89,6 +89,13 @@ impl Proj {
     fn read(&self, rel: &str) -> String {
         fs::read_to_string(self.root.join(rel)).unwrap_or_default()
     }
+    /// A store as a binary from before the canonical switch left it:
+    /// `.saipen0/`, unmarked.
+    fn init_transitional(&self) {
+        self.ok(&["init"]);
+        fs::remove_file(self.root.join(".saipen/format")).unwrap();
+        fs::rename(self.root.join(".saipen"), self.root.join(".saipen0")).unwrap();
+    }
 }
 
 fn out(o: &Output) -> String {
@@ -110,7 +117,7 @@ fn no_store_is_reported_not_invented() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("saipen init"));
     assert!(p.ok(&["json"]).contains("\"present\":false"));
     assert_eq!(p.hook("SessionStart"), "", "hook must stay silent in projects without a store");
-    assert!(!p.root.join(".saipen0").exists());
+    assert!(!p.root.join(".saipen").exists());
 }
 
 #[test]
@@ -118,7 +125,7 @@ fn init_is_non_destructive_and_leaves_legacy_alone() {
     let p = Proj::new(false);
     p.write(".saipen/STATE.md", "legacy state\n");
     let first = p.ok(&["init"]);
-    assert!(first.contains("legacy .saipen/ found: untouched"));
+    assert!(first.contains("an 8.x .saipen/ is here: untouched") && first.contains("saipen migrate --apply"), "{first}");
     assert!(first.contains("stand down here while .saipen0/ exists; rollback without losing memory: rename .saipen0/ to .saipen0-off/"));
     assert!(!first.contains("remove .saipen0"), "rollback advice must never delete memory");
     p.write(".saipen0/checks", "custom\n");
@@ -149,7 +156,7 @@ fn goal_and_checkpoint_survive_a_new_process() {
     assert!(b.contains("lexer ported"));
     assert!(b.contains("You are an autonomous engineering agent supported by SAIPEN."));
     // no temp files left behind by atomic writes
-    let leftovers: Vec<_> = fs::read_dir(p.root.join(".saipen0")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+    let leftovers: Vec<_> = fs::read_dir(p.root.join(".saipen")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
     assert!(leftovers.is_empty());
 }
 
@@ -162,7 +169,7 @@ fn done_requires_evidence_when_no_checks_exist() {
     assert_eq!(code(&o), 3, "{}", out(&o));
     assert!(out(&o).contains("REFUSED"));
     p.ok(&["goal", "done", "--evidence", "notes reviewed against git log v1..v2"]);
-    let h = p.read(".saipen0/history.md");
+    let h = p.read(".saipen/history.md");
     assert!(h.contains("DONE: write the release notes") && h.contains("reviewed against git log"));
     assert!(p.ok(&["goal"]).contains("status: done"));
 }
@@ -174,7 +181,7 @@ fn done_binds_evidence_to_the_tree_it_was_earned_on() {
     p.git(&["add", "app.txt"]);
     p.git(&["commit", "-qm", "init"]);
     p.ok(&["init"]);
-    p.write(".saipen0/checks", &format!("{}\n", FAIL));
+    p.write(".saipen/checks", &format!("{}\n", FAIL));
     p.ok(&["goal", "set", "make the check green"]);
 
     let o = p.run(&["goal", "done"]);
@@ -186,14 +193,14 @@ fn done_binds_evidence_to_the_tree_it_was_earned_on() {
     assert_eq!(code(&o), 3);
     assert!(out(&o).contains("failing"));
 
-    p.write(".saipen0/checks", &format!("{}\n", PASS));
+    p.write(".saipen/checks", &format!("{}\n", PASS));
     p.ok(&["check"]);
     p.write("app.txt", "v2 edited after the check\n");
     let o = p.run(&["goal", "done"]);
     assert_eq!(code(&o), 3, "edit after the check must make the evidence stale: {}", out(&o));
     assert!(out(&o).contains("stale"));
 
-    // bookkeeping inside .saipen0 never invalidates evidence
+    // bookkeeping inside .saipen never invalidates evidence
     p.ok(&["check"]);
     p.ok(&["checkpoint", "--note", "only bookkeeping changed"]);
     p.ok(&["remember", "a note", "--body", "x"]);
@@ -218,11 +225,11 @@ fn untracked_file_changes_count_as_tree_changes() {
 fn override_closes_visibly() {
     let p = Proj::new(false);
     p.ok(&["init"]);
-    p.write(".saipen0/checks", &format!("{}\n", FAIL));
+    p.write(".saipen/checks", &format!("{}\n", FAIL));
     p.ok(&["goal", "set", "g"]);
     let _ = p.run(&["check"]);
     p.ok(&["goal", "done", "--override", "flaky upstream service, user accepted"]);
-    assert!(p.read(".saipen0/history.md").contains("OVERRIDE (flaky upstream service, user accepted)"));
+    assert!(p.read(".saipen/history.md").contains("OVERRIDE (flaky upstream service, user accepted)"));
 }
 
 #[test]
@@ -243,7 +250,7 @@ fn memory_recall_ranks_and_hides_stale() {
 
     // same title updates instead of duplicating
     p.ok(&["remember", "Release flow", "--body", "Updated text."]);
-    assert_eq!(fs::read_dir(p.root.join(".saipen0/memory")).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(p.root.join(".saipen/memory")).unwrap().count(), 3);
     assert!(p.ok(&["recall", "release"]).contains("Updated text."));
 
     // hypotheses are marked in the brief
@@ -497,7 +504,7 @@ fn override_is_distinguishable_from_verified_completion() {
     p.ok(&["goal", "set", "forced"]);
     p.ok(&["goal", "done", "--override", "user accepted the risk"]);
     assert!(p.ok(&["json"]).contains("\"closed_by\":\"override\""));
-    assert!(p.read(".saipen0/history.md").contains("DONE-OVERRIDE: forced"));
+    assert!(p.read(".saipen/history.md").contains("DONE-OVERRIDE: forced"));
 
     p.ok(&["goal", "set", "proven"]);
     p.ok(&["check", "--", PASS]);
@@ -600,10 +607,10 @@ fn a_checkpoint_from_another_goal_is_never_current() {
     p.ok(&["init"]);
     p.ok(&["goal", "set", "goal A"]);
     p.ok(&["checkpoint", "--next", "A-next-step"]);
-    let old_state = p.read(".saipen0/state.md");
+    let old_state = p.read(".saipen/state.md");
     p.ok(&["goal", "set", "goal B"]);
     // as if `goal set` died after writing goal.md but before state.md
-    p.write(".saipen0/state.md", &old_state);
+    p.write(".saipen/state.md", &old_state);
     let j = p.ok(&["json"]);
     assert!(!j.contains("A-next-step"), "{}", j);
     assert!(!p.ok(&["brief"]).contains("A-next-step"));
@@ -633,9 +640,9 @@ fn restamped_checkpoints_and_talk_are_not_progress() {
     assert!(p.hook("Stop").contains("block"), "first rewording is allowed");
     p.ok(&["checkpoint", "--next", "same step"]);
     // force a timestamp-only change; same-second checkpoints would hide it
-    let st = p.read(".saipen0/state.md");
+    let st = p.read(".saipen/state.md");
     let line = st.lines().find(|l| l.starts_with("updated:")).unwrap().to_string();
-    p.write(".saipen0/state.md", &st.replace(&line, "updated: 2001-01-01T00:00:00Z"));
+    p.write(".saipen/state.md", &st.replace(&line, "updated: 2001-01-01T00:00:00Z"));
     assert_eq!(p.hook("Stop"), "", "a re-stamped checkpoint is not progress");
     // only words change: at most two nudges, then the stop is allowed
     let mut blocks = 0;
@@ -670,18 +677,18 @@ fn a_flapping_tree_is_not_progress() {
 fn memory_ids_cannot_escape_the_memory_folder() {
     let p = Proj::new(false);
     p.ok(&["init"]);
-    p.write(".saipen0/x.md", "---\nstatus: fact\n---\nkeep\n");
+    p.write(".saipen/x.md", "---\nstatus: fact\n---\nkeep\n");
     p.write("victim.md", "---\nstatus: fact\n---\nkeep\n");
     for bad in ["../x", "..\\x", "../../victim", "/etc/passwd", "C:x", "con"] {
         let o = p.run(&["stale", bad]);
         assert_ne!(code(&o), 0, "{} accepted", bad);
     }
-    assert_eq!(p.read(".saipen0/x.md"), "---\nstatus: fact\n---\nkeep\n");
+    assert_eq!(p.read(".saipen/x.md"), "---\nstatus: fact\n---\nkeep\n");
     assert_eq!(p.read("victim.md"), "---\nstatus: fact\n---\nkeep\n");
     let o = p.ok(&["remember", "t", "--id", "../../evil"]);
     assert!(o.contains("`evil`"), "{}", o);
-    assert!(p.root.join(".saipen0/memory/evil.md").exists());
-    assert!(!p.root.join("evil.md").exists() && !p.root.join(".saipen0/evil.md").exists());
+    assert!(p.root.join(".saipen/memory/evil.md").exists());
+    assert!(!p.root.join("evil.md").exists() && !p.root.join(".saipen/evil.md").exists());
     let o = p.ok(&["remember", "Con"]);
     assert!(o.contains("`con-note`"), "{}", o);
 }
@@ -788,7 +795,7 @@ fn a_replaced_goal_is_kept_whole_in_history() {
     p.ok(&["goal", "set", objective, "--constraint", "no new deps\nnot even dev ones", "--accept", "cargo test passes"]);
     p.ok(&["checkpoint", "--next", "wire the lexer", "--done", "read the old parser", "--note", "the grammar is LL(1)"]);
     p.ok(&["goal", "set", "something else entirely"]);
-    let h = p.read(".saipen0/history.md");
+    let h = p.read(".saipen/history.md");
     for want in [objective, "no new deps\n  not even dev ones", "cargo test passes", "wire the lexer", "read the old parser", "the grammar is LL(1)"] {
         assert!(h.contains(want), "history lost {:?}:\n{}", want, h);
     }
@@ -1202,7 +1209,7 @@ fn bare_cc_recovers_a_handoff_whose_session_died() {
     let gid = goal_id(&p);
     assert!(p.ok(&["goal"]).contains("ACCEPT: tests green"));
     // the goal was written, the checkpoint not: cc still resumes this goal
-    fs::remove_file(p.root.join(".saipen0/state.md")).unwrap();
+    fs::remove_file(p.root.join(".saipen/state.md")).unwrap();
     let cc = p.hook_as("UserPromptSubmit", "s2", "cc");
     assert!(cc.contains(&gid) && cc.contains("resume"), "{}", cc);
     // done goal, more authorized work waiting: cc points at it, invents nothing
@@ -1226,7 +1233,7 @@ fn inbox_bookkeeping_never_invalidates_evidence_or_fakes_progress() {
             p.git(&["commit", "-qm", "init"]);
         }
         p.ok(&["init"]);
-        p.write(".saipen0/checks", &format!("{}\n", PASS));
+        p.write(".saipen/checks", &format!("{}\n", PASS));
         p.ok(&["goal", "set", "ship v1"]);
         p.ok(&["checkpoint", "--next", "release"]);
         p.ok(&["check"]);
@@ -1370,7 +1377,7 @@ fn an_ordinary_instruction_survives_a_session_that_died_at_once() {
     let j = fs::read_to_string(journal(&p)).unwrap();
     assert!(!j.contains("ghp_abc") && j.contains("[key removed], use it"), "{}", j);
     assert!(j.starts_with("{\"project\":"), "{}", j);
-    assert!(!p.root.join(".saipen0/said.jsonl").exists());
+    assert!(!p.root.join(".saipen/said.jsonl").exists());
     // a message that cannot be saved is reported, never silently lost
     let path = journal(&p);
     fs::remove_file(&path).unwrap();
@@ -1411,7 +1418,7 @@ fn concurrent_messages_are_kept_or_counted_while_the_store_is_busy() {
     let p = Proj::new(false);
     p.ok(&["init"]);
     // another saipen process holds the store lock all along
-    let held = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(p.root.join(".saipen0/.lock")).unwrap();
+    let held = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(p.root.join(".saipen/.lock")).unwrap();
     held.lock().unwrap();
     let big = "y".repeat(60 * 1024);
     let started = std::time::Instant::now();
@@ -1495,18 +1502,18 @@ fn the_store_fallback_journal_never_reaches_a_commit() {
     let p = Proj::new(true);
     p.ok(&["init"]);
     // .gitignore as 0.0.1 wrote it before the journal existed
-    p.write(".saipen0/.gitignore", "# machine-local SAIPEN files\n.lock\n.stop-guard\nchecks.log\nlast-check.log\nimport/\n.*.tmp");
+    p.write(".saipen/.gitignore", "# machine-local SAIPEN files\n.lock\n.stop-guard\nchecks.log\nlast-check.log\nimport/\n.*.tmp");
     let no_home: &[(&str, Option<&Path>)] = &[("SAIPEN0_HOME", None), ("USERPROFILE", None), ("HOME", None)];
     assert_eq!(hook_env(&p, no_home, "s", "Keep the API stable.").trim(), "");
-    assert!(p.read(".saipen0/said.jsonl").contains("Keep the API stable."));
-    let ignore = p.read(".saipen0/.gitignore");
+    assert!(p.read(".saipen/said.jsonl").contains("Keep the API stable."));
+    let ignore = p.read(".saipen/.gitignore");
     assert!(ignore.starts_with("# machine-local SAIPEN files\n.lock\n") && ignore.ends_with(".*.tmp\nsaid.jsonl\nsaid.jsonl.lock\n"), "{}", ignore);
     let st = Command::new("git").arg("-C").arg(&p.root).args(["status", "--porcelain", "--untracked-files=all"]).output().unwrap();
     let st = String::from_utf8_lossy(&st.stdout);
     assert!(!st.contains("said"), "{}", st);
     // a second message changes nothing more
     hook_env(&p, no_home, "s", "And document it.");
-    assert_eq!(p.read(".saipen0/.gitignore"), ignore);
+    assert_eq!(p.read(".saipen/.gitignore"), ignore);
 }
 
 /// `saipen ...` as host session `session` would run it from its shell.
@@ -1554,14 +1561,14 @@ fn registered_tasks_keep_their_order_dependencies_and_ids() {
         assert!(k.wait_with_output().unwrap().status.success());
     }
     for n in 5..=20 {
-        assert!(p.read(&format!(".saipen0/tasks/T{}.md", n)).contains(&format!("progress: step {}", n)));
+        assert!(p.read(&format!(".saipen/tasks/T{}.md", n)).contains(&format!("progress: step {}", n)));
     }
     // a stray non-canonical name is not a second T1; a missing task is refused
-    p.write(".saipen0/tasks/T01.md", "---\ntitle: impostor\nstatus: todo\n---\n");
+    p.write(".saipen/tasks/T01.md", "---\ntitle: impostor\nstatus: todo\n---\n");
     assert_eq!(p.ok(&["task", "list", "--all"]).matches("T1 [").count(), 1);
     assert_eq!(code(&p.run(&["task", "start", "T99"])), 3);
     // a deleted task's id never comes back
-    fs::remove_file(p.root.join(".saipen0/tasks/T20.md")).unwrap();
+    fs::remove_file(p.root.join(".saipen/tasks/T20.md")).unwrap();
     assert_eq!(p.ok(&["task", "add", "after the deletion"]).trim(), "added T21");
     // the same list for a program, through saipen.v1
     let j = p.ok(&["json"]);
@@ -1587,15 +1594,15 @@ fn a_stale_session_cannot_close_or_overwrite_a_task() {
     let (c, o) = as_session(&p, "bbbb2222-new", &["task", "start", "T1", "--take-over"]);
     assert!(c == 0 && o.contains("taken over from session aaaa1111"), "{}", o);
     // the old session wakes up with its old view: refused, nothing written
-    let before = p.read(".saipen0/tasks/T1.md");
+    let before = p.read(".saipen/tasks/T1.md");
     assert_eq!(as_session(&p, "aaaa1111-old", &["task", "note", "T1", "all done"]).0, 3);
     assert_eq!(as_session(&p, "aaaa1111-old", &["task", "done", "T1", "--evidence", "x"]).0, 3);
-    assert_eq!(p.read(".saipen0/tasks/T1.md"), before);
+    assert_eq!(p.read(".saipen/tasks/T1.md"), before);
     assert_eq!(code(&p.run(&["task", "done", "T1"])), 2, "done needs evidence");
     // a writer that names no session, or reopens the task, is not its session either
     assert_eq!(code(&p.run(&["task", "note", "T1", "from nowhere"])), 3);
     assert_eq!(as_session(&p, "aaaa1111-old", &["task", "set", "T1", "--reopen"]).0, 3);
-    assert_eq!(p.read(".saipen0/tasks/T1.md"), before);
+    assert_eq!(p.read(".saipen/tasks/T1.md"), before);
     assert_eq!(as_session(&p, "bbbb2222-new", &["task", "done", "T1", "--evidence", "migration ran on a copy"]).0, 0);
     let (c, o) = as_session(&p, "cccc3333", &["task", "done", "T1", "--evidence", "again"]);
     assert!(c == 3 && o.contains("already done") && o.contains("migration ran on a copy"), "{}", o);
@@ -1649,22 +1656,22 @@ fn a_required_dependency_cannot_be_dropped_or_bypassed() {
     assert!(code(&o) == 3 && out(&o).contains("'P2' is not a task id"), "{}", out(&o));
     let o = p.run(&["task", "add", "P4 command line", "--after", "T2, P3"]);
     assert!(code(&o) == 3 && out(&o).contains("'P3' is not a task id"), "{}", out(&o));
-    assert!(!p.root.join(".saipen0/tasks/T4.md").exists());
+    assert!(!p.root.join(".saipen/tasks/T4.md").exists());
     // what the model wrote in scenario T (run T1): the flag twice. Both count.
     assert_eq!(p.ok(&["task", "add", "P4 command line", "--do", "prints JSON", "--after", "T2", "--after", "T3"]).trim(), "added T4");
-    assert!(p.read(".saipen0/tasks/T4.md").contains("after: T2, T3\n"));
+    assert!(p.read(".saipen/tasks/T4.md").contains("after: T2, T3\n"));
     p.ok(&["task", "set", "T4", "--after", "T2 t3, 2"]);
-    assert!(p.read(".saipen0/tasks/T4.md").contains("after: T2, T3\n"));
+    assert!(p.read(".saipen/tasks/T4.md").contains("after: T2, T3\n"));
     // an option that holds one value, given twice: refused, never one picked silently
     let o = p.run(&["task", "set", "T4", "--priority", "1", "--priority", "2"]);
     assert!(code(&o) == 2 && String::from_utf8_lossy(&o.stderr).contains("--priority given twice"), "{:?}", o);
     // done directly, without the prerequisites: refused, nothing written
-    let before = p.read(".saipen0/tasks/T4.md");
+    let before = p.read(".saipen/tasks/T4.md");
     let o = p.run(&["task", "done", "T4", "--evidence", "cli works"]);
     assert!(code(&o) == 3 && out(&o).contains("never started"), "{}", out(&o));
     let o = p.run(&["task", "start", "T4"]);
     assert!(code(&o) == 3 && out(&o).contains("waits for T2 (todo), T3 (todo)"), "{}", out(&o));
-    assert_eq!(p.read(".saipen0/tasks/T4.md"), before);
+    assert_eq!(p.read(".saipen/tasks/T4.md"), before);
     // independent parts go on in any order meanwhile
     for t in ["T3", "T1", "T2"] {
         p.ok(&["task", "start", t]);
@@ -1693,7 +1700,7 @@ fn a_required_dependency_cannot_be_dropped_or_bypassed() {
     let o = p.ok(&["task", "set", "T4", "--after", "T2, T5"]);
     assert!(o.contains("T4 now waits for T5 (todo)"), "{}", o);
     assert_eq!(code(&p.run(&["task", "set", "T4", "--after", "T2 P9"])), 3, "a malformed id is never dropped on a change either");
-    assert!(p.read(".saipen0/tasks/T4.md").contains("after: T2, T5\n"));
+    assert!(p.read(".saipen/tasks/T4.md").contains("after: T2, T5\n"));
     // a blocker is a prerequisite too: done cannot jump over it
     p.ok(&["task", "add", "P5 publish to PyPI", "--after", "T4"]);
     let o = p.run(&["task", "block", "T6", " - "]);
@@ -1702,7 +1709,7 @@ fn a_required_dependency_cannot_be_dropped_or_bypassed() {
     let o = p.run(&["task", "done", "T6", "--evidence", "published"]);
     assert!(code(&o) == 3 && out(&o).contains("T6 is blocked: no PyPI API token"), "{}", out(&o));
     // a dependency written by hand that names no task keeps the task waiting
-    p.write(".saipen0/tasks/T8.md", "---\ntitle: hand written\nstatus: todo\nafter: P2\n---\n");
+    p.write(".saipen/tasks/T8.md", "---\ntitle: hand written\nstatus: todo\nafter: P2\n---\n");
     let o = p.run(&["task", "start", "T8"]);
     assert!(code(&o) == 3 && out(&o).contains("waits for P2 (not a task id)"), "{}", out(&o));
     assert!(p.ok(&["task"]).contains("T8 [todo, after P2 (not a task id)] hand written"));
@@ -1717,7 +1724,7 @@ fn every_unfinished_task_can_be_listed() {
     let p = Proj::new(false);
     p.ok(&["init"]);
     for i in 1..=25 {
-        p.write(&format!(".saipen0/tasks/T{}.md", i), &format!("---\ntitle: part {}\nstatus: todo\n---\n", i));
+        p.write(&format!(".saipen/tasks/T{}.md", i), &format!("---\ntitle: part {}\nstatus: todo\n---\n", i));
     }
     let brief = p.ok(&[]);
     assert!(brief.contains("## Tasks (25 not done of 25"), "{}", brief);
@@ -1746,12 +1753,12 @@ fn only_the_owning_session_writes_an_active_task() {
         assert!(c == 3 && o.contains("--take-over"), "{:?}: {}", change, o);
         assert_eq!(code(&p.run(change)), 3, "{:?} from no session", change);
     }
-    assert!(!p.read(".saipen0/tasks/T1.md").contains("renamed"));
+    assert!(!p.read(".saipen/tasks/T1.md").contains("renamed"));
     assert_eq!(as_session(&p, "aaaa1111", &["task", "set", "T1", "--priority", "1"]).0, 0, "its own session may");
     // an id that cannot be stored is no session: it does not own what it starts
     let o = p.cmd(&["task", "start", "T2"]).env("CLAUDE_CODE_SESSION_ID", "bad id\nsession: forged").output().unwrap();
     assert_eq!(code(&o), 0, "{}", out(&o));
-    let t2 = p.read(".saipen0/tasks/T2.md");
+    let t2 = p.read(".saipen/tasks/T2.md");
     assert!(!t2.contains("session:") && !t2.contains("forged"), "{}", t2);
     // taken over, then blocked by the new owner: the old writer cannot close it
     assert_eq!(as_session(&p, "cccc3333", &["task", "start", "T1", "--take-over"]).0, 0);
@@ -1841,6 +1848,10 @@ fn the_user_saipen_home_is_never_a_project_store() {
     let proj = home.join("work").join("plain project");
     fs::create_dir_all(home.join(".saipen0").join("said")).unwrap();
     fs::write(home.join(".saipen0").join("said").join("x.jsonl"), "{}\n").unwrap();
+    // the 8.x home beside it, even marked, is never a project store
+    fs::create_dir_all(home.join(".saipen")).unwrap();
+    fs::write(home.join(".saipen").join("format"), "saipen-rebirth 1\n").unwrap();
+    fs::write(home.join(".saipen").join("STATE.md"), "the 8.x home\n").unwrap();
     fs::create_dir_all(&proj).unwrap();
     let run = |dir: &Path, args: &[&str], via: &str| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_saipen"));
@@ -1868,6 +1879,13 @@ fn the_user_saipen_home_is_never_a_project_store() {
         child.wait_with_output().unwrap()
     };
     for via in ["USERPROFILE", "HOME", "configured"] {
+        if via == "configured" {
+            let mut old: Vec<String> = fs::read_dir(home.join(".saipen")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+            old.sort();
+            assert_eq!(old, vec!["STATE.md".to_string(), "format".to_string()], "nothing was written to the 8.x home");
+            // SAIPEN0_HOME names the home itself, not a home folder
+            fs::remove_dir_all(home.join(".saipen")).unwrap();
+        }
         let o = run(&proj, &["json"], via);
         assert!(out(&o).contains("\"present\":false"), "{via}: {}", out(&o));
         assert_eq!(code(&run(&proj, &["brief"], via)), 1, "{via}");
@@ -1893,13 +1911,13 @@ fn the_stop_guard_is_never_broken_and_never_spins() {
     // first contact from a session whose id holds the guard's own separators
     let o = p.hook_as("Stop", "a\tb,c", "");
     assert!(o.contains("\"decision\":\"block\""), "{o}");
-    let g = p.read(".saipen0/.stop-guard");
+    let g = p.read(".saipen/.stop-guard");
     assert_eq!(g.trim_end_matches('\n').split('\t').count(), 8, "{g:?}");
     assert!(!g.contains("a\tb") && !g.contains("b,c"), "{g:?}");
     // a guard that cannot be written ends the run instead of judging every
     // turn against the same old state forever
-    fs::remove_file(p.root.join(".saipen0/.stop-guard")).unwrap();
-    fs::create_dir(p.root.join(".saipen0/.stop-guard")).unwrap();
+    fs::remove_file(p.root.join(".saipen/.stop-guard")).unwrap();
+    fs::create_dir(p.root.join(".saipen/.stop-guard")).unwrap();
     for i in 0..3 {
         p.write("x.txt", &format!("work {i}"));
         assert_eq!(p.hook_as("Stop", "s", ""), "", "round {i}");
@@ -1930,7 +1948,7 @@ fn behavior_profile_keys_are_independent_and_merge_per_key() {
     assert!(p.hook("SessionStart").contains("Communication (full)"));
 
     // The project overrides single keys; the rest stays the user's.
-    p.write(".saipen0/style.md", "---\ncommunication: light\npersonality: none\n---\n");
+    p.write(".saipen/style.md", "---\ncommunication: light\npersonality: none\n---\n");
     let b = p.ok(&["brief"]);
     assert!(b.contains("Communication (light)") && !b.contains("Communication (full)"), "{}", b);
     assert!(!b.contains("Personality (ded)") && b.contains("Implementation (minimal)"), "{}", b);
@@ -1940,16 +1958,16 @@ fn behavior_profile_keys_are_independent_and_merge_per_key() {
     }
 
     // normal adds nothing; ultra exists; a typo is reported, never guessed.
-    p.write(".saipen0/style.md", "---\ncommunication: normal\n---\n");
+    p.write(".saipen/style.md", "---\ncommunication: normal\n---\n");
     assert!(!p.ok(&["brief"]).contains("Communication ("));
-    p.write(".saipen0/style.md", "---\ncommunication: ultra\n---\n");
+    p.write(".saipen/style.md", "---\ncommunication: ultra\n---\n");
     assert!(p.ok(&["brief"]).contains("Communication (ultra)"));
-    p.write(".saipen0/style.md", "---\ncommunication: fulll\nprinciples: rust-first, speed\n---\n");
+    p.write(".saipen/style.md", "---\ncommunication: fulll\nprinciples: rust-first, speed\n---\n");
     let b = p.ok(&["brief"]);
     assert!(b.contains("Communication (full)"), "an invalid project value leaves the user's: {}", b);
     assert!(b.contains("`fulll`") && b.contains("`speed`"), "{}", b);
     assert!(p.ok(&["json"]).contains("fulll"), "warnings are in the snapshot too");
-    p.write(".saipen0/style.md", "---\ncomunication: ultra\n---\n");
+    p.write(".saipen/style.md", "---\ncomunication: ultra\n---\n");
     let b = p.ok(&["brief"]);
     assert!(b.contains("unknown key `comunication`") && b.contains("Communication (full)"), "a misspelt key is reported: {}", b);
 }
@@ -2035,17 +2053,30 @@ fn canonical_store_is_found_only_with_its_marker() {
 }
 
 #[test]
-fn transitional_store_stays_the_default_and_says_so() {
+fn a_new_store_is_canonical_and_a_transitional_one_is_still_read() {
     let p = Proj::new(false);
     p.ok(&["init"]);
-    assert!(p.root.join(".saipen0").is_dir() && !p.root.join(".saipen").exists());
+    assert_eq!(p.read(".saipen/format"), MARKER);
+    assert!(!p.root.join(".saipen0").exists());
+    assert!(p.ok(&["json"]).contains("\"layout\":\"canonical\""));
+    // A run cut short after the marker is completed by the next init.
+    fs::remove_file(p.root.join(".saipen/.gitignore")).unwrap();
+    p.ok(&["init"]);
+    assert!(p.read(".saipen/.gitignore").contains("legacy-8x/"));
+    // A store an older binary made stays readable where it is.
+    let p = Proj::new(false);
+    p.init_transitional();
+    p.ok(&["goal", "set", "keep going"]);
     assert!(p.ok(&["json"]).contains("\"layout\":\"transitional\""));
+    assert!(p.ok(&["goal"]).contains("keep going"));
+    p.ok(&["init"]);
+    assert!(!p.root.join(".saipen").exists(), "init adds no second store beside it");
 }
 
 #[test]
 fn migrate_moves_a_transitional_store_whole_and_is_idempotent() {
     let p = Proj::new(true);
-    p.ok(&["init"]);
+    p.init_transitional();
     p.ok(&["goal", "set", "port the parser", "--accept", "fixtures pass", "--constraint", "no new deps"]);
     p.ok(&["task", "add", "lexer"]);
     p.ok(&["task", "add", "parser", "--after", "T1"]);
@@ -2127,7 +2158,7 @@ fn migrate_refuses_competing_or_live_data_and_resumes_after_a_crash() {
 
     // An 8.x guard still wired for this project would take .saipen/ for its own.
     let p = Proj::new(false);
-    p.ok(&["init"]);
+    p.init_transitional();
     p.write(".claude/settings.local.json", "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"python saipen-guard.py\"}]}]}}");
     let dry = migrate(&p, &[]);
     assert_ne!(code(&dry), 0, "a dry run names the blocker: {}", out(&dry));
@@ -2138,7 +2169,7 @@ fn migrate_refuses_competing_or_live_data_and_resumes_after_a_crash() {
 
     // An 8.x project nested in a SAIPEN project is migrated itself, not its parent.
     let p = Proj::new(false);
-    p.ok(&["init"]);
+    p.init_transitional();
     p.write("sub/.saipen/STATE.md", "nested 8.x\n");
     age(&p.root.join("sub/.saipen"));
     let o = p.cmd(&["migrate"]).current_dir(p.root.join("sub")).env("USERPROFILE", p.root.join("fake-home")).env("HOME", p.root.join("fake-home")).output().unwrap();
@@ -2146,7 +2177,7 @@ fn migrate_refuses_competing_or_live_data_and_resumes_after_a_crash() {
 
     // A folder without a store: the store above it is named, never migrated.
     let p = Proj::new(false);
-    p.ok(&["init"]);
+    p.init_transitional();
     fs::create_dir_all(p.root.join("plain")).unwrap();
     let o = p.cmd(&["migrate", "--apply"]).current_dir(p.root.join("plain")).env("USERPROFILE", p.root.join("fake-home")).env("HOME", p.root.join("fake-home")).output().unwrap();
     assert!(out(&o).contains("run `saipen migrate` in"), "{}", out(&o));
@@ -2178,7 +2209,7 @@ fn migrate_refuses_competing_or_live_data_and_resumes_after_a_crash() {
     // Hooks that run a saipen older than the canonical store would lose the
     // brief after the move: refused until the binary is replaced.
     let p = Proj::new(false);
-    p.ok(&["init"]);
+    p.init_transitional();
     let hooks = |exe: &str| format!("{{\"hooks\":{{\"SessionStart\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"\\\"{}\\\" hook claude\"}}]}}]}}}}", exe);
     p.write("old/saipen.exe", "MZ a saipen from before the canonical store");
     p.write(".claude/settings.local.json", &hooks(&p.root.join("old/saipen.exe").display().to_string().replace('\\', "/")));
@@ -2197,7 +2228,7 @@ fn migrate_refuses_competing_or_live_data_and_resumes_after_a_crash() {
 
     // Killed after the legacy store moved in, before the rename: resumes.
     let p = Proj::new(false);
-    p.ok(&["init"]);
+    p.init_transitional();
     p.write(".saipen0/legacy-8x/STATE.md", "task: T-9\n");
     let o = migrate(&p, &["--apply"]);
     assert_eq!(code(&o), 0, "{}", out(&o));
@@ -2250,10 +2281,15 @@ fn link_dir(target: &Path, link: &Path) {
 
 /// A process that lives about 30 s, with `words` on its command line.
 fn idle_process(words: &str) -> std::process::Child {
+    idle_process_in(&std::env::temp_dir(), words)
+}
+
+/// The same, started in `dir`.
+fn idle_process_in(dir: &Path, words: &str) -> std::process::Child {
     #[cfg(windows)]
-    let c = Command::new("cmd").args(["/c", &format!("ping -n 30 127.0.0.1 >nul & rem {}", words)]).stdout(Stdio::null()).spawn();
+    let c = Command::new("cmd").args(["/c", &format!("ping -n 30 127.0.0.1 >nul & rem {}", words)]).current_dir(dir).stdout(Stdio::null()).spawn();
     #[cfg(unix)]
-    let c = Command::new("sh").args(["-c", "sleep 30", words]).spawn();
+    let c = Command::new("sh").args(["-c", "sleep 30", words]).current_dir(dir).spawn();
     c.unwrap()
 }
 
@@ -2313,13 +2349,24 @@ fn migrate_waits_while_an_8x_process_may_work_here() {
     assert_eq!(code(&o), 3, "even a dry run says so: {}", out(&o));
     assert!(out(&o).contains("8.x process") && out(&o).contains("tools/saipen.py"), "{}", out(&o));
 
-    // Another project's 8.x command does not hold this one up.
+    // Another project's 8.x command does not hold this one up, named or
+    // started elsewhere; one started in this project without naming it does.
     let mut other = idle_process("tools/saipen.py status --project-root V:/somewhere/else");
+    let mut elsewhere = idle_process("saipen.cmd validate --json");
     std::thread::sleep(std::time::Duration::from_millis(500));
     let o = migrate(&p, &[]);
-    let _ = other.kill();
-    let _ = other.wait();
+    for c in [&mut other, &mut elsewhere] {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
     assert_eq!(code(&o), 0, "{}", out(&o));
+    let mut inside = idle_process_in(&p.root, "saipen.cmd validate --json");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let o = migrate(&p, &[]);
+    let _ = inside.kill();
+    let _ = inside.wait();
+    assert_eq!(code(&o), 3, "{}", out(&o));
+    assert!(out(&o).contains("validate --json"), "{}", out(&o));
 
     let mut live = idle_process("plain");
     p.write(".saipen/locks/agent.pid", &format!("{}\n", live.id()));
@@ -2374,7 +2421,7 @@ fn canonical_store_bookkeeping_never_invalidates_evidence() {
     p.write("app.txt", "v1\n");
     p.git(&["add", "app.txt"]);
     p.git(&["commit", "-qm", "init"]);
-    p.ok(&["init"]);
+    p.init_transitional();
     assert_eq!(code(&migrate(&p, &["--apply"])), 0);
     p.write(".saipen/checks", &format!("{}\n", PASS));
     p.ok(&["goal", "set", "ship v1"]);

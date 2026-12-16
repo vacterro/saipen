@@ -9,7 +9,8 @@ New-Item -ItemType Directory -Force -Path $p | Out-Null
 Set-Location -LiteralPath $p
 git init -q; git config user.email t@example.invalid; git config user.name t
 & {dshost.EXE} init
-Add-Content -LiteralPath .saipen0\\checks 'python -m unittest -q' -Encoding utf8
+$store = if (Test-Path -LiteralPath .saipen\\format) {{ '.saipen' }} else {{ '.saipen0' }}
+Add-Content -LiteralPath (Join-Path $store 'checks') 'python -m unittest -q' -Encoding utf8
 "cwd: $((Get-Location).Path)"
 """)
 print(code, out)

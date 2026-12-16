@@ -60,7 +60,7 @@ pub fn layout(root: &Path) -> Layout {
         return Layout::Damaged(format!("{} is not a directory", DIR));
     }
     let transitional = t.is_dir() && !is_user_home(&t);
-    if !c.exists() {
+    if !c.exists() || is_user_home(&c) {
         return if transitional { Layout::Transitional } else { Layout::Plain };
     }
     if !c.is_dir() {
@@ -86,23 +86,27 @@ pub fn layout(root: &Path) -> Layout {
 
 pub const LOCK: &str = ".lock";
 
-/// Whether `dir` is a user's SAIPEN home rather than a project store: the
-/// one `SAIPEN0_HOME` names, or `.saipen0` in this account's home directory,
-/// where the user-level journal, style and installed binaries live.
 /// A symbolic link or junction (any name-surrogate reparse point on
 /// Windows): never followed, moved into or deleted through.
 pub fn is_link(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
 }
 
+/// Whether `dir` is a user's SAIPEN home rather than a project store: the
+/// one `SAIPEN0_HOME` names, or `.saipen0` in this account's home directory,
+/// where the user-level journal, style and installed binaries live. The
+/// account home's `.saipen` (the 8.x home) counts too: the account's home
+/// folder is never a project, so neither name there is ever read or written
+/// as a project store.
 pub fn is_user_home(dir: &Path) -> bool {
     let mut homes: Vec<PathBuf> = Vec::new();
-    if let Some(h) = std::env::var_os("SAIPEN0_HOME") {
+    if let Some(h) = std::env::var_os("SAIPEN0_HOME").filter(|h| !h.is_empty()) {
         homes.push(PathBuf::from(h));
     }
     for k in ["USERPROFILE", "HOME"] {
         if let Some(h) = std::env::var_os(k).filter(|h| !h.is_empty()) {
-            homes.push(PathBuf::from(h).join(DIR));
+            homes.push(PathBuf::from(&h).join(DIR));
+            homes.push(PathBuf::from(&h).join(CANONICAL));
         }
     }
     let real = |p: &Path| fs::canonicalize(p).ok();

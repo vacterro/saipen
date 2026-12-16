@@ -23,10 +23,10 @@ Check 'brief after clear' ($start -match 'R1: файл отчёт' -and $start -
 Check 'cc resumes' ($cc -match 'resume the goal' -and $cc -match 'reconcile') 'resume + reconcile'
 Check 'memory recall' ((saipen recall 'отчёт' | Out-String) -match 'UTF-8 с BOM') 'Unicode memory found'
 # uninstall: the project keeps everything, hooks go quiet, reinstall picks it up
-$before = (Get-ChildItem -LiteralPath '.saipen0' -Recurse -File | Get-FileHash | ForEach-Object Hash) -join ''
+$before = (Get-ChildItem -LiteralPath $(if (Test-Path -LiteralPath .saipen\format) { '.saipen' } else { '.saipen0' }) -Recurse -File | Get-FileHash | ForEach-Object Hash) -join ''
 cargo uninstall saipen 2>&1 | Select-Object -Last 1
 Check 'uninstall' (-not (Test-Path "$env:USERPROFILE\.cargo\bin\saipen.exe")) 'binary gone'
-$after = (Get-ChildItem -LiteralPath '.saipen0' -Recurse -File | Get-FileHash | ForEach-Object Hash) -join ''
+$after = (Get-ChildItem -LiteralPath $(if (Test-Path -LiteralPath .saipen\format) { '.saipen' } else { '.saipen0' }) -Recurse -File | Get-FileHash | ForEach-Object Hash) -join ''
 Check 'memory kept' ($before -eq $after) 'store untouched by uninstall'
 Set-Location -LiteralPath (Join-Path $env:USERPROFILE 'исходники с пробелом\saipen')
 cargo install --path . 2>&1 | Select-Object -Last 1

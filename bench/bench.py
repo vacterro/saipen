@@ -78,8 +78,13 @@ def corpus():
     return items
 
 
+def store(proj):
+    """The project's store: canonical .saipen/ (marked) or an older .saipen0/."""
+    return proj / (".saipen" if (proj / ".saipen" / "format").is_file() else ".saipen0")
+
+
 def fill_memory(proj, items, n):
-    mem = proj / ".saipen0" / "memory"
+    mem = store(proj) / "memory"
     shutil.rmtree(mem, ignore_errors=True); mem.mkdir(parents=True)
     for i in range(n):
         title, body = items[i % len(items)]
@@ -151,7 +156,7 @@ def main():
     for name, proj in trees:
         subprocess.run(S + ["goal", "set", "bench goal: keep going"], cwd=proj, check=True, capture_output=True, env=ENV)
         tracked = subprocess.run(["git", "-C", str(proj), "ls-files"], capture_output=True, text=True).stdout.split()
-        guard = proj / ".saipen0" / ".stop-guard"
+        guard = store(proj) / ".stop-guard"
         clean = series(S + ["hook", "claude"], proj, 8, stdin=hook("Stop", {"stop_hook_active": False}), env=ENV,
                        before=lambda: guard.unlink(missing_ok=True))
         # dirty: 20 modified tracked files, 5 new untracked files

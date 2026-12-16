@@ -96,7 +96,7 @@ path you call; never by comparing version numbers across generations.
      "closed": null, "body": "the task's own words"}
   ],
   "task_order": ["T2", "T4", "T3"],
-  "style": {"sources": ["C:\\Users\\me\\.saipen0\\style.md", ".saipen0/style.md"],
+  "style": {"sources": ["C:\\Users\\me\\.saipen0\\style.md", ".saipen/style.md"],
     "implementation": "default | minimal", "communication": "normal | light | full | ultra",
     "personality": "none | ded", "principles": ["rust-first"], "reply_language": null,
     "max_lines": null, "voice": false, "warnings": []}
@@ -214,6 +214,6 @@ flagged `assume-unchanged`/`skip-worktree`; it does not cover ignored files,
 the store (`.saipen/`, `.saipen0/`), the handoff inbox (`audit/ingest/`, `audit/archive/`),
 uninitialized submodules, or what git is configured to misreport.
 
-Disable a project without losing anything: rename `.saipen0/` to
-`.saipen0-off/`, or a migrated `.saipen/` to `.saipen-off/` (rename back to
-re-enable). Never delete it.
+Disable a project without losing anything: rename `.saipen/` to
+`.saipen-off/` (a store from an older binary: `.saipen0/` to `.saipen0-off/`;
+rename back to re-enable). Never delete it.

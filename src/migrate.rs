@@ -54,7 +54,7 @@ pub fn run(root: &Path, apply: bool) -> Result<Outcome, String> {
     // The user's SAIPEN home: named by the environment, or recognised by what
     // only a home holds (the journal folder, installed binaries).
     let home = root.join(store::DIR);
-    if store::is_user_home(&home) || home.join("said").is_dir() || home.join("bin").is_dir() {
+    if store::is_user_home(&home) || store::is_user_home(&root.join(store::CANONICAL)) || home.join("said").is_dir() || home.join("bin").is_dir() {
         return Ok(refused(
             String::new(),
             "this is the user's home folder: its .saipen0/ is the SAIPEN home (binaries, journal, style), not a project store, and a .saipen/ here is the 8.x home. The user home moves in its own coordinated step, never by `saipen migrate`; nothing was changed",
@@ -332,7 +332,17 @@ fn legacy_processes(root: &Path, legacy: &Path) -> Result<Vec<String>, String> {
         }
         let c = norm(cmd);
         let runtime = ["saipen.cmd", "tools/saipen.py", "scheduled-source", "/sai/saipen/", "saipen-guard"].iter().any(|m| c.contains(m));
-        if runtime && (c.contains(here) || !c.contains("project-root")) {
+        // Without a project root an 8.x command works where it was started:
+        // it counts here when it runs in this project, or when that cannot be told.
+        let in_here = || match process_cwd(*pid) {
+            Some(d) => {
+                let d = norm(&d);
+                let d = d.trim_end_matches('/');
+                d == here || d.starts_with(&format!("{}/", here))
+            }
+            None => true,
+        };
+        if runtime && (c.contains(here) || (!c.contains("project-root") && in_here())) {
             hits.push(format!("pid {} `{}`", pid, cmd.chars().take(160).collect::<String>()));
         }
     }
@@ -347,6 +357,85 @@ fn legacy_processes(root: &Path, legacy: &Path) -> Result<Vec<String>, String> {
         }
     }
     Ok(hits)
+}
+
+/// The working directory of a running process, when it can be read: on
+/// Windows from the process's own parameter block (a same-user process),
+/// on Linux from /proc.
+#[cfg(all(windows, target_pointer_width = "64"))]
+fn process_cwd(pid: u32) -> Option<String> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct BasicInfo {
+        exit_status: isize,
+        peb: usize,
+        affinity: usize,
+        priority: isize,
+        pid: usize,
+        parent: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn ReadProcessMemory(h: *mut c_void, at: *const c_void, buf: *mut c_void, len: usize, done: *mut usize) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(h: *mut c_void, class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+    }
+    const QUERY_INFORMATION: u32 = 0x0400;
+    const VM_READ: u32 = 0x0010;
+    // SAFETY: the handle is checked and closed; every read goes through
+    // ReadProcessMemory into a buffer of exactly the requested length.
+    unsafe {
+        let h = OpenProcess(QUERY_INFORMATION | VM_READ, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let read = |at: usize, buf: &mut [u8]| {
+            let mut done = 0usize;
+            ReadProcessMemory(h, at as *const c_void, buf.as_mut_ptr() as *mut c_void, buf.len(), &mut done) != 0 && done == buf.len()
+        };
+        let mut info = BasicInfo { exit_status: 0, peb: 0, affinity: 0, priority: 0, pid: 0, parent: 0 };
+        let queried = NtQueryInformationProcess(h, 0, &mut info as *mut BasicInfo as *mut c_void, std::mem::size_of::<BasicInfo>() as u32, std::ptr::null_mut()) == 0;
+        let cwd = (|| {
+            let mut word = [0u8; 8];
+            // PEB.ProcessParameters, then its CurrentDirectory.DosPath
+            // (UNICODE_STRING: length, then the buffer pointer at +8).
+            if !queried || info.peb == 0 || !read(info.peb + 0x20, &mut word) {
+                return None;
+            }
+            let params = usize::from_le_bytes(word);
+            let mut path = [0u8; 16];
+            if params == 0 || !read(params + 0x38, &mut path) {
+                return None;
+            }
+            let len = u16::from_le_bytes([path[0], path[1]]) as usize;
+            let at = usize::from_le_bytes(path[8..16].try_into().ok()?);
+            if len == 0 || len % 2 != 0 || at == 0 {
+                return None;
+            }
+            let mut raw = vec![0u8; len];
+            if !read(at, &mut raw) {
+                return None;
+            }
+            let wide: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            Some(String::from_utf16_lossy(&wide))
+        })();
+        CloseHandle(h);
+        cwd
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_cwd(pid: u32) -> Option<String> {
+    fs::read_link(format!("/proc/{}/cwd", pid)).ok().map(|p| p.display().to_string())
+}
+
+#[cfg(not(any(all(windows, target_pointer_width = "64"), target_os = "linux")))]
+fn process_cwd(_pid: u32) -> Option<String> {
+    None
 }
 
 /// Running processes: (pid, parent pid, command line).

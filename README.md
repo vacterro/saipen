@@ -57,7 +57,7 @@ saipen goal set "Improve the parser" --accept "all fixtures pass"
 
 After installing, switch to your own project before running `saipen init`. If you already have another SAIPEN generation on your PATH, use the exact new executable path instead.
 
-Put your project's real check commands in `.saipen0/checks`, one per line (for example `cargo test` in a Rust project). Then run:
+Put your project's real check commands in `.saipen/checks`, one per line (for example `cargo test` in a Rust project). Then run:
 
 ```sh
 saipen check
@@ -77,13 +77,13 @@ saipen
 
 ## Your project stays yours
 
-The goal, checkpoint and memory are readable files under `.saipen0/`. SAIPEN stores check results there as well. It is not a model or a background worker; work stops when the host session ends. Checks only prove what their commands actually tested. Project memory does not guarantee that the model will interpret every requirement correctly.
+The goal, checkpoint and memory are readable files under `.saipen/`. SAIPEN stores check results there as well. It is not a model or a background worker; work stops when the host session ends. Checks only prove what their commands actually tested. Project memory does not guarantee that the model will interpret every requirement correctly.
 
 ## Why a new 0.0.1?
 
-This is a new, intentionally small Rust generation, not a downgrade of 8.x. No external Rust dependencies, no mandatory phases or crews. The previous generation is [archived](https://github.com/vacterro/saipen/tree/archive/saipen-8.1.3-public). Its `.saipen/` remains untouched. Read the [migration guide](docs/MIGRATION.md) before switching an existing installation.
+This is a new, intentionally small Rust generation, not a downgrade of 8.x. No external Rust dependencies, no mandatory phases or crews. The previous generation is [archived](https://github.com/vacterro/saipen/tree/archive/saipen-8.1.3-public). Its `.saipen/` stays untouched until you run `saipen migrate`, which parks it inside the new store. Read the [migration guide](docs/MIGRATION.md) before switching an existing installation.
 
-To disable 0.x without losing knowledge, rename `.saipen0/` to `.saipen0-off/`. **Do not delete your memory.**
+To disable 0.x without losing knowledge, rename `.saipen/` to `.saipen-off/`. **Do not delete your memory.**
 
 ## See the evidence, not just the promises
 

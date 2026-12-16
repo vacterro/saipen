@@ -10,7 +10,7 @@ Inventory taken 2026-12-15 by reading each repository (tracked files only,
 | executable | `C:\ProgramData\SAI\SAIPEN\bin\saipen.cmd`, `~/bin/saipen` -> Python `tools/saipen.py` | `saipen.exe`, native, path of your choice |
 | project state | `.saipen/` (no `format` file) | `.saipen0/` (transitional); after `saipen migrate`, `.saipen/` with `format` = `saipen-rebirth 1` |
 | user files | `~/.claude/skills/saipen` and 5 other skill homes | `~/.saipen0/style.md` |
-| Claude hooks | global, `~/.claude/settings.json` | per project, `.claude/settings.local.json`, silent without `.saipen0/` |
+| Claude hooks | global, `~/.claude/settings.json` | per project, `.claude/settings.local.json`, silent without a store |
 | source | local: branch `archive/saipen-8.1.3`, tag `archive/saipen-8.1.3-final`, full history in `_SAIPEN_ARCHIVE_8x/` (private); remote: `archive/pre-rebirth-main-2026-12-15` | GitHub `main` (from branch `rebirth/0.0.1`) |
 
 No path, directory or hook name is shared, so both run on one machine. The

@@ -39,18 +39,18 @@ How to think, plan and work is left to the model.
 
 | | where | how it is used |
 |---|---|---|
-| goal | `.saipen0/goal.md` | the user's objective byte for byte (a pasted handoff with its own headings included), constraints, acceptance criteria |
-| checkpoint | `.saipen0/state.md` | next step, recent done items, notes; bound to the goal it belongs to |
-| memory | `.saipen0/memory/*.md` | one fact per file: `fact`, `hypothesis` or `stale`; the session sees titles only and recalls bodies on demand |
-| tasks | `.saipen0/tasks/T<n>.md` | optional work list for work in parts: title, status (todo, active, blocked, done), priority, the tasks it waits for, progress, evidence; the brief and `cc` show the unfinished ones in working order |
-| evidence | `.saipen0/checks.log` | your project's own test commands, exit codes, and a fingerprint of the tree they ran on |
-| behavior | `~/.saipen0/style.md`, then `.saipen0/style.md` | optional [behavior profile](#behavior-profile): implementation, communication level, personality, principles, reply language; never touches the goal, memory, code, commands, JSON or evidence |
+| goal | `.saipen/goal.md` | the user's objective byte for byte (a pasted handoff with its own headings included), constraints, acceptance criteria |
+| checkpoint | `.saipen/state.md` | next step, recent done items, notes; bound to the goal it belongs to |
+| memory | `.saipen/memory/*.md` | one fact per file: `fact`, `hypothesis` or `stale`; the session sees titles only and recalls bodies on demand |
+| tasks | `.saipen/tasks/T<n>.md` | optional work list for work in parts: title, status (todo, active, blocked, done), priority, the tasks it waits for, progress, evidence; the brief and `cc` show the unfinished ones in working order |
+| evidence | `.saipen/checks.log` | your project's own test commands, exit codes, and a fingerprint of the tree they ran on |
+| behavior | `~/.saipen0/style.md`, then `.saipen/style.md` | optional [behavior profile](#behavior-profile): implementation, communication level, personality, principles, reply language; never touches the goal, memory, code, commands, JSON or evidence |
 
 All of it is plain markdown a human can read and fix by hand. The paths above
-are those of the store `saipen init` creates today; a project moved to the
-canonical store by `saipen migrate` keeps the same files in `.saipen/` (see
-[Canonical store](#canonical-store-and-saipen-migrate)). Every
-read-modify-write takes an OS file lock on `.saipen0/.lock` (released by the
+are those of the canonical store `saipen init` creates; a store an older
+binary made (`.saipen0/`) holds the same files until `saipen migrate` moves it
+(see [Canonical store](#canonical-store-and-saipen-migrate)). Every
+read-modify-write takes an OS file lock on `.saipen/.lock` (released by the
 OS if the process dies), so parallel agents and hooks never lose each other's
 updates.
 
@@ -87,19 +87,19 @@ the brief depend on it.
 
 ```
 cargo build --release            # one std-only binary, no dependencies
-saipen init                      # creates .saipen0/ (never touches a legacy .saipen/)
+saipen init                      # creates .saipen/ (beside an 8.x .saipen/: .saipen0/, see migrate)
 saipen goal set "Port the parser to Rust" --accept "all fixtures pass"
 saipen checkpoint --done "lexer ported" --next "expression parser, fixtures 12-30 red"
 saipen remember "Never write repo files with PowerShell Set-Content" --kind trap --body "PS 5.1 writes a BOM ..."
 saipen recall powershell encoding
-echo cargo test >> .saipen0/checks
+echo cargo test >> .saipen/checks
 saipen check                     # runs the checks, records exit code + tree fingerprint
 saipen goal done                 # refused unless every check passed on the current tree
 saipen                           # the brief: what a model sees at session start
 ```
 
 `goal done` closes only when the latest run of every command in
-`.saipen0/checks` passed on the tree as it is now. With no checks configured,
+`.saipen/checks` passed on the tree as it is now. With no checks configured,
 the latest run of each ad-hoc `saipen check -- <cmd>` on the current tree must
 pass (an earlier pass never hides a later failure), or, when nothing was ever
 run, an explicit `--evidence "..."` statement. A check during which the tree
@@ -237,7 +237,7 @@ dies before the model records it. It is local, plain and bounded:
 - **Where.** `~/.saipen0/said/<hash of the project path>.jsonl` (under
   `SAIPEN0_HOME` when that is set): outside the project, so no commit, copy
   or archive of the project carries it. Only when no SAIPEN home can be found
-  does it fall back to `.saipen0/said.jsonl`, and the store's `.gitignore` is
+  does it fall back to the store's `said.jsonl`, and the store's `.gitignore` is
   then made to list it.
 - **What.** One JSON line per message: UTC time, the first 8 characters of
   the host session id, the text. A goal being set or closed adds a mark line.
@@ -344,7 +344,7 @@ it and nothing switches silently. To stay on 8.x:
 The final 8.1.3 source is `archive/saipen-8.1.3-public`.
 
 `saipen import-legacy` copies the old `.saipen/KNOWLEDGE`, user notes and open
-board items into `.saipen0/import/legacy/` as candidates, read-only. The model
+board items into the store's `import/legacy/` as candidates, read-only. The model
 promotes what is still true with `saipen remember`, then deletes the folder;
 until then the brief and a bare `cc` name the waiting candidates, as material
 and never as instructions. Receipts, logs and protocol bookkeeping stay in the
@@ -352,8 +352,9 @@ archive. Active user requests
 (`intake/active`) come along verbatim, so unfinished goals are not lost. Each
 run replaces the previous candidates (kept once as `legacy.prev`) and lists
 every skipped file with the reason. Both generations can live in one project:
-8.x uses `.saipen/`, `SAIPEN_HOME` and `tools/saipen.py`; 0.0.1 uses
-`.saipen0/`, `SAIPEN0_HOME` (default `~/.saipen0`) and its own binary. Call
+8.x uses an unmarked `.saipen/`, `SAIPEN_HOME` and `tools/saipen.py`; 0.0.1
+uses `.saipen/` with a `format` marker (`.saipen0/` until migrated),
+`SAIPEN0_HOME` (default `~/.saipen0`) and its own binary. Call
 the generation you want by its executable path; the brief names the exact
 binary when the `saipen` on PATH is the old one.
 
@@ -366,11 +367,13 @@ falling back to another folder. The user's SAIPEN home (`SAIPEN0_HOME`, or
 `.saipen0` in the account's home folder) is never a project store: it holds
 the user's journal, style and installed binaries, so it never binds the
 projects below it, and `saipen init` refuses to make a store there (exit `3`).
+The same holds for the account home's `.saipen` (the 8.x home), marked or not.
 
 ### Canonical store and `saipen migrate`
 
-`.saipen0/` is transitional: `saipen migrate` moves a project to the
-canonical `.saipen/`. It prints its plan and changes nothing; `saipen
+`.saipen0/` is transitional: binaries before the canonical store made it, and
+`saipen init` still makes it beside an 8.x `.saipen/`. `saipen migrate` moves
+a project to the canonical `.saipen/`. It prints its plan and changes nothing; `saipen
 migrate --apply` carries it out. Every step is a rename, never a copy, so
 there is one writable store at every moment:
 
@@ -406,9 +409,10 @@ too) while
 - the Claude hooks run a `saipen` older than the canonical store (it would
   find no store after the move: install the new binary first);
 - the 8.x `.saipen/` was written in the last 15 minutes, or an 8.x process
-  runs for this project or for no named project (its working folder cannot
-  be seen), or a pid file in the store names a running process: quiet files
-  alone do not prove a session ended;
+  runs for this project (named on its command line, or started in the
+  project's folder, or in a folder that cannot be read), or a pid file in
+  the store names a running process: quiet files alone do not prove a
+  session ended;
 - `.saipen/` or `.saipen0/` is itself a link to another place;
 - a `legacy-8x/` already exists, or a stray `.saipen0/` beside `.saipen/`
   holds a different version of a file, or one that cannot be read (files
@@ -417,19 +421,21 @@ too) while
   stray `.saipen0/` too: it is what an older binary writes. A merge that
   cannot remove the stray folder exits `3`: two stores remain, run again.
 
-`saipen init` keeps creating `.saipen0/` until the hosts that read SAIPEN
-stores have confirmed `.saipen/`; in a migrated project it uses `.saipen/`.
+`saipen init` creates `.saipen/` and writes its marker first (a `.saipen/`
+without it reads as 8.x history); a run cut short is completed by the next.
+Beside an 8.x `.saipen/` it creates `.saipen0/`, which `saipen migrate` then
+moves.
 
 ## Turning it off
 
-Rename `.saipen0/` to `.saipen0-off/` (a migrated store: `.saipen/` to
-`.saipen-off/`). SAIPEN 0.x and its hooks go silent there, the 8.x guard stops standing down, and every goal, checkpoint, memory
+Rename `.saipen/` to `.saipen-off/` (a store from an older binary: `.saipen0/`
+to `.saipen0-off/`). SAIPEN 0.x and its hooks go silent there, the 8.x guard stops standing down, and every goal, checkpoint, memory
 entry and history line stays on disk; rename it back to return. Remove the
 three `saipen ... hook claude` entries from `.claude/settings.local.json` only
 if you want them gone for good; leave the rest of that file alone.
 
 > [!WARNING]
-> Never delete `.saipen0/` or a migrated `.saipen/` to roll back: it is the
+> Never delete `.saipen/` (or `.saipen0/`) to roll back: it is the
 > project's memory.
 
 ## Tested configurations and limits
