@@ -9,6 +9,7 @@ mod inbox;
 mod json;
 mod legacy;
 mod memory;
+mod migrate;
 mod said;
 mod shortcuts;
 mod store;
@@ -23,6 +24,7 @@ saipen 0.0.1 - memory, goal, recovery and evidence for coding agents
 
   saipen [brief]                      session brief (what a model should see first)
   saipen init [--claude]              create .saipen0/ here (and Claude Code hooks)
+  saipen migrate [--apply]            move the store to the canonical .saipen/ (dry run without --apply)
   saipen goal                         show the goal
   saipen goal set <text|-> [--accept A]... [--constraint C]... [--manual]   (- reads stdin)
   saipen goal done [--evidence E] [--override WHY]
@@ -31,7 +33,7 @@ saipen 0.0.1 - memory, goal, recovery and evidence for coding agents
   saipen remember <title> [--body B|-] [--kind K] [--tags a,b] [--hypothesis] [--id ID]
   saipen recall <words> [-n 5] [--all] [--json]
   saipen stale <id> [--note WHY]      mark a memory entry obsolete
-  saipen check [-- <command>]         run .saipen0/checks (or one command), record evidence
+  saipen check [-- <command>]         run the store's checks file (or one command), record evidence
   saipen import-legacy [--from DIR]   copy 8.x knowledge in as candidates (read-only)
   saipen task [list] [--all]          every registered task not done, in working order (--all: done ones too)
   saipen task add <title> [--do <text|->] [--after T1,T2] [--priority N] [--accept A]...
@@ -148,7 +150,11 @@ fn cwd() -> PathBuf {
 }
 
 fn need_store() -> Result<Store, Fail> {
-    Store::find(&cwd()).ok_or_else(|| Fail::Error(format!("no {} store here or above; run `saipen init` in the project root", store::DIR)))
+    match Store::locate(&cwd()) {
+        Ok(Some(st)) => Ok(st),
+        Ok(None) => Err(Fail::Error(format!("no {} store here or above; run `saipen init` in the project root", store::DIR))),
+        Err(why) => Err(Fail::Error(why)),
+    }
 }
 
 fn run(args: Vec<String>) -> Result<i32, Fail> {
@@ -239,7 +245,7 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
             } else {
                 let c = check::configured(&st);
                 if c.is_empty() {
-                    return Err(Fail::Usage("no commands in .saipen0/checks; give one: saipen check -- <command>".into()));
+                    return Err(Fail::Usage(format!("no commands in {}/{}; give one: saipen check -- <command>", st.name(), check::CHECKS)));
                 }
                 c
             };
@@ -257,12 +263,15 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
                     code = 1;
                 }
             }
-            println!("full output: .saipen0/{}", check::LAST);
+            println!("full output: {}/{}", st.name(), check::LAST);
             Ok(code)
         }
         "import-legacy" => {
             let st = need_store()?;
-            let from = cli.opt("--from").map(PathBuf::from).unwrap_or_else(|| st.root.join(".saipen"));
+            // In a canonical store the 8.x material sits parked inside it.
+            let from = cli.opt("--from").map(PathBuf::from).unwrap_or_else(|| {
+                if st.name() == store::CANONICAL { st.path(migrate::LEGACY) } else { st.root.join(store::CANONICAL) }
+            });
             let _lock = st.lock()?;
             let rep = legacy::import(&st, &from)?;
             println!("imported {} candidate files into {} (skipped {})", rep.files.len(), rep.dest.display(), rep.skipped.len());
@@ -273,6 +282,15 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
             Ok(0)
         }
         "handoff" => handoff(&cli),
+        "migrate" => {
+            let root = match Store::locate(&cwd()) {
+                Ok(Some(st)) => st.root,
+                _ => cwd(),
+            };
+            let out = migrate::run(&root, cli.flag("--apply")).map_err(Fail::Error)?;
+            print!("{}", out.text);
+            Ok(out.code)
+        }
         "task" | "tasks" => task_cmd(&cli),
         "json" => {
             match Store::find(&cwd()) {
@@ -642,14 +660,20 @@ fn not_this_goal(st: &store::Store, cli: &Cli) -> Option<i32> {
     Some(3)
 }
 
-const GITIGNORE: &str = "# machine-local SAIPEN files\n.lock\n.stop-guard\nchecks.log\nlast-check.log\nimport/\n.*.tmp\nsaid.jsonl\nsaid.jsonl.lock\n";
+const GITIGNORE: &str = "# machine-local SAIPEN files\n.lock\n.stop-guard\nchecks.log\nlast-check.log\nimport/\n.*.tmp\nsaid.jsonl\nsaid.jsonl.lock\n# the parked 8.x store: private, never published\nlegacy-8x/\n";
 const CHECKS_TEMPLATE: &str = "# One verification command per line, run from the project root by `saipen check`.\n\
 # `saipen goal done` requires each to pass on the current tree. Examples:\n\
 # cargo test\n# python -m pytest -q\n# npm test\n";
 
 fn init(cli: &Cli) -> Result<i32, Fail> {
     let root = cwd();
-    let st = Store::at(&root);
+    let lay = store::layout(&root);
+    if let store::Layout::Damaged(why) = &lay {
+        println!("REFUSED: damaged SAIPEN store here: {}. Nothing was changed.", why);
+        return Ok(3);
+    }
+    let canonical = matches!(lay, store::Layout::Canonical | store::Layout::Parallel);
+    let st = if canonical { Store::canonical(&root) } else { Store::at(&root) };
     if store::is_user_home(&st.dir) {
         println!(
             "REFUSED: {} is the user's SAIPEN home (journal, style, installed binaries), not a project store. Run `saipen init` in a project folder.",
@@ -666,7 +690,7 @@ fn init(cli: &Cli) -> Result<i32, Fail> {
     } else {
         println!("{} already exists; nothing overwritten", st.dir.display());
     }
-    if root.join(".saipen").is_dir() {
+    if matches!(lay, store::Layout::Legacy | store::Layout::Both) {
         println!("legacy .saipen/ found: untouched. To bring its knowledge over: saipen import-legacy");
         println!("8.x hooks (guard of 2026-12-15 or later) stand down here while .saipen0/ exists; rollback without losing memory: rename .saipen0/ to .saipen0-off/ (rename back to return)");
     }
@@ -811,9 +835,11 @@ fn snapshot_json(st: &Store) -> String {
         ),
     };
     format!(
-        "{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":true,\"root\":{},\"goal\":{},\"checkpoint\":{},\"memory\":[{}],\"tree\":{},\"checks_configured\":[{}],\"checks_recent\":[{}],\"evidence\":{{\"proof\":[{}],\"problems\":[{}]}},\"inbox\":{{\"pending\":[{}],\"taken\":[{}]}},\"tasks\":[{}],\"task_order\":[{}],\"style\":{}}}",
+        "{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":true,\"root\":{},\"store\":{},\"layout\":{},\"goal\":{},\"checkpoint\":{},\"memory\":[{}],\"tree\":{},\"checks_configured\":[{}],\"checks_recent\":[{}],\"evidence\":{{\"proof\":[{}],\"problems\":[{}]}},\"inbox\":{{\"pending\":[{}],\"taken\":[{}]}},\"tasks\":[{}],\"task_order\":[{}],\"style\":{}}}",
         json::esc(env!("CARGO_PKG_VERSION")),
         json::esc(&st.root.display().to_string()),
+        json::esc(&st.dir.display().to_string()),
+        json::esc(store::layout(&st.root).name()),
         goal,
         state,
         mem.join(","),

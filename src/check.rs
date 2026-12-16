@@ -70,14 +70,20 @@ pub fn git_head(root: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&h).trim().to_string())
 }
 
-/// Outside the fingerprint: SAIPEN's store and the SAIHANDOFF inbox
+/// Outside the fingerprint: SAIPEN's store of either name (`.saipen0`, the
+/// canonical or the 8.x `.saipen`) and the SAIHANDOFF inbox
 /// (`audit/ingest/`, `audit/archive/`): delivering, claiming or archiving a
 /// handoff is bookkeeping, not a change to the code a check ran on.
 /// File systems that ignore case (Windows, macOS) may hold it as `Audit/Ingest`.
 #[cfg(any(windows, target_os = "macos"))]
-const EXCLUDES: [&str; 3] = [":(exclude).saipen0", ":(exclude,icase)audit/ingest", ":(exclude,icase)audit/archive"];
+const EXCLUDES: [&str; 4] = [":(exclude).saipen0", ":(exclude).saipen", ":(exclude,icase)audit/ingest", ":(exclude,icase)audit/archive"];
 #[cfg(not(any(windows, target_os = "macos")))]
-const EXCLUDES: [&str; 3] = [":(exclude).saipen0", ":(exclude)audit/ingest", ":(exclude)audit/archive"];
+const EXCLUDES: [&str; 4] = [":(exclude).saipen0", ":(exclude).saipen", ":(exclude)audit/ingest", ":(exclude)audit/archive"];
+
+/// `head` followed by every exclusion pathspec.
+fn excluding<'a>(head: &[&'a str]) -> Vec<&'a str> {
+    head.iter().copied().chain(EXCLUDES).collect()
+}
 
 fn is_inbox(rel: &str) -> bool {
     let fold = cfg!(any(windows, target_os = "macos"));
@@ -148,11 +154,11 @@ fn git_tree(root: &Path, h: &mut Fnv, depth: usize) -> Result<(), String> {
     }
     h.update(base.as_bytes());
     h.update(b"\0");
-    let diff = git(root, &["diff", &base, "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--", ".", EXCLUDES[0], EXCLUDES[1], EXCLUDES[2]])
+    let diff = git(root, &excluding(&["diff", &base, "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--", "."]))
         .ok_or_else(|| format!("git diff failed in {}", root.display()))?;
     h.update(&diff);
     hidden(root, h)?;
-    let others = git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", ".", EXCLUDES[0], EXCLUDES[1], EXCLUDES[2]])
+    let others = git(root, &excluding(&["ls-files", "-z", "--others", "--exclude-standard", "--", "."]))
         .ok_or_else(|| format!("git ls-files failed in {}", root.display()))?;
     let mut nested = submodules(root);
     for name in others.split(|b| *b == 0).filter(|n| !n.is_empty()) {
@@ -183,7 +189,7 @@ fn git_tree(root: &Path, h: &mut Fnv, depth: usize) -> Result<(), String> {
 /// current contents are hashed directly. Usually none or a handful; a flagged
 /// file that is absent (sparse checkout) counts as absent.
 fn hidden(root: &Path, h: &mut Fnv) -> Result<(), String> {
-    let listed = git(root, &["ls-files", "-v", "-z", "--", ".", EXCLUDES[0], EXCLUDES[1], EXCLUDES[2]]).ok_or_else(|| format!("git ls-files -v failed in {}", root.display()))?;
+    let listed = git(root, &excluding(&["ls-files", "-v", "-z", "--", "."])).ok_or_else(|| format!("git ls-files -v failed in {}", root.display()))?;
     for entry in listed.split(|b| *b == 0).filter(|e| e.len() > 2) {
         let (tag, name) = (entry[0], &entry[2..]);
         if !(tag.is_ascii_lowercase() || tag == b'S') {

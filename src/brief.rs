@@ -141,7 +141,7 @@ pub fn profile(st: &Store) -> Option<Profile> {
         }
     }
     if let Some(t) = st.read("style.md") {
-        layers.push((".saipen0/style.md".to_string(), t));
+        layers.push((format!("{}/style.md", st.name()), t));
     }
     if layers.is_empty() {
         return None;
@@ -242,6 +242,14 @@ pub fn render(st: &Store) -> String {
     if e != "saipen" {
         o.push_str(&format!("Run SAIPEN as {} (a `saipen` on PATH may be another generation; do not use it).\n", e));
     }
+    if store::layout(&st.root) == store::Layout::Parallel {
+        o.push_str(&format!(
+            "Warning: a stray {}/ beside {}/ (an older saipen wrote it) is not read: run `{}` to merge it.\n",
+            store::DIR,
+            store::CANONICAL,
+            with_exe("saipen migrate --apply")
+        ));
+    }
     o.push('\n');
     o.push_str(INSTRUCTION);
     o.push_str("\n\n");
@@ -249,7 +257,8 @@ pub fn render(st: &Store) -> String {
     if let Some(pr) = profile(st) {
         let lines = behavior(&pr);
         if !lines.is_empty() {
-            let from: Vec<&str> = pr.sources.iter().map(|s| if s == ".saipen0/style.md" { "project" } else { "user" }).collect();
+            let project = format!("{}/style.md", st.name());
+            let from: Vec<&str> = pr.sources.iter().map(|s| if *s == project { "project" } else { "user" }).collect();
             o.push_str(&format!("## Behavior (style.md: {})\n", from.join(" + ")));
             o.push_str(&lines);
             o.push_str(
@@ -332,7 +341,7 @@ Where a native skill for the same part (a caveman or ponytail skill) is active i
 
     let (lines, total) = memory::index_lines(st, MEMORY_CAP);
     if total > 0 {
-        o.push_str(&format!("## Memory ({} entries; bodies via `{}` or .saipen0/memory/<id>.md)\n", total, with_exe("saipen recall <words>")));
+        o.push_str(&format!("## Memory ({} entries; bodies via `{}` or {}/memory/<id>.md)\n", total, with_exe("saipen recall <words>"), st.name()));
         for l in &lines {
             o.push_str(l);
             o.push('\n');

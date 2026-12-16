@@ -7,9 +7,82 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Project store directory. Deliberately not `.saipen`: that name belongs to
-/// the archived 8.x generation and is never written by this one.
+/// Transitional project store directory: what `init` creates until the
+/// switch to the canonical name.
 pub const DIR: &str = ".saipen0";
+
+/// Canonical project store directory. The 8.x generation used the same name,
+/// so a REBIRTH store carries the marker file `format` holding `FORMAT`; an
+/// unmarked `.saipen/` is 8.x history and is never written as a store.
+pub const CANONICAL: &str = ".saipen";
+pub const MARKER: &str = "format";
+pub const FORMAT: &str = "saipen-rebirth 1";
+
+/// What a project directory holds.
+#[derive(Debug, PartialEq)]
+pub enum Layout {
+    /// No store of either generation.
+    Plain,
+    /// An 8.x `.saipen/` only.
+    Legacy,
+    /// `.saipen0/` only.
+    Transitional,
+    /// An 8.x `.saipen/` and a `.saipen0/` store.
+    Both,
+    /// A marked `.saipen/`.
+    Canonical,
+    /// A marked `.saipen/` and a stray `.saipen0/` beside it (an older binary
+    /// wrote it): the canonical store is used, `saipen migrate` merges the stray.
+    Parallel,
+    /// Neither generation can be read safely; why.
+    Damaged(String),
+}
+
+impl Layout {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Layout::Plain => "plain",
+            Layout::Legacy => "legacy",
+            Layout::Transitional => "transitional",
+            Layout::Both => "both",
+            Layout::Canonical => "canonical",
+            Layout::Parallel => "parallel",
+            Layout::Damaged(_) => "damaged",
+        }
+    }
+}
+
+/// The layout of `root` (only `root`, no walk upward).
+pub fn layout(root: &Path) -> Layout {
+    let t = root.join(DIR);
+    let c = root.join(CANONICAL);
+    if t.exists() && !t.is_dir() {
+        return Layout::Damaged(format!("{} is not a directory", DIR));
+    }
+    let transitional = t.is_dir() && !is_user_home(&t);
+    if !c.exists() {
+        return if transitional { Layout::Transitional } else { Layout::Plain };
+    }
+    if !c.is_dir() {
+        return Layout::Damaged(format!("{} is not a directory", CANONICAL));
+    }
+    let m = c.join(MARKER);
+    if !m.exists() {
+        return if transitional { Layout::Both } else { Layout::Legacy };
+    }
+    let Some(text) = read_text(&m) else {
+        return Layout::Damaged(format!("{}/{} cannot be read", CANONICAL, MARKER));
+    };
+    let line = text.lines().next().unwrap_or("").trim();
+    if line != FORMAT {
+        return Layout::Damaged(format!("{}/{} says `{}`; this saipen reads format `{}`", CANONICAL, MARKER, line, FORMAT));
+    }
+    if transitional {
+        Layout::Parallel
+    } else {
+        Layout::Canonical
+    }
+}
 
 pub const LOCK: &str = ".lock";
 
@@ -43,24 +116,43 @@ pub struct Store {
 }
 
 impl Store {
+    /// The transitional store of `root` (`.saipen0/`).
     pub fn at(root: &Path) -> Store {
         Store { root: root.to_path_buf(), dir: root.join(DIR) }
     }
 
-    /// Walk up from `start` to the nearest directory holding a store. The
-    /// user's SAIPEN home is never one, though it carries the same name: it
+    /// The canonical store of `root` (`.saipen/`).
+    pub fn canonical(root: &Path) -> Store {
+        Store { root: root.to_path_buf(), dir: root.join(CANONICAL) }
+    }
+
+    /// The store directory's name, for messages (`.saipen` or `.saipen0`).
+    pub fn name(&self) -> String {
+        self.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+    }
+
+    /// Walk up from `start` to the nearest directory holding a store: a
+    /// marked `.saipen/` first, else `.saipen0/`. An unmarked `.saipen/` is
+    /// 8.x history, not a store. A damaged layout stops the walk with an
+    /// error: binding a parent's store instead would be worse. The user's
+    /// SAIPEN home is never a store, though it carries the same name: it
     /// would bind every project below the home directory to the user's
     /// journal and binaries, and fingerprint the whole home for evidence.
-    pub fn find(start: &Path) -> Option<Store> {
+    pub fn locate(start: &Path) -> Result<Option<Store>, String> {
         let mut cur = Some(start);
         while let Some(p) = cur {
-            let dir = p.join(DIR);
-            if dir.is_dir() && !is_user_home(&dir) {
-                return Some(Store::at(p));
+            match layout(p) {
+                Layout::Canonical | Layout::Parallel => return Ok(Some(Store::canonical(p))),
+                Layout::Transitional | Layout::Both => return Ok(Some(Store::at(p))),
+                Layout::Damaged(why) => return Err(format!("damaged SAIPEN store at {}: {}", p.display(), why)),
+                Layout::Plain | Layout::Legacy => cur = p.parent(),
             }
-            cur = p.parent();
         }
-        None
+        Ok(None)
+    }
+
+    pub fn find(start: &Path) -> Option<Store> {
+        Store::locate(start).ok().flatten()
     }
 
     pub fn path(&self, rel: &str) -> PathBuf {

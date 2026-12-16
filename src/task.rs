@@ -123,7 +123,7 @@ pub fn load_all(st: &Store) -> Vec<Task> {
 
 pub fn find<'a>(all: &'a [Task], id: &str) -> Result<&'a Task, String> {
     let want = norm(id).ok_or_else(|| format!("'{}' is not a task id (T1, T2, ...)", id))?;
-    all.iter().find(|t| t.id() == want).ok_or_else(|| format!("no task {} in .saipen0/{}/", want, DIR))
+    all.iter().find(|t| t.id() == want).ok_or_else(|| format!("no task {} in the store's {}/", want, DIR))
 }
 
 fn save(st: &Store, t: &Task) -> Result<(), String> {

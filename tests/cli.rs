@@ -1953,3 +1953,248 @@ fn behavior_profile_keys_are_independent_and_merge_per_key() {
     let b = p.ok(&["brief"]);
     assert!(b.contains("unknown key `comunication`") && b.contains("Communication (full)"), "a misspelt key is reported: {}", b);
 }
+
+// ---- canonical storage (.saipen/ with a format marker) and migration ----
+
+const MARKER: &str = "saipen-rebirth 1\n";
+
+/// `saipen migrate` with a home of its own: the machine's host configs
+/// (which may still wire an 8.x guard) stay out of the test.
+fn migrate(p: &Proj, args: &[&str]) -> Output {
+    let home = p.root.join("fake-home");
+    fs::create_dir_all(&home).unwrap();
+    let mut all = vec!["migrate"];
+    all.extend_from_slice(args);
+    p.cmd(&all).env("USERPROFILE", &home).env("HOME", &home).output().unwrap()
+}
+
+/// Every file under `dir`, relative, with its bytes.
+fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(base: &Path, d: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        for e in fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else {
+                out.push((p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/"), fs::read(&p).unwrap()));
+            }
+        }
+    }
+    let mut v = Vec::new();
+    if dir.is_dir() {
+        walk(dir, dir, &mut v);
+    }
+    v.sort();
+    v
+}
+
+/// Backdate every file under `dir` by two hours: a legacy store nobody writes.
+fn age(dir: &Path) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    for (rel, _) in tree(dir) {
+        let f = fs::OpenOptions::new().write(true).open(dir.join(&rel)).unwrap();
+        f.set_modified(then).unwrap();
+    }
+}
+
+fn legacy_store(p: &Proj) {
+    p.write(".saipen/STATE.md", "task: T-9\n");
+    p.write(".saipen/BOARD.md", "# Board\n\n## TODO\n- T-9 port the parser\n\n## DONE\n- T-1 old\n");
+    p.write(".saipen/KNOWLEDGE/trap.md", "never use Set-Content\n");
+    p.write(".saipen/intake/active/SRC-7.md", "# Port the parser\nuser words\n");
+    p.write(".saipen/recovery/20260721-STATE.md", "old copy\n");
+    p.write(".saipen/evidence/run-1/out.wav", "RIFF....");
+    p.write(".saipen/evidence/AUDIT.md", "the audit that matters\n");
+    p.write(".saipen/t1257-full-pytest.pid", "4242\n");
+    age(&p.root.join(".saipen"));
+}
+
+#[test]
+fn canonical_store_is_found_only_with_its_marker() {
+    let p = Proj::new(false);
+    p.write(".saipen/STATE.md", "8.x\n");
+    let o = p.run(&["goal"]);
+    assert_ne!(code(&o), 0, "an unmarked .saipen/ is 8.x history, never a store: {}", out(&o));
+    p.write(".saipen/format", MARKER);
+    p.write(".saipen/goal.md", "---\nid: g1\nstatus: open\nauto: on\n---\n\nship it\n");
+    assert!(p.ok(&["goal"]).contains("ship it"));
+    let j = p.ok(&["json"]);
+    assert!(j.contains("\"layout\":\"canonical\"") && j.contains("\"store\":"), "{}", j);
+    // init never adds a second store beside the canonical one.
+    p.ok(&["init"]);
+    assert!(!p.root.join(".saipen0").exists());
+    // An unknown format is reported, and never binds a parent store.
+    p.write(".saipen/format", "saipen-rebirth 9\n");
+    let o = p.run(&["goal"]);
+    assert_ne!(code(&o), 0);
+    assert!(format!("{}{}", out(&o), String::from_utf8_lossy(&o.stderr)).contains("format"), "{}", out(&o));
+}
+
+#[test]
+fn transitional_store_stays_the_default_and_says_so() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    assert!(p.root.join(".saipen0").is_dir() && !p.root.join(".saipen").exists());
+    assert!(p.ok(&["json"]).contains("\"layout\":\"transitional\""));
+}
+
+#[test]
+fn migrate_moves_a_transitional_store_whole_and_is_idempotent() {
+    let p = Proj::new(true);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "port the parser", "--accept", "fixtures pass", "--constraint", "no new deps"]);
+    p.ok(&["task", "add", "lexer"]);
+    p.ok(&["task", "add", "parser", "--after", "T1"]);
+    p.ok(&["checkpoint", "--next", "parser", "--done", "lexer"]);
+    p.ok(&["remember", "a trap", "--body", "never use Set-Content"]);
+    p.write(".saipen0/style.md", "---\ncommunication: full\n---\n");
+    p.write("audit/ingest/20261216-1-x-handoff.md", "pending work\n");
+    let before = tree(&p.root.join(".saipen0"));
+
+    let dry = migrate(&p, &[]);
+    assert_eq!(code(&dry), 0, "{}", out(&dry));
+    assert!(out(&dry).contains("transitional") && out(&dry).contains("--apply"), "{}", out(&dry));
+    assert_eq!(tree(&p.root.join(".saipen0")), before, "a dry run changes nothing");
+
+    let o = migrate(&p, &["--apply"]);
+    assert_eq!(code(&o), 0, "{}", out(&o));
+    assert!(!p.root.join(".saipen0").exists(), "no second writable store is left");
+    assert_eq!(p.read(".saipen/format"), MARKER);
+    let after: Vec<_> = tree(&p.root.join(".saipen")).into_iter().filter(|(n, _)| n != "format" && n != ".gitignore").collect();
+    let before: Vec<_> = before.into_iter().filter(|(n, _)| n != ".gitignore" && n != ".lock").collect();
+    let after: Vec<_> = after.into_iter().filter(|(n, _)| n != ".lock").collect();
+    assert_eq!(after, before, "every goal, task, checkpoint, memory and profile byte is kept");
+    assert_eq!(p.read("audit/ingest/20261216-1-x-handoff.md"), "pending work\n");
+
+    let g = p.ok(&["goal"]);
+    assert!(g.contains("port the parser") && g.contains("no new deps"), "{}", g);
+    let t = p.ok(&["task"]);
+    assert!(t.contains("T2") && t.contains("after T1"), "{}", t);
+    assert!(p.ok(&["brief"]).contains("Communication (full)"));
+    assert!(p.hook("SessionStart").contains("port the parser"));
+
+    let again = migrate(&p, &["--apply"]);
+    assert_eq!(code(&again), 0, "{}", out(&again));
+    assert!(out(&again).contains("already canonical"), "{}", out(&again));
+}
+
+#[test]
+fn migrate_keeps_legacy_knowledge_within_budget_and_discards_the_rest() {
+    let p = Proj::new(true);
+    legacy_store(&p);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "keep going"]);
+    let dry = out(&migrate(&p, &[]));
+    assert!(dry.contains("both") && dry.contains("discard"), "{}", dry);
+    assert!(p.root.join(".saipen/STATE.md").exists(), "a dry run touches nothing");
+
+    let o = migrate(&p, &["--apply"]);
+    assert_eq!(code(&o), 0, "{}", out(&o));
+    assert_eq!(p.read(".saipen/format"), MARKER);
+    assert!(!p.root.join(".saipen0").exists());
+    let l = ".saipen/legacy-8x/";
+    for kept in ["STATE.md", "BOARD.md", "KNOWLEDGE/trap.md", "intake/active/SRC-7.md", "evidence/AUDIT.md"] {
+        assert!(p.root.join(l).join(kept).is_file(), "kept {kept}");
+    }
+    for gone in ["recovery/20260721-STATE.md", "evidence/run-1/out.wav", "t1257-full-pytest.pid"] {
+        assert!(!p.root.join(l).join(gone).exists(), "discarded {gone}");
+    }
+    let r = p.read(".saipen/legacy-8x/RETENTION.md");
+    assert!(r.contains("t1257-full-pytest.pid") && r.contains("out.wav"), "every discarded file is listed: {}", r);
+    assert!(p.read(".saipen/.gitignore").contains("legacy-8x/"), "private legacy material stays out of git");
+    // Live legacy work comes in as candidates; finished work is not reopened.
+    let idx = p.read(".saipen/import/legacy/INDEX.md");
+    assert!(idx.contains("T-9") || idx.contains("SRC-7"), "{}", idx);
+    assert!(!p.ok(&["task"]).contains("old"), "no historical task is reopened");
+    assert!(p.ok(&["goal"]).contains("keep going"));
+    assert!(out(&migrate(&p, &["--apply"])).contains("already canonical"));
+}
+
+#[test]
+fn migrate_refuses_competing_or_live_data_and_resumes_after_a_crash() {
+    // A legacy store written moments ago may have a live 8.x session.
+    let p = Proj::new(false);
+    p.write(".saipen/STATE.md", "busy\n");
+    p.ok(&["init"]);
+    let o = migrate(&p, &["--apply"]);
+    assert_ne!(code(&o), 0, "{}", out(&o));
+    assert!(out(&o).contains("written"), "{}", out(&o));
+    assert!(p.root.join(".saipen/STATE.md").exists() && p.root.join(".saipen0").is_dir());
+
+    // An 8.x guard still wired for this project would take .saipen/ for its own.
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.write(".claude/settings.local.json", "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"python saipen-guard.py\"}]}]}}");
+    let dry = migrate(&p, &[]);
+    assert_ne!(code(&dry), 0, "a dry run names the blocker: {}", out(&dry));
+    assert!(out(&dry).contains("saipen-guard") || out(&dry).contains("settings.local.json"), "{}", out(&dry));
+    let o = migrate(&p, &["--apply"]);
+    assert_ne!(code(&o), 0);
+    assert!(out(&o).contains("8.x") && p.root.join(".saipen0").is_dir(), "{}", out(&o));
+
+    // Killed after the legacy store moved in, before the rename: resumes.
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.write(".saipen0/legacy-8x/STATE.md", "task: T-9\n");
+    let o = migrate(&p, &["--apply"]);
+    assert_eq!(code(&o), 0, "{}", out(&o));
+    assert!(p.root.join(".saipen/legacy-8x/STATE.md").is_file() && !p.root.join(".saipen0").exists());
+
+    // A stray .saipen0/ beside the canonical store: new files merge in,
+    // a different version of the same file is never overwritten.
+    p.write(".saipen0/memory/new.md", "---\ntitle: new\n---\nfrom an old binary\n");
+    let o = migrate(&p, &["--apply"]);
+    assert_eq!(code(&o), 0, "{}", out(&o));
+    assert!(p.root.join(".saipen/memory/new.md").is_file() && !p.root.join(".saipen0").exists());
+    p.ok(&["goal", "set", "canonical goal"]);
+    p.write(".saipen0/goal.md", "---\nid: g9\nstatus: open\n---\n\nstray goal\n");
+    let o = migrate(&p, &["--apply"]);
+    assert_ne!(code(&o), 0);
+    assert!(out(&o).contains("goal.md"), "{}", out(&o));
+    assert!(p.read(".saipen/goal.md").contains("canonical goal") && p.read(".saipen0/goal.md").contains("stray goal"));
+    assert!(p.ok(&["brief"]).contains(".saipen0"), "the brief warns about the stray store");
+
+    // Legacy data where the migration would park the old store: refused.
+    let p = Proj::new(false);
+    legacy_store(&p);
+    p.ok(&["init"]);
+    p.write(".saipen0/legacy-8x/STATE.md", "another\n");
+    let o = migrate(&p, &["--apply"]);
+    assert_ne!(code(&o), 0);
+    assert!(p.root.join(".saipen/STATE.md").exists() && p.read(".saipen0/legacy-8x/STATE.md") == "another\n");
+}
+
+#[test]
+fn migrate_reports_legacy_over_budget_and_destroys_nothing_it_would_keep() {
+    let p = Proj::new(false);
+    p.write(".saipen/STATE.md", "x\n");
+    let big = p.root.join(".saipen/KNOWLEDGE/huge.md");
+    fs::create_dir_all(big.parent().unwrap()).unwrap();
+    fs::File::create(&big).unwrap().set_len(101 * 1024 * 1024).unwrap();
+    age(&p.root.join(".saipen"));
+    let o = migrate(&p, &["--apply"]);
+    assert_eq!(code(&o), 0, "{}", out(&o));
+    assert!(out(&o).contains("100 MB"), "the exception is reported: {}", out(&o));
+    assert!(p.root.join(".saipen/legacy-8x/KNOWLEDGE/huge.md").is_file());
+    assert!(p.read(".saipen/legacy-8x/RETENTION.md").contains("100 MB"));
+}
+
+#[test]
+fn canonical_store_bookkeeping_never_invalidates_evidence() {
+    let p = Proj::new(true);
+    p.write("app.txt", "v1\n");
+    p.git(&["add", "app.txt"]);
+    p.git(&["commit", "-qm", "init"]);
+    p.ok(&["init"]);
+    assert_eq!(code(&migrate(&p, &["--apply"])), 0);
+    p.write(".saipen/checks", &format!("{}\n", PASS));
+    p.ok(&["goal", "set", "ship v1"]);
+    p.ok(&["check"]);
+    p.ok(&["remember", "a note", "--body", "store bookkeeping"]);
+    p.ok(&["checkpoint", "--next", "release"]);
+    assert!(p.ok(&["goal", "done"]).contains("PASS"), "writes inside .saipen/ are not tree changes");
+    p.ok(&["goal", "set", "ship v2"]);
+    p.ok(&["check"]);
+    p.write("app.txt", "v2\n");
+    assert_ne!(code(&p.run(&["goal", "done"])), 0, "a real change still invalidates evidence");
+}
