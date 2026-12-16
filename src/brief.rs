@@ -337,6 +337,10 @@ Where a native skill for the same part (a caveman or ponytail skill) is active i
         o.push('\n');
     }
 
+    if let Some(t) = crate::legacy::waiting(st) {
+        o.push_str(&format!("## Legacy import\n{}\n\n", with_exe(&t)));
+    }
+
     o.push_str(&inbox::brief_section(&st.root, with_exe));
 
     let (lines, total) = memory::index_lines(st, MEMORY_CAP);

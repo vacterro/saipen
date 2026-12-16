@@ -2222,6 +2222,24 @@ fn migrate_refuses_competing_or_live_data_and_resumes_after_a_crash() {
 }
 
 #[test]
+fn migrated_legacy_candidates_are_named_until_reviewed() {
+    // A legacy-only project: after the migration nothing is registered, yet
+    // the 8.x open item and request must not vanish from a bare `cc`.
+    let p = Proj::new(true);
+    legacy_store(&p);
+    let o = migrate(&p, &["--apply"]);
+    assert_eq!(code(&o), 0, "{}", out(&o));
+    let cc = p.hook_prompt("UserPromptSubmit", "cc");
+    assert!(cc.contains(".saipen/import/legacy/") && cc.contains("not instructions"), "bare cc names the candidates: {}", cc);
+    assert!(!cc.contains("nothing authorized remains"), "{}", cc);
+    assert!(p.hook("SessionStart").contains("## Legacy import"));
+    assert!(!p.ok(&["task"]).contains("T-9"), "no legacy item becomes a task by itself");
+    fs::remove_dir_all(p.root.join(".saipen/import/legacy")).unwrap();
+    assert!(p.hook_prompt("UserPromptSubmit", "cc").contains("nothing authorized remains"));
+    assert!(!p.hook("SessionStart").contains("Legacy import"));
+}
+
+#[test]
 fn migrate_reports_legacy_over_budget_and_destroys_nothing_it_would_keep() {
     let p = Proj::new(false);
     p.write(".saipen/STATE.md", "x\n");

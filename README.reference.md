@@ -345,8 +345,10 @@ The final 8.1.3 source is `archive/saipen-8.1.3-public`.
 
 `saipen import-legacy` copies the old `.saipen/KNOWLEDGE`, user notes and open
 board items into `.saipen0/import/legacy/` as candidates, read-only. The model
-promotes what is still true with `saipen remember`; receipts, logs and
-protocol bookkeeping stay in the archive. Active user requests
+promotes what is still true with `saipen remember`, then deletes the folder;
+until then the brief and a bare `cc` name the waiting candidates, as material
+and never as instructions. Receipts, logs and protocol bookkeeping stay in the
+archive. Active user requests
 (`intake/active`) come along verbatim, so unfinished goals are not lost. Each
 run replaces the previous candidates (kept once as `legacy.prev`) and lists
 every skipped file with the reason. Both generations can live in one project:

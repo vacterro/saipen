@@ -206,6 +206,9 @@ the Stop hook keeps this session on the inbox while handoffs wait.",
                         found.join("; ")
                     ));
                 }
+                if let Some(t) = crate::legacy::waiting(st) {
+                    parts.push(format!("{} The operator's `cc` authorizes this review.", t));
+                }
                 if parts.is_empty() {
                     return Some(brief::with_exe(
                         "SAIPEN cc: there is no open goal, no unfinished registered task, no message from the operator since the last goal ended, and nothing waits in audit/ingest/. \
