@@ -7,3 +7,4 @@ import/
 .*.tmp
 said.jsonl
 said.jsonl.lock
+legacy-8x/

@@ -167,7 +167,14 @@ passed. Results:
     requests (`intake/active`), never a done ticket;
   - the request texts, knowledge, IDENTITY and the last 8.x state.
 
-  Bare `cc` there names the candidates and how to review them. A request
+  `saipen init --claude` wired the three hooks in all 42 (a new
+  `.claude/settings.local.json`; none had one). Bare `cc` there names the
+  candidates and how to review them. The global SAIPEN block (Claude x3,
+  Codex, ZAICODE, Gemini, OpenCode) now names the marked `.saipen/` as the
+  0.x store and an unmarked one as 8.x history. The 8.x `pre-commit` hook in
+  this repository's `.git` (it validated any `.saipen/` as 8.x and refused
+  the commit) is renamed `pre-commit.retired-8x-20261216`, recorded in the
+  retirement manifest. A request
   stays material until the project shows it unfinished (ProTrail: 2 blocked
   tickets and 21 active requests; SRC-001 names T-013, which the 8.x board
   marks done, so the review must check before acting). Checked on copies of
@@ -186,7 +193,11 @@ passed. Results:
 - **Left as they are**:
   - `_AI_STUFF_AGENTIC`: a category folder. A store there would bind every
     store-less project below it.
-  - `_SAIPEN` and `_SAIPEN_0`: they move together (T21).
+  - `_SAIPEN` and `_SAIPEN_0`: they move together (T21). `_SAIPEN_0`'s own
+    store is canonical since 2026-12-16. The `_SAIPEN` checkout still serves
+    live 8.x stores: `_BZ_REA`, `_BZDECOMP`, `_BZ_MAP_MAG`, `__SAIMAIL__`,
+    `__SAITULS` and `_FastPrompter` have `saipen_home` = `_SAIPEN` in their
+    8.x STATE.md, so its 8.x tree stays until T7's condition clears.
   - 55 nested copies and fixtures inside other projects: 8.x test homes,
     vendored trees and the like. They stay as read-only history.
 
