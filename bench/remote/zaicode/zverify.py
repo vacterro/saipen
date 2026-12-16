@@ -134,8 +134,12 @@ def verify(out, t, saipen_sha256="", zaicode_commit=""):
         checks.append(("loader: the runtime sees the hooks `saipen init --claude` writes",
                        ev == ["SessionStart", "Stop", "UserPromptSubmit"],
                        f"runtime events {ev}, {ld['runtime']['diagnostics']}; trust review sources {ld['trust_review']['sources']}"))
+        pending = [d for d in ld["runtime"]["diagnostics"] if str(d).startswith("config_project_hooks_pending_trust")]
+        checks.append(("loader: before a trust grant those hooks stay blocked", bool(pending),
+                       str(pending or ld["runtime"]["diagnostics"])))
     except Exception as e:  # noqa: BLE001
         checks.append(("loader: the runtime sees the hooks `saipen init --claude` writes", False, f"no probe result ({e})"))
+        checks.append(("loader: before a trust grant those hooks stay blocked", False, "no probe result"))
 
     n, c, e = (stream(os.path.join(out, f"{t}-{x}.jsonl")) for x in "NCE")
     checks.append(("N: the hooks run and Stop never pushes an ordinary message", let_go(n), f"hooks {n['hooks']}"))

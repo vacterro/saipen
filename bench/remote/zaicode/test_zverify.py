@@ -57,11 +57,12 @@ class Run:
         self.zcode = {"stamp": {"commit": COMMIT, "result": "ok", "bundle": CJS, "bundle_sha256": BUNDLE},
                       "cjs": CJS, "cjs_sha256": BUNDLE}
         self.events = ["SessionStart", "Stop", "UserPromptSubmit"]
+        self.diagnostics = ["config_project_hooks_pending_trust: Project hooks are pending workspace trust and remain blocked"]
 
     def write(self, out):
         w = lambda name, text: pathlib.Path(out, name).write_text(text, encoding="utf-8")  # noqa: E731
         w("zcode.txt", json.dumps({"zcode": self.zcode}) + "\n")
-        w("loader.json", json.dumps({"runtime": {"events": self.events, "diagnostics": []},
+        w("loader.json", json.dumps({"runtime": {"events": self.events, "diagnostics": self.diagnostics},
                                      "trust_review": {"sources": 1}}))
         w("app-A.json", json.dumps({"session": self.sessions["A"], "exit": 0}))
         for st in zverify.STAGES:
@@ -195,7 +196,12 @@ class Verifier(unittest.TestCase):
     def test_hooks_the_loader_does_not_see_are_rejected(self):
         r = Run()
         r.events = []
-        self.rejected(r, "loader:")
+        self.rejected(r, "loader: the runtime sees")
+
+    def test_untrusted_hooks_that_would_run_are_rejected(self):
+        r = Run()
+        r.diagnostics = []
+        self.rejected(r, "loader: before a trust grant")
 
     def test_an_empty_output_directory_fails_without_crashing(self):
         with tempfile.TemporaryDirectory() as out:
