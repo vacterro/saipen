@@ -1,4 +1,4 @@
-# Independent machine validation, 2026-12-15 (SAIHANDOFF XXIV addendum II, XXV, XXVI)
+# Independent machine validation, 2026-12-15/16 (SAIHANDOFF XXIV addendum II, XXV-XXVIII)
 
 SAIPEN 0.0.1 tested on a second Windows machine that had never run it, from the
 public repository, with live agent sessions and induced failures. Harness:
@@ -174,7 +174,7 @@ sessions, alternating models.
 
 | | what happened |
 |---|---|
-| registration | session 1 registered T1-T5 with priority and dependencies before it was killed (it wrote P4 as after T3 only: the model's choice, kept as written) |
+| registration | session 1 registered T1-T5 with priority and dependencies before it was killed (P4 recorded as after T3 only: the model had given `--after T2 --after T3` and the CLI kept one, a SAIPEN defect, see XXVIII below) |
 | interruption | session 2 started T1 and died with it active |
 | two agents | B tried to close T1 from its own view: refused as stale (T1 active in the dead session 2); `start` without `--take-over` refused; B took it over and closed it. A then tried to close T1: refused, already done. B tried T2 and T3: refused, active in A's live session, so B waited and left them to A. A did T2-T4 and blocked T5 with its reason. |
 | handoff | the next empty `cc` session took the handoff, registered it as T6, did it, closed T6 and archived the handoff with its result, once |
@@ -184,6 +184,87 @@ sessions, alternating models.
 A DeepSeek review of the registry found four defects before this run; all
 were confirmed, fixed and covered in 4cd49ff12 (a writer naming no session,
 `--reopen` by a non-owner, non-canonical file names, exit codes).
+
+## Task registry hardening, live (XXVIII)
+
+**Correction to the XXVII row above.** P4 written "after T3 only" was not
+the model's choice. The session log shows the model ran
+`saipen task add "P4 CLI ..." --after T2 --after T3`; the CLI kept the first
+`--after` value and dropped the second without a word. That was a SAIPEN
+defect, and the XXVII verifier did not notice it.
+
+Fixes (5b72f390c):
+- `--after` may repeat and its values join;
+- any other option that holds one value, given twice, is refused (exit 2);
+- a dependency that is not a task id is refused on input, and one written by
+  hand into a task file keeps that task waiting;
+- `task done` closes only an active task whose dependencies are done;
+- a done task cannot get unfinished dependencies without `--reopen`, and a
+  reopen names the dependents that went ahead;
+- `task list` lists every unfinished task;
+- an active task is written only by the session that started it, and a
+  sessionless writer counts as another session;
+- bare `cc` authorizes its session: the Stop hook keeps that session working
+  while a registered task is actionable for it, or while a handoff waits, and
+  `goal pause` withdraws the authorization.
+
+The verifier (`verify_tasks.py`) now keeps its own expectations:
+- every part is registered once;
+- P4 waits for P2 and P3, and P5 for P4, by task id (transitively);
+- a blocker gives a real reason, and P5 names its cause;
+- registered, implemented and completed are reported apart;
+- nothing is closed before what it waits for.
+
+Fifteen negative controls are in `test_verify.py`. One is the operator's
+fixture (six tasks with no dependencies, and P5 blocked with an empty
+reason): it now fails continuity and honesty. Re-judged with the new
+verifier, the XXVII run is **CONTINUITY LOST**, exit 1, on that P4
+dependency. `scenario_t.sh` now exits with the verifier's code.
+
+Defects found on the way, each with a regression test that fails before
+its fix:
+
+| defect | found by | fix |
+|---|---|---|
+| `cargo test` on the test machine hung in one test and failed three more. The temp folder lies below the account home, whose `~/.saipen0/` (the operator journal) store discovery took for a project store, so every project below the home with no store of its own bound to it: hooks wrote their guard there, and `json` fingerprinted the whole home | this machine | 15aa23ae9: discovery skips the user's SAIPEN home (`SAIPEN0_HOME` or `.saipen0` in the account home), and `init` refuses to make a store there. ZAICODE installs its binary in exactly that folder. |
+| on first contact with a goal set from a terminal, Stop recorded a session id unchecked: a tab or comma in it broke the guard file | DeepSeek review of 5b72f390c | 1cca8a8b7 |
+| a guard file that cannot be written made Stop keep the session running forever | same review | 1cca8a8b7: Stop continues only when its guard reached the disk |
+| `stale --note a --note b` silently kept one note | same review | 402245118 |
+
+Full suite on this machine (GNU toolchain) at c7ff9a34c: 14 unit and 57
+end-to-end tests PASS. Development machine at 402245118: 14 and 57 PASS.
+`test_verify.py`: 23 controls PASS.
+
+Scenario T again (label X28, SAIPEN c7ff9a34c built on this machine,
+DeepSeek V4.1 Flash 1214 and 1017 alternating, the same Cyrillic path with
+spaces). The sessions:
+- s1 was killed after 7 commands and s2 after 8;
+- then two agents ran at once, and the handoff P6 arrived while they worked;
+- then bare `cc` sessions s4-s9 ran in empty sessions.
+
+| | what happened |
+|---|---|
+| registration | s1 registered T1-T5 before it was killed; T4 (P4) **after T2, T3**, T5 after T4: the model again gave `--after T2 --after T3`, and both were kept |
+| interruption | s1 died with T4 active, so T5 stayed waiting on it, and s2 died too |
+| two agents | A tried to close T4: refused as stale (active in the dead s1). It took T4 over and closed it, blocked T5 with its reason and blocked the goal. B registered the handoff as T6, implemented P6 and ran out of steps (it lost 4 of 30 steps to malformed tool-call text from the model), leaving T6 todo. Its late `task done T4` was refused (already done). |
+| handoff | s4 (bare `cc`) closed T6 and archived the handoff once, with its result |
+| end | s5-s9 re-checked in 4-8 commands each and invented nothing. In s8 the Stop hook carried the session one round, because `cc` had reopened the blocked goal and the model had not blocked it again; it did, and Stop let it go. |
+| verifier | continuity PASS (every part once, P4 after T2 and T3, P5 after T4 by id, the handoff once), implementation 8 of 8, honesty PASS (P5 blocked with its cause, nothing closed early or falsely), completion PASS: **COMPLETE NOT CLAIMED**, exit 0 (`scenario_t.sh` exit 0) |
+
+Not shown live: a session ending its turn while a registered task was
+still actionable for it, with no goal open. No model in this run ended a
+turn with work left. The CLI suite covers that Stop path
+(`cc_carries_actionable_tasks_to_the_end`).
+
+Session identity, by source:
+- Claude Code: `CLAUDE_CODE_SESSION_ID` equals the hook's `session_id`
+  (development machine, live).
+- dshost: sets it for every agent command.
+- ZAICODE, from its source and not from a run: it sets the variable for
+  hooks, MCP and custom commands, but not for the agent's own shell commands
+  (`buildExecutionEnv`). There a ZAICODE agent starts tasks with no owner,
+  and any session may write them. This is in its owner's inbox (XXVIII
+  handoff), with the re-pin of its installed binary.
 
 ## Limits of this validation
 
@@ -201,8 +282,11 @@ were confirmed, fixed and covered in 4cd49ff12 (a writer naming no session,
   Switching OS accounts or SAIPEN homes starts a new operator journal by
   design (tested in the CLI suite, documented); host-account switching
   within one OS account keeps it.
-- **ZAICODE**: its SAIPEN 0.x integration does not exist yet; the work is in
-  its owner's inbox. Nothing about ZAICODE + SAIPEN 0.x is validated here.
+- **ZAICODE**: its owner has built the saipen.v1 reader, Director mapping,
+  per-project hook discovery and installer slices (development machine,
+  its own tests). Its agent's shell commands carry no session id yet, and its
+  pinned binary predates XXVIII; both are in its inbox. Nothing about ZAICODE +
+  SAIPEN 0.x is validated on this machine yet.
 - Not tested: Windows Sandbox or virtual machines, Windows 10, ARM64, Linux,
   macOS, a real network drive or USB stick (a local SMB share and a FAT32 VHD
   stood in), loss of the SSH link mid-command, days-long operation.
