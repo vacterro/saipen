@@ -48,6 +48,12 @@ fn refused(mut text: String, why: &str) -> Outcome {
 }
 
 pub fn run(root: &Path, apply: bool) -> Result<Outcome, String> {
+    if store::is_user_home(&root.join(store::DIR)) {
+        return Ok(refused(
+            String::new(),
+            "this is the user's home folder: its .saipen0/ is the SAIPEN home (binaries, journal, style), not a project store, and a .saipen/ here is the 8.x home. The user home moves in its own coordinated step, never by `saipen migrate`; nothing was changed",
+        ));
+    }
     let lay = store::layout(root);
     let mut o = format!("layout: {}\n", lay.name());
     let parked = root.join(store::DIR).join(LEGACY);

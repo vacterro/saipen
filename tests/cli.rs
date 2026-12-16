@@ -2136,6 +2136,20 @@ fn migrate_refuses_competing_or_live_data_and_resumes_after_a_crash() {
     assert_ne!(code(&o), 0);
     assert!(out(&o).contains("8.x") && p.root.join(".saipen0").is_dir(), "{}", out(&o));
 
+    // The user's home folder: its .saipen0/ is the SAIPEN home, its .saipen/
+    // the 8.x home. Never migrated as a project.
+    let p = Proj::new(false);
+    p.write(".saipen0/bin/saipen.exe", "the installed binary");
+    p.write(".saipen/STATE.md", "the 8.x home\n");
+    age(&p.root.join(".saipen"));
+    let before = (tree(&p.root.join(".saipen0")), tree(&p.root.join(".saipen")));
+    for args in [&["migrate"][..], &["migrate", "--apply"][..]] {
+        let o = p.cmd(args).env("USERPROFILE", &p.root).env("HOME", &p.root).output().unwrap();
+        assert_eq!(code(&o), 3, "{}", out(&o));
+        assert!(out(&o).contains("home"), "{}", out(&o));
+    }
+    assert_eq!((tree(&p.root.join(".saipen0")), tree(&p.root.join(".saipen"))), before, "nothing in either home changed");
+
     // Hooks that run a saipen older than the canonical store would lose the
     // brief after the move: refused until the binary is replaced.
     let p = Proj::new(false);
