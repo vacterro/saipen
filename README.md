@@ -41,12 +41,12 @@ You need [Rust 1.89 or newer](https://rustup.rs/) and Git. Install the CLI from 
 ```sh
 git clone https://github.com/vacterro/saipen.git
 cd saipen
-cargo install --path .
+cargo install --path . --locked
 ```
 
 > [!NOTE]
 > **Windows:** Rust's default toolchain links with the Visual Studio C++ Build Tools. Without them `cargo install` stops with `linker link.exe not found`. Install the Build Tools (the "Desktop development with C++" workload), or use Rust's self-contained GNU toolchain instead:
-> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` and then `cargo +stable-x86_64-pc-windows-gnu install --path .`
+> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` and then `cargo +stable-x86_64-pc-windows-gnu install --path . --locked`
 
 In your own project directory (replace the example goal with your own):
 

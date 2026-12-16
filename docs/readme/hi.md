@@ -26,12 +26,12 @@ Rust 1.89 या नया संस्करण इंस्टॉल करे
 ```sh
 git clone https://github.com/vacterro/saipen.git
 cd saipen
-cargo install --path .
+cargo install --path . --locked
 ```
 
 > [!NOTE]
 > **Windows:** Rust की डिफ़ॉल्ट टूलचेन Visual Studio C++ Build Tools के साथ लिंक करती है। इनके बिना `cargo install` `linker link.exe not found` के साथ रुक जाता है। Build Tools (वर्कलोड «Desktop development with C++») इंस्टॉल करें, या इसके बजाय Rust की सेल्फ-कंटेन्ड GNU टूलचेन इस्तेमाल करें:
-> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` और फिर `cargo +stable-x86_64-pc-windows-gnu install --path .`
+> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` और फिर `cargo +stable-x86_64-pc-windows-gnu install --path . --locked`
 
 अपने प्रोजेक्ट की डायरेक्टरी में (उदाहरण लक्ष्य की जगह अपना लक्ष्य लिखें):
 

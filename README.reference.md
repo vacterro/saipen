@@ -12,7 +12,7 @@
 [![dependencies](https://img.shields.io/badge/dependencies-0-D4B86A?style=flat-square)](Cargo.lock)
 [![license](https://img.shields.io/badge/license-MIT-D4B86A?style=flat-square)](LICENSE)
 
-[Use](#use) · [Hosts](#hosts) · [Tasks](#tasks) · [Handoffs](#handoffs) · [Interface](docs/INTERFACE.md) · [Benchmark](docs/BENCHMARK.md) · [Coming from 8.x](#coming-from-8x) · [Turning it off](#turning-it-off)
+[Install](#install-and-verify) · [Use](#use) · [Hosts](#hosts) · [Operator journal](#operator-journal) · [Tasks](#tasks) · [Handoffs](#handoffs) · [Interface](docs/INTERFACE.md) · [Benchmark](docs/BENCHMARK.md) · [Tested](#tested-configurations-and-limits) · [Coming from 8.x](#coming-from-8x) · [Turning it off](#turning-it-off)
 
 </div>
 
@@ -50,6 +50,35 @@ All of it is plain markdown a human can read and fix by hand. Every
 read-modify-write takes an OS file lock on `.saipen0/.lock` (released by the
 OS if the process dies), so parallel agents and hooks never lose each other's
 updates.
+
+## Install and verify
+
+From source, with Rust 1.89 or newer and nothing else:
+
+```
+git clone https://github.com/vacterro/saipen.git
+cd saipen
+cargo install --path . --locked  # saipen(.exe) lands in ~/.cargo/bin
+```
+
+On Windows, Rust's default (MSVC) toolchain links with the Visual Studio C++
+Build Tools. Without them, use the self-contained GNU toolchain:
+`rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal`,
+then `cargo +stable-x86_64-pc-windows-gnu install --path . --locked`.
+
+The build is reproducible on Windows: `.cargo/config.toml` stops both linkers
+from stamping the link time into the executable, so one commit built with one
+toolchain gives the same bytes in any folder (checked with rustc 1.97.1: two
+GNU builds in different folders identical, two MSVC builds likewise). To check
+a binary someone gave you, build the same commit with the toolchain its
+release notes name and compare SHA-256 (`sha256sum`, or
+`certutil -hashfile saipen.exe SHA256`). A release archive comes with a
+`SHA256SUMS` file: check it before running anything from the archive.
+
+Hooks call the binary by its full path (see the tip under [Hosts](#hosts)),
+so give it a stable home such as `~/.saipen0/bin/saipen.exe` and run
+`saipen init --claude` from there. PATH is optional: neither the hooks nor
+the brief depend on it.
 
 ## Use
 
@@ -134,27 +163,8 @@ three hooks, all silent in projects without `.saipen0/`:
   `<text>` verbatim as the goal and carries it to the end. `cc all`,
   `goal cc`, `/goal cc`, `goal cc all` and the host's `Goal set: cc` are the
   same `cc`. Every other message passes through untouched and is kept,
-  verbatim, in the operator's journal: `~/.saipen0/said/<hash>.jsonl`, outside
-  the project, so no commit, copy or archive of the project carries it.
-  Nothing in it becomes a goal by itself and nothing is injected per prompt:
-  only a bare `cc` shows it (at most 32 KB; older ones are counted). With a
-  goal open, `cc` shows the messages from just before the goal was set and
-  since, so a constraint added in an ordinary message is not lost when the
-  session dies; with no goal open, the messages since the last goal ended, so
-  an ordinary task given in a session that died at once is recovered. The
-  model decides what is a task, a constraint or a question. Messages leave
-  the journal when their goal is closed or replaced, never before; only past
-  2 MB do the oldest go, and `cc` then says how many. A message counts as
-  saved once it is on disk under the journal's own lock (never the store's,
-  so it waits for no other SAIPEN work); one that cannot be saved is reported
-  to the operator and the model at once. The journal belongs to this OS
-  account, SAIPEN home and project path: a new host session, host account
-  (e.g. another `CLAUDE_CONFIG_DIR`) or model finds it, but another OS
-  account, a changed `SAIPEN0_HOME` or a moved project starts a new one, so a
-  message not yet recorded as the goal is not shown there (the old journal
-  stays in place). Known key formats are masked before writing; that is a
-  net for accidents, not secret protection: the journal holds what the
-  operator typed.
+  verbatim, in the [operator journal](#operator-journal), which only a bare
+  `cc` reads back.
 
 > [!TIP]
 > The hooks name the binary that wrote them, so run `init --claude` from a
@@ -165,6 +175,49 @@ Any other host (Codex, opencode, Gemini, scripts): run `saipen` at session
 start and put its output in front of the model, for example from `AGENTS.md`:
 "At session start run `saipen` and follow it." Programs integrate through
 `saipen json` (schema `saipen.v1`, see [docs/INTERFACE.md](docs/INTERFACE.md)).
+
+## Operator journal
+
+With the Claude Code hooks installed, every chat message that is not `cc` is
+kept verbatim, so an instruction given in passing survives a session that
+dies before the model records it. It is local, plain and bounded:
+
+- **Where.** `~/.saipen0/said/<hash of the project path>.jsonl` (under
+  `SAIPEN0_HOME` when that is set): outside the project, so no commit, copy
+  or archive of the project carries it. Only when no SAIPEN home can be found
+  does it fall back to `.saipen0/said.jsonl`, and the store's `.gitignore` is
+  then made to list it.
+- **What.** One JSON line per message: UTC time, the first 8 characters of
+  the host session id, the text. A goal being set or closed adds a mark line.
+  A message over 64 KB keeps its first 64 KB and a note of how much was cut.
+  Text that starts like a known key (`sk-`, `ghp_`, `github_pat_`, `glpat-`,
+  `AKIA`, `AIza`, `hf_`, `xoxb-`, ... and private-key blocks) is masked before
+  writing. That is a net for accidents, not secret protection: the journal
+  holds what the operator typed, unencrypted, readable by this OS account.
+- **When it is read.** Only a bare `cc` shows it, at most 32 KB (older
+  messages are counted, not shown). With a goal open: the messages from just
+  before the goal was set, and since, so a constraint added in an ordinary
+  message is not lost when the session dies. With no goal open: the messages
+  since the last goal ended, so an ordinary task given in a session that died
+  at once is recovered. Nothing in it becomes a goal by itself and nothing is
+  injected per prompt; the model decides what is a task, a constraint or a
+  question.
+- **How long.** Messages leave when their goal is closed or replaced, never
+  before. Past 2 MB the oldest go, and `cc` then says how many.
+- **Saved means on disk.** A message counts as saved once it is written
+  under the journal's own lock (never the store's, so it waits for no other
+  SAIPEN work); one that cannot be saved is reported to the operator and the
+  model at once.
+- **Whose.** One journal per OS account, SAIPEN home and project path. A new
+  host session, host account (another `CLAUDE_CONFIG_DIR`) or model finds it;
+  another OS account, a changed `SAIPEN0_HOME` or a moved project starts a
+  new one (the old file stays where it was), so a message not yet recorded as
+  the goal is not shown there.
+- **Clearing or stopping it.** The file is yours to read or delete; deleting
+  it loses only messages that were never recorded as a goal, task or memory.
+  There is no separate switch: removing the UserPromptSubmit entry from
+  `.claude/settings.local.json` stops the journal, and the `cc` shortcut with
+  it.
 
 ## Tasks
 
@@ -267,6 +320,37 @@ if you want them gone for good; leave the rest of that file alone.
 > [!WARNING]
 > Never delete `.saipen0/` to roll back: it is the project's memory.
 
+## Tested configurations and limits
+
+What this release was checked on (raw results: the
+[independent validation audit](audit/2026-12-15-independent-laptop-validation.md)
+and the [benchmark](docs/BENCHMARK.md)):
+
+| configuration | what passed |
+|---|---|
+| Windows 11 x64, Rust 1.97.1 (GNU and MSVC toolchains) and Rust 1.89 (GNU, the minimum) | build; 14 unit and 57 end-to-end tests |
+| a second machine: Windows 11 Pro 25H2 x64, administrator and standard user, Cyrillic letters and spaces in paths, a local SMB share, a FAT32 volume | install, CLI, hooks, handoff inbox |
+| Claude Code 2.1.34x with the three hooks | brief, `cc`, Stop continuation, recovery after an interruption, with Claude and DeepSeek models |
+| ZAICODE test builds (a desktop host running the same hooks), DeepSeek V4.1 Flash | app-server 20 of 20; packaged desktop window 13 of 13; installed through its own installer 13 of 14 (the one miss is in the host's installer) |
+| cmd, Windows PowerShell 5.1, Git Bash | the CLI resolves and runs from each |
+
+Not tested, or not supported:
+
+- **Other systems.** Linux, macOS, ARM64, Windows 10 and virtual machines
+  were not tested. The code is std-only Rust and may well build there;
+  nothing is promised.
+- **Other hosts.** Only Claude Code (and hosts that run its hooks, such as
+  ZAICODE) has an adapter. Elsewhere the host or its `AGENTS.md` runs
+  `saipen` and hands the output to the model; there is no Stop continuation.
+- **Several OS accounts.** The hooks name a binary inside one user's
+  profile, which another account usually cannot read, and the operator
+  journal is per account.
+- **Remote and removable storage.** A local SMB share worked with hooks about
+  nine times slower; real network drives and USB sticks were not tested.
+  `.saipen0/` needs working file locks.
+- **No service.** Nothing runs while no host session runs, and a check proves
+  only what its command tested.
+
 ## What was deliberately left out
 
 Mandatory phases, crews and sub-agents, receipts and refusal-code registries,
@@ -276,7 +360,7 @@ come back only with a demonstrated failure that something simpler cannot fix.
 ## Develop
 
 ```
-cargo test        # unit + end-to-end tests, a few seconds
+cargo test --locked   # 14 unit + 57 end-to-end tests
 ```
 
 What it costs (startup, hooks, brief size, concurrency) and what it buys

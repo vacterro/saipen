@@ -26,12 +26,12 @@
 ```sh
 git clone https://github.com/vacterro/saipen.git
 cd saipen
-cargo install --path .
+cargo install --path . --locked
 ```
 
 > [!NOTE]
 > **Windows:** Rust 的預設工具鏈會透過 Visual Studio C++ Build Tools 進行連結。沒有它們，`cargo install` 會因 `linker link.exe not found` 而停止。請安裝 Build Tools（「Desktop development with C++」工作負載），或改用 Rust 自包含的 GNU 工具鏈：
-> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal`，然後 `cargo +stable-x86_64-pc-windows-gnu install --path .`
+> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal`，然後 `cargo +stable-x86_64-pc-windows-gnu install --path . --locked`
 
 在自己的專案目錄中執行（將範例目標換成自己的目標）：
 

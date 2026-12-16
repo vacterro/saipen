@@ -26,12 +26,12 @@ Instale Rust 1.89 ou mais recente. Os três primeiros comandos baixam e instalam
 ```sh
 git clone https://github.com/vacterro/saipen.git
 cd saipen
-cargo install --path .
+cargo install --path . --locked
 ```
 
 > [!NOTE]
 > **Windows:** A toolchain padrão do Rust faz link com o Visual Studio C++ Build Tools. Sem eles, `cargo install` para com `linker link.exe not found`. Instale o Build Tools (a carga de trabalho «Desktop development with C++») ou use a toolchain GNU autocontida do Rust:
-> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` e depois `cargo +stable-x86_64-pc-windows-gnu install --path .`
+> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` e depois `cargo +stable-x86_64-pc-windows-gnu install --path . --locked`
 
 No diretório do seu projeto (troque o objetivo de exemplo pelo seu):
 

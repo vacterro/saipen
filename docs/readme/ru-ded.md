@@ -26,12 +26,12 @@
 ```sh
 git clone https://github.com/vacterro/saipen.git
 cd saipen
-cargo install --path .
+cargo install --path . --locked
 ```
 
 > [!NOTE]
 > **Windows:** У Rust по умолчанию инструментарий линкуется через Visual Studio C++ Build Tools. Нет их — `cargo install` встанет с `linker link.exe not found`. Ставь Build Tools (нагрузка «Desktop development with C++») или бери самодостаточную GNU-цепочку Rust:
-> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` а потом `cargo +stable-x86_64-pc-windows-gnu install --path .`
+> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` а потом `cargo +stable-x86_64-pc-windows-gnu install --path . --locked`
 
 Теперь в своём проекте, а не в репозитории SAIPEN. Цель подставь свою:
 

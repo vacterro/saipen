@@ -26,12 +26,12 @@ Paigalda Rust 1.89 või uuem. Käivita esimesed kolm käsku lähtekoodi kataloog
 ```sh
 git clone https://github.com/vacterro/saipen.git
 cd saipen
-cargo install --path .
+cargo install --path . --locked
 ```
 
 > [!NOTE]
 > **Windows:** Rusti vaiketööriistakett linkib Visual Studio C++ Build Toolsiga. Ilma nendeta peatub `cargo install` veaga `linker link.exe not found`. Paigalda Build Tools (töökoormus „Desktop development with C++“) või kasuta selle asemel Rusti iseseisvat GNU tööriistaketti:
-> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` ja seejärel `cargo +stable-x86_64-pc-windows-gnu install --path .`
+> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` ja seejärel `cargo +stable-x86_64-pc-windows-gnu install --path . --locked`
 
 Oma projekti kataloogis (asenda näidiseesmärk enda omaga):
 

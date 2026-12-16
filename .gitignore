@@ -1,2 +1,4 @@
 /target
 desktop.ini
+# local handoff inbox: other owners' reports and machine paths, never published
+/audit/

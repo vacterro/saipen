@@ -1,0 +1,9 @@
+# Reproducible Windows builds: the linker would otherwise stamp the link time
+# into the PE header (TimeDateStamp and the checksum over it), so two builds of
+# the same commit differed in 8 bytes. With these flags the same source and
+# toolchain give a byte-identical saipen.exe in any directory.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--no-insert-timestamp"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/Brepro"]

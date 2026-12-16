@@ -26,12 +26,12 @@
 ```sh
 git clone https://github.com/vacterro/saipen.git
 cd saipen
-cargo install --path .
+cargo install --path . --locked
 ```
 
 > [!NOTE]
 > **Windows:** سلسلة أدوات Rust الافتراضية تربط باستخدام Visual Studio C++ Build Tools. بدونها يتوقف `cargo install` عند `linker link.exe not found`. ثبّت Build Tools (حزمة العمل «Desktop development with C++»)، أو استخدم سلسلة أدوات GNU المستقلة من Rust بدلاً من ذلك:
-> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` ثم `cargo +stable-x86_64-pc-windows-gnu install --path .`
+> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` ثم `cargo +stable-x86_64-pc-windows-gnu install --path . --locked`
 
 في مجلد مشروعك (استبدل الهدف التجريبي بهدفك):
 

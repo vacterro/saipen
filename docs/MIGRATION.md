@@ -92,7 +92,17 @@ by `release/runtime-lock.json` (5ad7c931e, the same commit).
 6. SAIPENVIEW read model.
 7. SAITULS generation-aware readiness.
 8. Retire the global 8.x hooks, skill homes and machine runtime when no
-   project needs them.
+   project needs them. Done on the development machine 2026-12-16: the
+   scheduled injection is disabled; the guard hooks are gone from every host
+   config (other applications' hooks kept); the skill homes, the global
+   protocol blocks and the `saipen.cmd` launchers are retired; PATH resolves
+   `saipen` to the 0.x binary in cmd, PowerShell and Git Bash. Every step is
+   reversible from a local rollback store (manifest plus originals,
+   `restore.py`; dry run by default). Still kept, because live consumers use
+   them: the 8.x CLI copy that AUDAPACK's pack gate calls and the machine
+   runtime, until AUDAPACK merges its 8.x-free pack and SAITULS's launch
+   readiness stops requiring 8.x (handoffs delivered to both owners, and to
+   ZAICODE for its launcher's `SAIPEN_HOME`).
 9. Last, when 0.x has proven itself in daily use and nothing reads 8.x any
    more (owner decision, 2026-12-15): per project, bring the useful knowledge
    over (`saipen import-legacy`), then delete the 8.x `.saipen/` with its

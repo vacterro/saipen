@@ -26,12 +26,12 @@ Instal Rust 1.89 atau lebih baru. Tiga perintah pertama mengunduh dan memasang S
 ```sh
 git clone https://github.com/vacterro/saipen.git
 cd saipen
-cargo install --path .
+cargo install --path . --locked
 ```
 
 > [!NOTE]
 > **Windows:** Toolchain default Rust menautkan dengan Visual Studio C++ Build Tools. Tanpanya, `cargo install` berhenti dengan `linker link.exe not found`. Pasang Build Tools (workload «Desktop development with C++»), atau gunakan toolchain GNU mandiri milik Rust sebagai gantinya:
-> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` lalu `cargo +stable-x86_64-pc-windows-gnu install --path .`
+> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` lalu `cargo +stable-x86_64-pc-windows-gnu install --path . --locked`
 
 Di direktori proyek Anda (ganti contoh tujuan dengan tujuan Anda):
 

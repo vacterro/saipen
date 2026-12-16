@@ -26,12 +26,12 @@ Rust 1.89 veya daha yenisini kurun. İlk üç komut SAIPEN'i indirip kurar; ard�
 ```sh
 git clone https://github.com/vacterro/saipen.git
 cd saipen
-cargo install --path .
+cargo install --path . --locked
 ```
 
 > [!NOTE]
 > **Windows:** Rust'ın varsayılan toolchain'i Visual Studio C++ Build Tools ile bağlantı kurar. Bunlar olmadan `cargo install` şu hatayla durur: `linker link.exe not found`. Build Tools'u („Desktop development with C++“ iş yükü) kurun veya bunun yerine Rust'ın kendi kendine yeten GNU toolchain'ini kullanın:
-> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` ve ardından `cargo +stable-x86_64-pc-windows-gnu install --path .`
+> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` ve ardından `cargo +stable-x86_64-pc-windows-gnu install --path . --locked`
 
 Kendi proje dizininizde (örnek hedefi kendi hedefinizle değiştirin):
 

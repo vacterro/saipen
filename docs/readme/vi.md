@@ -26,12 +26,12 @@ Cài Rust 1.89 trở lên. Ba lệnh đầu tải và cài đặt SAIPEN; sau đ
 ```sh
 git clone https://github.com/vacterro/saipen.git
 cd saipen
-cargo install --path .
+cargo install --path . --locked
 ```
 
 > [!NOTE]
 > **Windows:** Toolchain mặc định của Rust liên kết bằng Visual Studio C++ Build Tools. Không có chúng, `cargo install` dừng với `linker link.exe not found`. Hãy cài Build Tools (workload «Desktop development with C++») hoặc dùng toolchain GNU tự chứa của Rust thay thế:
-> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` rồi `cargo +stable-x86_64-pc-windows-gnu install --path .`
+> `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal` rồi `cargo +stable-x86_64-pc-windows-gnu install --path . --locked`
 
 Trong thư mục dự án của bạn (thay mục tiêu ví dụ bằng mục tiêu của bạn):
 
