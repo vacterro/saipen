@@ -12,7 +12,7 @@
 [![dependencies](https://img.shields.io/badge/dependencies-0-D4B86A?style=flat-square)](Cargo.lock)
 [![license](https://img.shields.io/badge/license-MIT-D4B86A?style=flat-square)](LICENSE)
 
-[Install](#install-and-verify) · [Use](#use) · [Hosts](#hosts) · [Operator journal](#operator-journal) · [Tasks](#tasks) · [Handoffs](#handoffs) · [Interface](docs/INTERFACE.md) · [Benchmark](docs/BENCHMARK.md) · [Tested](#tested-configurations-and-limits) · [Coming from 8.x](#coming-from-8x) · [Turning it off](#turning-it-off)
+[Install](#install-and-verify) · [Use](#use) · [Hosts](#hosts) · [Operator journal](#operator-journal) · [Behavior](#behavior-profile) · [Tasks](#tasks) · [Handoffs](#handoffs) · [Interface](docs/INTERFACE.md) · [Benchmark](docs/BENCHMARK.md) · [Tested](#tested-configurations-and-limits) · [Coming from 8.x](#coming-from-8x) · [Turning it off](#turning-it-off)
 
 </div>
 
@@ -44,7 +44,7 @@ How to think, plan and work is left to the model.
 | memory | `.saipen0/memory/*.md` | one fact per file: `fact`, `hypothesis` or `stale`; the session sees titles only and recalls bodies on demand |
 | tasks | `.saipen0/tasks/T<n>.md` | optional work list for work in parts: title, status (todo, active, blocked, done), priority, the tasks it waits for, progress, evidence; the brief and `cc` show the unfinished ones in working order |
 | evidence | `.saipen0/checks.log` | your project's own test commands, exit codes, and a fingerprint of the tree they ran on |
-| voice | `.saipen0/style.md` or `~/.saipen0/style.md` | optional personality; `reply_language` and `max_lines` in its frontmatter; never touches code, commands, JSON or evidence |
+| behavior | `~/.saipen0/style.md`, then `.saipen0/style.md` | optional [behavior profile](#behavior-profile): implementation, communication level, personality, principles, reply language; never touches the goal, memory, code, commands, JSON or evidence |
 
 All of it is plain markdown a human can read and fix by hand. Every
 read-modify-write takes an OS file lock on `.saipen0/.lock` (released by the
@@ -175,6 +175,53 @@ Any other host (Codex, opencode, Gemini, scripts): run `saipen` at session
 start and put its output in front of the model, for example from `AGENTS.md`:
 "At session start run `saipen` and follow it." Programs integrate through
 `saipen json` (schema `saipen.v1`, see [docs/INTERFACE.md](docs/INTERFACE.md)).
+
+## Behavior profile
+
+How the agent works and talks, kept apart from the goal and memory. Without a
+`style.md` SAIPEN adds nothing: the host's own professional default applies.
+Every key is independent; set only the ones you want:
+
+```markdown
+---
+implementation: minimal          # default | minimal
+communication: full              # normal | light | full | ultra
+personality: ded                 # none | ded
+principles: rust-first, quality-over-time, evidence-first, yagni-kiss
+reply_language: auto             # or a language, e.g. ru
+max_lines: 12                    # optional cap on chat prose
+---
+Optional free text: your own voice, in your words.
+```
+
+- **implementation: minimal**: read before writing, reuse what the project
+  has, the smallest change that solves the whole task (callers, tests and
+  configuration included); nothing speculative. Validation, error handling,
+  security, accessibility, compatibility and needed tests are never cut.
+- **communication**: `light` drops filler and restating; `full` leads with
+  the result, no narration of routine steps, no repeated blockers, no recaps,
+  routine reports as status, change, verification, what remains; `ultra` also
+  compresses wording. Every level expands when complexity, safety, uncertainty
+  or the user asks for it, and none shortens code, commands, numbers, errors,
+  evidence, acceptance criteria or handoffs. "normal mode" or "stop caveman"
+  turns it off for the session.
+- **personality: ded**: a direct, witty, skeptical old hand
+  ([styles/ded.md](styles/ded.md)); chat only.
+- **principles**: Rust first (port a legacy part only with verified parity,
+  for example with [rust-anything](https://github.com/erkamyaman/rust-anything)),
+  quality over time, evidence first, YAGNI and KISS.
+
+`~/.saipen0/style.md` holds the user's defaults; a project's `.saipen0/style.md`
+overrides them key by key (its free text replaces the user's). An unknown key or
+value is reported in the brief and in `saipen json`, never guessed. The profile is
+part of the brief, so it comes back after `/clear`, compaction, a restart, a
+model switch and in an empty session; `saipen json` exposes the merged result
+as `style` for other hosts. Code, comments, commits and docs stay professional
+whatever the voice. A native skill for the same part (a caveman or ponytail
+skill) takes precedence while active, so the two are never applied together.
+The idea comes from [Ponytail](https://github.com/DietrichGebert/ponytail) (MIT)
+and [Caveman](https://github.com/JuliusBrussee/caveman) (Apache-2.0); SAIPEN's
+text is its own, nothing is copied or downloaded.
 
 ## Operator journal
 
@@ -328,7 +375,7 @@ and the [benchmark](docs/BENCHMARK.md)):
 
 | configuration | what passed |
 |---|---|
-| Windows 11 x64, Rust 1.97.1 (GNU and MSVC toolchains) and Rust 1.89 (GNU, the minimum) | build; 14 unit and 57 end-to-end tests |
+| Windows 11 x64, Rust 1.97.1 (GNU and MSVC toolchains) and Rust 1.89 (GNU, the minimum) | build; 14 unit and 58 end-to-end tests |
 | a second machine: Windows 11 Pro 25H2 x64, administrator and standard user, Cyrillic letters and spaces in paths, a local SMB share, a FAT32 volume | install, CLI, hooks, handoff inbox |
 | Claude Code 2.1.34x with the three hooks | brief, `cc`, Stop continuation, recovery after an interruption, with Claude and DeepSeek models |
 | ZAICODE test builds (a desktop host running the same hooks), DeepSeek V4.1 Flash | app-server 20 of 20; packaged desktop window 13 of 13; installed through its own installer 13 of 14 (the one miss is in the host's installer) |
@@ -360,7 +407,7 @@ come back only with a demonstrated failure that something simpler cannot fix.
 ## Develop
 
 ```
-cargo test --locked   # 14 unit + 57 end-to-end tests
+cargo test --locked   # 14 unit + 58 end-to-end tests
 ```
 
 What it costs (startup, hooks, brief size, concurrency) and what it buys

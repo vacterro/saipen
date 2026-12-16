@@ -71,13 +71,164 @@ pub fn user_home() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| PathBuf::from(h).join(".saipen0")))
 }
 
-/// Project style overrides the user's; absent both, no persona at all.
-pub fn style(st: &Store) -> Option<(String, String)> {
-    if let Some(t) = st.read("style.md") {
-        return Some((".saipen0/style.md".into(), t));
+/// The behavior profile from `style.md`: the user's file (`~/.saipen0`)
+/// first, the project's (`.saipen0/`) over it key by key; a body (free voice
+/// text) in the project file replaces the user's. Absent both, no profile.
+pub struct Profile {
+    pub sources: Vec<String>,
+    keys: Vec<(String, String)>,
+    pub voice: String,
+    pub warnings: Vec<String>,
+}
+
+const PRINCIPLES: [(&str, &str); 4] = [
+    ("rust-first", "Rust first: prefer Rust for new standalone software where it fits; keep existing behavior, and port a legacy part only with verified parity: record what the original does and check the port against it (rust-anything does this, when installed)."),
+    ("quality-over-time", "Quality over time: take the slower way when it is the correct one."),
+    ("evidence-first", "Evidence first: claim a result only after a real check ran on the current tree; report failures as they are."),
+    ("yagni-kiss", "YAGNI and KISS: build what is needed now, the simple way."),
+];
+
+impl Profile {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.keys.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
-    let p = user_home()?.join("style.md");
-    store::read_text(&p).map(|t| (p.display().to_string(), t))
+    pub fn principles(&self) -> Vec<String> {
+        self.get("principles").map(split_list).unwrap_or_default()
+    }
+}
+
+fn split_list(v: &str) -> Vec<String> {
+    v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+/// A key this layer may set, or why not (the value is then ignored).
+fn check_key(key: &str, value: &str) -> Result<(), String> {
+    let allowed: &[&str] = match key {
+        "implementation" => &["default", "minimal"],
+        "communication" => &["normal", "light", "full", "ultra"],
+        "personality" => &["none", "ded"],
+        "principles" => {
+            let bad: Vec<String> = split_list(value)
+                .into_iter()
+                .filter(|p| !PRINCIPLES.iter().any(|(k, _)| k == p))
+                .map(|p| format!("`{}`", p))
+                .collect();
+            return if bad.is_empty() {
+                Ok(())
+            } else {
+                let known: Vec<&str> = PRINCIPLES.iter().map(|(k, _)| *k).collect();
+                Err(format!("principles: unknown {} (known: {})", bad.join(", "), known.join(", ")))
+            };
+        }
+        "max_lines" => {
+            return value.parse::<u32>().ok().filter(|n| *n > 0).map(|_| ()).ok_or_else(|| format!("max_lines: `{}` is not a positive number", value));
+        }
+        "name" | "reply_language" => return Ok(()),
+        _ => return Err(format!("unknown key `{}` (known: implementation, communication, personality, principles, reply_language, max_lines)", key)),
+    };
+    if allowed.contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("{}: unknown value `{}` (one of {})", key, value, allowed.join(", ")))
+    }
+}
+
+pub fn profile(st: &Store) -> Option<Profile> {
+    let mut layers = Vec::new();
+    if let Some(p) = user_home().map(|h| h.join("style.md")) {
+        if let Some(t) = store::read_text(&p) {
+            layers.push((p.display().to_string(), t));
+        }
+    }
+    if let Some(t) = st.read("style.md") {
+        layers.push((".saipen0/style.md".to_string(), t));
+    }
+    if layers.is_empty() {
+        return None;
+    }
+    let mut pr = Profile { sources: Vec::new(), keys: Vec::new(), voice: String::new(), warnings: Vec::new() };
+    for (src, text) in layers {
+        // Notepad writes CRLF; the frontmatter must still be read.
+        let d = store::Doc::parse(&text.replace("\r\n", "\n"));
+        for (k, v) in &d.meta {
+            match check_key(k, v) {
+                Ok(()) if k == "principles" => {
+                    // The project's list replaces the user's, valid entries only.
+                    pr.keys.push((k.clone(), split_list(v).join(", ")));
+                }
+                Ok(()) => pr.keys.push((k.clone(), v.clone())),
+                Err(w) => {
+                    if k == "principles" {
+                        let ok: Vec<String> = split_list(v).into_iter().filter(|p| PRINCIPLES.iter().any(|(n, _)| n == p)).collect();
+                        pr.keys.push((k.clone(), ok.join(", ")));
+                    }
+                    pr.warnings.push(format!("{}: {}", src, w));
+                }
+            }
+        }
+        if !d.body.trim().is_empty() {
+            pr.voice = d.body.trim().to_string();
+        }
+        pr.sources.push(src);
+    }
+    Some(pr)
+}
+
+fn communication(level: &str) -> Option<String> {
+    let full = "lead with the result; fragments are fine; no filler, no restating the request, no narration of routine tool steps, \
+no repeating an unchanged blocker, no recap after every turn. A routine report: task and status, what changed, verification result, what really remains or blocks.";
+    let how = match level {
+        "light" => "lead with the result; no filler, pleasantries, hedging or restating the request; full sentences.".to_string(),
+        "full" => full.to_string(),
+        "ultra" => format!("{} Shortest wording that keeps every fact: drop articles and connectives where the meaning survives, one line per point.", full),
+        _ => return None,
+    };
+    Some(format!(
+        "- Communication ({}): {} Expand when complexity, safety, uncertainty or the user asks for it; \
+\"normal mode\" or \"stop caveman\" from the user switches it off for the rest of the session. \
+Never shorten code, commands, paths, numbers, error text, evidence, acceptance criteria or handoffs, never drop a negation; \
+security warnings, destructive-action confirmations and questions to the user are full plain sentences.\n",
+        level, how
+    ))
+}
+
+fn behavior(pr: &Profile) -> String {
+    let mut o = String::new();
+    if pr.get("implementation") == Some("minimal") {
+        o.push_str(
+            "- Implementation (minimal): read the code a change touches before writing; reuse what the project already has \
+(its helpers, components, tools, installed dependencies, the standard library); make the smallest change that solves the whole task, \
+including the callers, tests and configuration it affects. No speculative abstraction, option, wrapper, dependency, duplicate or framework \
+nobody asked for. Never cut validation, error handling, security, accessibility, compatibility or needed tests to save lines; \
+new non-trivial logic gets a test. Say what you deliberately left out.\n",
+        );
+    }
+    if let Some(c) = pr.get("communication").and_then(communication) {
+        o.push_str(&c);
+    }
+    if pr.get("personality") == Some("ded") {
+        let ded = store::Doc::parse(&include_str!("../styles/ded.md").replace("\r\n", "\n")).body;
+        o.push_str(&format!("- Personality (ded): {}\n", ded.trim()));
+    }
+    let chosen = pr.principles();
+    for (k, text) in PRINCIPLES {
+        if chosen.iter().any(|c| c == k) {
+            o.push_str(&format!("- {}\n", text));
+        }
+    }
+    if !pr.voice.is_empty() {
+        o.push_str(&format!("- Voice (chat prose only):\n{}\n", pr.voice));
+    }
+    if let Some(l) = pr.get("reply_language").filter(|l| !l.is_empty() && *l != "auto") {
+        o.push_str(&format!("- Reply language: {}, whatever language the user writes in, unless the user asks otherwise.\n", l));
+    }
+    if let Some(n) = pr.get("max_lines").and_then(|n| n.parse::<u32>().ok()) {
+        o.push_str(&format!("- Chat prose: at most {} lines unless the user asks for depth.\n", n));
+    }
+    for w in &pr.warnings {
+        o.push_str(&format!("- Ignored, fix the file: {}\n", w));
+    }
+    o
 }
 
 pub fn render(st: &Store) -> String {
@@ -92,18 +243,18 @@ pub fn render(st: &Store) -> String {
     o.push_str(INSTRUCTION);
     o.push_str("\n\n");
 
-    if let Some((_, text)) = style(st) {
-        let d = store::Doc::parse(&text);
-        o.push_str("## Voice (chat prose only)\n");
-        o.push_str(d.body.trim());
-        o.push('\n');
-        if let Some(l) = d.get("reply_language").filter(|l| !l.is_empty() && *l != "auto") {
-            o.push_str(&format!("Reply language: {}, whatever language the user writes in, unless the user asks otherwise.\n", l));
+    if let Some(pr) = profile(st) {
+        let lines = behavior(&pr);
+        if !lines.is_empty() {
+            let from: Vec<&str> = pr.sources.iter().map(|s| if s == ".saipen0/style.md" { "project" } else { "user" }).collect();
+            o.push_str(&format!("## Behavior (style.md: {})\n", from.join(" + ")));
+            o.push_str(&lines);
+            o.push_str(
+                "Voice and personality shape chat only: code, comments, commit messages, docs and anything written for others stay plain and professional. \
+The profile never changes the goal, memory, evidence, commands, file contents or explicit user instructions. \
+Where a native skill for the same part (a caveman or ponytail skill) is active in this session, that skill governs that part: do not apply both.\n\n",
+            );
         }
-        if let Some(n) = d.get("max_lines").and_then(|n| n.parse::<u32>().ok()) {
-            o.push_str(&format!("Chat prose: at most {} lines unless the user asks for depth.\n", n));
-        }
-        o.push_str("The voice never changes code, commands, file contents, JSON, evidence or explicit user instructions.\n\n");
     }
 
     // One read of the goal for the whole brief: the checkpoint and the

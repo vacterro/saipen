@@ -795,8 +795,23 @@ fn snapshot_json(st: &Store) -> String {
         })
         .collect();
     let order: Vec<String> = task::order(&all).iter().map(|t| t.id()).collect();
+    let style = match brief::profile(st) {
+        None => "null".to_string(),
+        Some(pr) => format!(
+            "{{\"sources\":[{}],\"implementation\":{},\"communication\":{},\"personality\":{},\"principles\":[{}],\"reply_language\":{},\"max_lines\":{},\"voice\":{},\"warnings\":[{}]}}",
+            jlist(&pr.sources),
+            json::esc(pr.get("implementation").unwrap_or("default")),
+            json::esc(pr.get("communication").unwrap_or("normal")),
+            json::esc(pr.get("personality").unwrap_or("none")),
+            jlist(&pr.principles()),
+            opt(pr.get("reply_language").filter(|l| !l.is_empty() && *l != "auto")),
+            pr.get("max_lines").and_then(|n| n.parse::<u32>().ok()).map(|n| n.to_string()).unwrap_or_else(|| "null".into()),
+            !pr.voice.is_empty(),
+            jlist(&pr.warnings)
+        ),
+    };
     format!(
-        "{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":true,\"root\":{},\"goal\":{},\"checkpoint\":{},\"memory\":[{}],\"tree\":{},\"checks_configured\":[{}],\"checks_recent\":[{}],\"evidence\":{{\"proof\":[{}],\"problems\":[{}]}},\"inbox\":{{\"pending\":[{}],\"taken\":[{}]}},\"tasks\":[{}],\"task_order\":[{}]}}",
+        "{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":true,\"root\":{},\"goal\":{},\"checkpoint\":{},\"memory\":[{}],\"tree\":{},\"checks_configured\":[{}],\"checks_recent\":[{}],\"evidence\":{{\"proof\":[{}],\"problems\":[{}]}},\"inbox\":{{\"pending\":[{}],\"taken\":[{}]}},\"tasks\":[{}],\"task_order\":[{}],\"style\":{}}}",
         json::esc(env!("CARGO_PKG_VERSION")),
         json::esc(&st.root.display().to_string()),
         goal,
@@ -810,6 +825,7 @@ fn snapshot_json(st: &Store) -> String {
         jlist(&ib.pending),
         jlist(&ib.taken),
         tasks.join(","),
-        jlist(&order)
+        jlist(&order),
+        style
     )
 }

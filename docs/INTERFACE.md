@@ -73,9 +73,17 @@ path you call; never by comparing version numbers across generations.
      "blocked": null, "evidence": null, "session": null, "created": "...", "updated": "...",
      "closed": null, "body": "the task's own words"}
   ],
-  "task_order": ["T2", "T4", "T3"]
+  "task_order": ["T2", "T4", "T3"],
+  "style": {"sources": ["C:\\Users\\me\\.saipen0\\style.md", ".saipen0/style.md"],
+    "implementation": "default | minimal", "communication": "normal | light | full | ultra",
+    "personality": "none | ded", "principles": ["rust-first"], "reply_language": null,
+    "max_lines": null, "voice": false, "warnings": []}
 }
 ```
+
+`style` is the merged behavior profile (`null` without any `style.md`): the
+user's file first, the project's over it key by key; `voice` says whether free
+voice text is present, `warnings` lists keys or values that were ignored.
 
 `tasks` holds every registered task, done ones included; `task_order` lists
 the unfinished ones in working order: active (interrupted) first, then todo
@@ -155,7 +163,7 @@ prefer `saipen json`; the file layout may change between schemas.
 | `checks` | one verification command per line |
 | `checks.log` | TSV: ts, fingerprint (`moved`/`unknown` when the run is not evidence), exit, ms, command |
 | `history.md` | closed and replaced goals with their evidence |
-| `style.md` | optional project voice (else `~/.saipen0/style.md`) |
+| `style.md` | optional behavior profile; frontmatter keys `implementation`, `communication`, `personality`, `principles`, `reply_language`, `max_lines`, the body is free voice text. Overrides `~/.saipen0/style.md` key by key |
 
 Machine-local, git-ignored: `.lock`, `.stop-guard`, `checks.log`, `last-check.log`, `import/`, and only when no user home is known `said.jsonl`, `said.jsonl.lock`.
 

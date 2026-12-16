@@ -1902,3 +1902,51 @@ fn the_stop_guard_is_never_broken_and_never_spins() {
         assert_eq!(p.hook_as("Stop", "s", ""), "", "round {i}");
     }
 }
+
+/// The behavior profile: independent keys in style.md, the user's file first
+/// and the project's over it key by key; nothing at all without a file.
+#[test]
+fn behavior_profile_keys_are_independent_and_merge_per_key() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    let b = p.ok(&["brief"]);
+    assert!(!b.contains("## Behavior"), "no style file, no profile: {}", b);
+    assert!(p.ok(&["json"]).contains("\"style\":null"));
+
+    // The operator's user file, written by a Windows editor (CRLF).
+    p.write(
+        "no-user-home/style.md",
+        "---\r\nimplementation: minimal\r\ncommunication: full\r\npersonality: ded\r\nprinciples: rust-first, evidence-first, yagni-kiss\r\n---\r\n",
+    );
+    let b = p.ok(&["brief"]);
+    for want in ["## Behavior", "Implementation (minimal)", "Communication (full)", "Personality (ded)", "Rust first", "Evidence first", "YAGNI"] {
+        assert!(b.contains(want), "missing {want:?}: {b}");
+    }
+    assert!(!b.contains("Quality over time"), "principles are independent: {}", b);
+    // The profile reaches every new context: startup, /clear, compaction.
+    assert!(p.hook("SessionStart").contains("Communication (full)"));
+
+    // The project overrides single keys; the rest stays the user's.
+    p.write(".saipen0/style.md", "---\ncommunication: light\npersonality: none\n---\n");
+    let b = p.ok(&["brief"]);
+    assert!(b.contains("Communication (light)") && !b.contains("Communication (full)"), "{}", b);
+    assert!(!b.contains("Personality (ded)") && b.contains("Implementation (minimal)"), "{}", b);
+    let j = p.ok(&["json"]);
+    for want in ["\"communication\":\"light\"", "\"implementation\":\"minimal\"", "\"personality\":\"none\"", "\"principles\":[\"rust-first\",\"evidence-first\",\"yagni-kiss\"]"] {
+        assert!(j.contains(want), "missing {want}: {j}");
+    }
+
+    // normal adds nothing; ultra exists; a typo is reported, never guessed.
+    p.write(".saipen0/style.md", "---\ncommunication: normal\n---\n");
+    assert!(!p.ok(&["brief"]).contains("Communication ("));
+    p.write(".saipen0/style.md", "---\ncommunication: ultra\n---\n");
+    assert!(p.ok(&["brief"]).contains("Communication (ultra)"));
+    p.write(".saipen0/style.md", "---\ncommunication: fulll\nprinciples: rust-first, speed\n---\n");
+    let b = p.ok(&["brief"]);
+    assert!(b.contains("Communication (full)"), "an invalid project value leaves the user's: {}", b);
+    assert!(b.contains("`fulll`") && b.contains("`speed`"), "{}", b);
+    assert!(p.ok(&["json"]).contains("fulll"), "warnings are in the snapshot too");
+    p.write(".saipen0/style.md", "---\ncomunication: ultra\n---\n");
+    let b = p.ok(&["brief"]);
+    assert!(b.contains("unknown key `comunication`") && b.contains("Communication (full)"), "a misspelt key is reported: {}", b);
+}
