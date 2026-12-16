@@ -11,7 +11,7 @@ Inventory taken 2026-12-15 by reading each repository (tracked files only,
 | project state | `.saipen/` (no `format` file) | `.saipen0/` (transitional); after `saipen migrate`, `.saipen/` with `format` = `saipen-rebirth 1` |
 | user files | `~/.claude/skills/saipen` and 5 other skill homes | `~/.saipen0/style.md` |
 | Claude hooks | global, `~/.claude/settings.json` | per project, `.claude/settings.local.json`, silent without a store |
-| source | local: branch `archive/saipen-8.1.3`, tag `archive/saipen-8.1.3-final`, full history in `_SAIPEN_ARCHIVE_8x/` (private); remote: `archive/pre-rebirth-main-2026-12-15` | GitHub `main` (from branch `rebirth/0.0.1`) |
+| source | local: branch `archive/saipen-8.1.3`, tag `archive/saipen-8.1.3-final`, full history in the museum `V:\___VAC\__K\__CODE\ARCHIVE\SAIPEN-8x\git\` (private; `_SAIPEN_ARCHIVE_8x/` until 2026-12-17); remote: `archive/pre-rebirth-main-2026-12-15` | GitHub `main` (from branch `rebirth/0.0.1`) |
 
 No path, directory or hook name is shared, so both run on one machine. The
 version reset is safe because nothing compares versions across generations:
@@ -40,7 +40,7 @@ directory at or below one holding `.saipen0/`, so an opted-in project gets the
 
 | step | state | where |
 |---|---|---|
-| full 8.x history, all local work | DONE, verified (bundle verify, mirror fsck) | `V:\___VAC\__K\__CODE\_AI_STUFF_AGENTIC\_SAIPEN_ARCHIVE_8x\` (private: holds a since-rotated API key, env dumps and personal data in history) |
+| full 8.x history, all local work | DONE, verified (bundle verify, mirror fsck) | `V:\___VAC\__K\__CODE\ARCHIVE\SAIPEN-8x\git\` (until 2026-12-17 `_SAIPEN_ARCHIVE_8x\`; private: holds a since-rotated API key, env dumps and personal data in history) |
 | ZAICODE installer pin | DONE, pushed | GitLab `master` 506daa88..004a5eb0 (fast-forward: pin 16020992 + `install/ZAICODE-Setup.exe` rebuilt with the pinned scripts embedded, guard-only like the committed one). `Test-ZaicodeUpdate.ps1` and `Test-ZaicodeUpdateRegression.ps1` PASS on it. Every install updates its workspace from `master`, so the pin reaches existing installs on their next update. Local ZAICODE `master` holds 7 unpushed commits of another session (from 5e64b676 back) and now has to be rebased onto `origin/master`. A new offline customer release was not built: it still embeds SAIPEN by `release/runtime-lock.json` (5ad7c931e, the same 8.x commit) |
 | SAIPENVIEW CI pin | DONE, pushed by the owner | GitHub `main` f0f3903. CI run 49605404417: "Fetch canonical SAIPEN validator" (the pinned clone) passes; pytest has 6 failures, all already failing on `main` before the pin (11 there): SAIPENVIEW's own 8.x memory conformance, protocol sync against the engine, one path test. None comes from the pin |
 | AUDAPACK pack without 8.x CLI | DONE on a branch, not merged | branch `rebirth/pack-without-8x` f174eeb (a fast-forward of `main`). The working tree still refuses (`No archive was produced`), and a live session was editing `packing.py` and `saipen_evidence.py` at 19:28; the patch does not apply cleanly to its uncommitted lines. That session (or the next one after it commits) merges f174eeb by hand |
@@ -254,7 +254,7 @@ passed. Results:
   - 55 nested copies and fixtures inside other projects: 8.x test homes,
     vendored trees and the like. They stay as read-only history.
 
-## Main cutover (prepared 2026-12-16; remote steps run 2026-12-16)
+## Main cutover (prepared 2026-12-16; remote steps run 2026-12-16; local step 4 run 2026-12-17)
 
 Run 2026-12-16 21:40Z with the operator's approval (SAIHANDOFF XXXVI), after
 the final verification: `cargo test` 14 + 69 PASS, `saipen check` PASS, a
@@ -276,7 +276,7 @@ Remote refs checked before the push, 2026-12-16 (`git ls-remote`):
 | origin (GitLab) | main | 60783ac4 | 8.x; ancestor of local main, not of rebirth |
 
 Archive recoverability, verified the same day: the private bundle
-`_SAIPEN_ARCHIVE_8x/saipen-8.x-full-history.bundle` (sha256 c5ef7bd5…, as its
+`_SAIPEN_ARCHIVE_8x/saipen-8.x-full-history.bundle` (since 2026-12-17 in the museum `git/`; sha256 c5ef7bd5…, as its
 README says) passes `git bundle verify` as complete history with 428 refs,
 including main and `legacy/8.x` = f21905a00 and `archive/saipen-8.1.3` =
 5485271b3. The checkout's uncommitted 8.x work outside `.saipen/` (87 files)
@@ -301,3 +301,68 @@ Steps, each only with the operator's approval:
 5. GitLab `origin` keeps its 8.x main: rebirth does not descend from it, so
    only a force push could replace it. Leave it, or retire the remote, as the
    operator decides.
+
+## Final retirement (2026-12-17, SAIHANDOFF XXXVII and the operator's requests)
+
+The operator asked for the old SAIPEN to go fully, kept in a museum that
+weighs almost nothing, and for the new one to take the old paths
+(`_SAIPEN_0` into `_SAIPEN`, `~/.saipen0` into `~/.saipen`). ZAICODE was
+stopped for the switch (22:17Z) and restarted after it (22:33Z).
+
+- **T22, the last 9 active projects**, migrated 22:24-22:33Z once each 8.x
+  store had been quiet for 15 minutes: `_ZAICODE` (keep 47.9 MB), `__SAIMAIL__`
+  (6.0), `__SAITULS` (18.5), `_BZDECOMP` (14.7), `_BZ_REA` (8.1),
+  `_OCTANE_STUDY` (0.3), `_RESONIC_STUDY` (0.7), `_FastPrompter` (5.2),
+  `_SAI_WEBSITE` (3.1). Each: format `saipen-rebirth 1`, no `.saipen0/`,
+  RETENTION complete, a rerun says nothing to do, hooks wired (`_BZDECOMP`'s
+  merged by hand into its existing settings). `_FastPrompter` first refused:
+  a stray git fsmonitor daemon watched a worktree inside an old 8.x recovery
+  copy; stopping it cleared the lock. Each project got an inbox note (8.x is
+  over; never write STATE/BOARD/LOG or anything 8.x in `.saipen/`; rerun the
+  job the stop killed). Logs: `audit/evidence/20261216/t22/`. Still on 8.x by
+  their owners' step: `_SAIPENVIEW`, `_BZ_MAP_MAG` (handoffs 20261216-220932).
+- **T7, machine leftovers**: `C:\ProgramData\SAI\SAIPEN` (incl. leases), the
+  8.x home `~/.saipen`, the guard stand-in and the 8.x files in
+  `%LOCALAPPDATA%\saipen` were moved into the rollback store; its generated
+  `scheduled-source` copy (1.62 GB) was deleted; the authority service was
+  stopped; the disabled task `\saipen-inject` was deleted (XML kept). Then
+  the whole rollback store went into the museum. Left in
+  `%LOCALAPPDATA%\saipen`: `deps/` and `rollback/` (rust-anything) and
+  `saimail/` (SAIMAIL), which are not 8.x.
+- **Museum** `V:\___VAC\__K\__CODE\ARCHIVE\SAIPEN-8x` (README there; private):
+  the git bundles, `machine-retirement-20261216.7z` (369 MB -> 27 MB),
+  `checkout-8x-_SAIPEN-leftovers.7z` (641 MB -> 30 MB),
+  `user-profile-leftovers-20261217.7z` (1004 skill backups and other 8.x
+  leftovers in the profile, 146 MB -> 4.7 MB), the instruction files before
+  their last edit. Every archive passed `7z t` with its file count checked
+  before the originals were deleted.
+- **T21, `_SAIPEN_0` into `_SAIPEN`**: the checkout's last uncommitted 8.x
+  source state became `archive/8x-uncommitted-2026-12-17` (2ecaf6276, three
+  files newer than e4521213c) and a bundle in the museum; `saipen migrate`
+  cut its 8.x store (1784.9 MB) to 98.9 MB, which went to the museum with the
+  ignored 8.x leftovers; its 190 import candidates are in
+  `_SAIPEN\.saipen\import\legacy\`. Then `git checkout -f -B main
+  rebirth/0.0.1` in `_SAIPEN` (cutover step 4; the old main stays as
+  `legacy/8.x` f21905a00), upstream `github-backup/main`, and the untracked
+  REBIRTH state (goal, checkpoint, inbox, evidence, bench logs) moved over.
+  The `_SAIPEN_0` worktree was removed; `_SAIPEN_0_release` is
+  `_SAIPEN_release`; AUDAPACK's `saipen_0` entry packs `_SAIPEN` as `SAIPEN`
+  (the disabled 8.x entry is gone).
+- **Home `~/.saipen0` into `~/.saipen`** (3df922ede): the binary's default
+  home is `SAIPEN0_HOME`, else `~/.saipen0` where an older install still has
+  it, else `~/.saipen`. Installed `~/.saipen/bin/saipen.exe` (sha256
+  6a760090…; 7b8e66f9 and older in `~/.saipen/prev/`), journal and style
+  moved, user env `SAIPEN0_HOME` and the PATH entry point there, all 58
+  project hook files rewritten, the 7 agent instruction files name the new
+  home. Handoffs for the parts other projects own: ZAICODE (installer,
+  doctor, executable selection, full 0.x alignment), SAITULS (SaiAccounts),
+  SAI_WEBSITE (docs), AUDAPACK (memory).
+- **Audit packs (XXXVII)**: `--pack-project saipen_0` packs `_SAIPEN` with
+  no `target/` (255 entries, 0.78 MB, with a fresh `target/` on disk) and
+  `--pack-project bz_map_mag` (8.x) passes with the 8.x runtime gone. AUDAPACK
+  refuses a migrated project whose `.saipen/state.md` exists: its operator
+  `always_include` still names the 8.x `.saipen/STATE.md`, and the exact-path
+  probe (`source_inventory.py` step 5a) matches case-insensitively, keeping
+  the pattern's spelling (a false case collision). That fix is AUDAPACK's
+  (P0 handoff 20261216-225541); the pack above ran with the checkpoint set
+  aside for the run.

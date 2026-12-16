@@ -1,5 +1,7 @@
 # CANONICAL STORE - SAIHANDOFF XXXIII - compatibility for every reader
 
+> Paths updated 2026-12-17: SAIPEN's source is `_SAIPEN` (was `_SAIPEN_0`), its home `~/.saipen` (was `~/.saipen0`).
+
 Delivered 2026-12-16 (task T17) to the inboxes (`audit/ingest/`) of ZAICODE
 (with the re-wired 8.x guard as a blocker), AUDAPACK, SAITULS, SAIMAIL,
 SAIPENVIEW and ZAICODER, each with its own code references. The common part:
@@ -30,15 +32,15 @@ A REBIRTH store is told apart from an 8.x one by a marker file:
   into anything shared. In git the old tracked 8.x files show as deleted.
 - Nothing moves yet: `saipen init` keeps creating `.saipen0/`, and no project
   is migrated, until the owners below confirm. Full contract:
-  `V:\___VAC\__K\__CODE\_AI_STUFF_AGENTIC\_SAIPEN_0\docs\INTERFACE.md` ("Discover"),
+  `V:\___VAC\__K\__CODE\_AI_STUFF_AGENTIC\_SAIPEN\docs\INTERFACE.md` ("Discover"),
   rules: `README.reference.md` "Canonical store and `saipen migrate`".
 - To test: build `cargo build --release --locked` in
-  `V:\___VAC\__K\__CODE\_AI_STUFF_AGENTIC\_SAIPEN_0` (f1e017ada) into a scratch
+  `V:\___VAC\__K\__CODE\_AI_STUFF_AGENTIC\_SAIPEN` (f1e017ada) into a scratch
   folder; run it with its absolute path in a copy of a project. Do not
-  replace `~/.saipen0/bin/saipen.exe`: that install is the operator's step.
+  replace `~/.saipen/bin/saipen.exe`: that install is the operator's step.
 
 ## Answer
-Reply into `V:\___VAC\__K\__CODE\_AI_STUFF_AGENTIC\_SAIPEN_0\audit\ingest`
+Reply into `V:\___VAC\__K\__CODE\_AI_STUFF_AGENTIC\_SAIPEN\audit\ingest`
 (`saipen handoff send <that project> -`) with: READY (your reader handles the
 table above, with the commit), or what blocks you. The default switch waits
 for that answer.
