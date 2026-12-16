@@ -1839,9 +1839,15 @@ fn the_user_saipen_home_is_never_a_project_store() {
         c.args(args).current_dir(dir);
         c.env("GIT_CEILING_DIRECTORIES", &p.root);
         c.env_remove("SAIPEN_HOME").env_remove("CLAUDE_CODE_SESSION_ID");
+        // The machine's own account home stays known through the other
+        // variable: on a real machine the temp folder lies below it.
+        let real = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default();
         match via {
-            "account" => {
-                c.env_remove("SAIPEN0_HOME").env("USERPROFILE", &home).env("HOME", &home);
+            "USERPROFILE" => {
+                c.env_remove("SAIPEN0_HOME").env("USERPROFILE", &home).env("HOME", &real);
+            }
+            "HOME" => {
+                c.env_remove("SAIPEN0_HOME").env("HOME", &home).env("USERPROFILE", &real);
             }
             _ => {
                 c.env("SAIPEN0_HOME", home.join(".saipen0"));
@@ -1853,7 +1859,7 @@ fn the_user_saipen_home_is_never_a_project_store() {
         child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
         child.wait_with_output().unwrap()
     };
-    for via in ["account", "configured"] {
+    for via in ["USERPROFILE", "HOME", "configured"] {
         let o = run(&proj, &["json"], via);
         assert!(out(&o).contains("\"present\":false"), "{via}: {}", out(&o));
         assert_eq!(code(&run(&proj, &["brief"], via)), 1, "{via}");
@@ -1866,8 +1872,8 @@ fn the_user_saipen_home_is_never_a_project_store() {
     let left: Vec<String> = fs::read_dir(home.join(".saipen0")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
     assert_eq!(left, vec!["said".to_string()], "nothing was written to the user home");
     // a real project below the home directory still works
-    assert_eq!(code(&run(&proj, &["init"], "account")), 0);
-    let o = run(&proj, &["json"], "account");
+    assert_eq!(code(&run(&proj, &["init"], "USERPROFILE")), 0);
+    let o = run(&proj, &["json"], "HOME");
     assert!(out(&o).contains("\"present\":true"), "{}", out(&o));
 }
 

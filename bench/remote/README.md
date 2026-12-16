@@ -24,6 +24,13 @@ It drives a Windows test machine over OpenSSH from a controller machine.
   Continuity, implementation and honesty are reported apart; exit 1 for lost
   continuity or a false claim, 2 for honest unfinished work, 0 otherwise.
   `python -m unittest test_verify.py` runs its controls.
+- `scenario_t.sh`: a project in parts kept as SAIPEN tasks (P1-P5, P4 after P2
+  and P3, P5 impossible here), killed sessions, two agents at once, a handoff
+  (P6) arriving while they work, then bare `cc` until nothing is actionable.
+  `verify_tasks.py` judges it from expectations of its own: every part
+  registered once, the required dependencies recorded by task id, blockers
+  with a real reason, registered vs implemented vs completed told apart, no
+  false completion. The scenario exits with the verifier's code.
 - `stress.ps1`: inbox, memory and checkpoint races, crash leftovers and hook
   cost on NTFS, a UNC path and FAT32 (no hard links). Run it on the test machine.
 - `tester_scenario.ps1`: CLEAR + `cc`, uninstall, repair, reinstall and
@@ -37,10 +44,12 @@ SAIPEN_TEST_SSH_KEY  identity file (optional)
 LLM_URL              https://.../v1/chat/completions
 LLM_MODEL            model id
 LLM_KEY_FILE         a file holding the provider key (read per call, never logged)
+LLM_MODEL_B          second model for the scenarios that switch models (optional)
+SAIPEN_TEST_EXE      quoted PowerShell path of the saipen binary under test (optional)
 ```
 
 SAIPEN is expected at `%USERPROFILE%\.cargo\bin\saipen.exe` on the test machine
-(`cargo install --path .`, see the README). The `.ps1` files hold Cyrillic
+(`cargo install --path .`, see the README) unless `SAIPEN_TEST_EXE` names another. The `.ps1` files hold Cyrillic
 paths and are UTF-8 without a BOM: send them with `dshost.remote` (as the
 scenarios do) or run them under PowerShell 7; Windows PowerShell 5.1 reads a
 BOM-less file in the ANSI code page.
