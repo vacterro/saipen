@@ -249,6 +249,12 @@ every skipped file with the reason. Both generations can live in one project:
 the generation you want by its executable path; the brief names the exact
 binary when the `saipen` on PATH is the old one.
 
+A project's store is the nearest `.saipen0/` at or above the working folder,
+except the user's SAIPEN home (`SAIPEN0_HOME`, or `.saipen0` in the account's
+home folder): it holds the user's journal, style and installed binaries, so it
+never binds the projects below it, and `saipen init` refuses to make a store
+there (exit `3`).
+
 ## Turning it off
 
 Rename `.saipen0/` to `.saipen0-off/`. SAIPEN 0.x and its hooks go silent

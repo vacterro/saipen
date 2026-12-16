@@ -646,6 +646,13 @@ const CHECKS_TEMPLATE: &str = "# One verification command per line, run from the
 fn init(cli: &Cli) -> Result<i32, Fail> {
     let root = cwd();
     let st = Store::at(&root);
+    if store::is_user_home(&st.dir) {
+        println!(
+            "REFUSED: {} is the user's SAIPEN home (journal, style, installed binaries), not a project store. Run `saipen init` in a project folder.",
+            st.dir.display()
+        );
+        return Ok(3);
+    }
     let fresh = !st.dir.is_dir();
     if fresh {
         st.write(".gitignore", GITIGNORE)?;

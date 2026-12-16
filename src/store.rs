@@ -13,6 +13,27 @@ pub const DIR: &str = ".saipen0";
 
 pub const LOCK: &str = ".lock";
 
+/// Whether `dir` is a user's SAIPEN home rather than a project store: the
+/// one `SAIPEN0_HOME` names, or `.saipen0` in this account's home directory,
+/// where the user-level journal, style and installed binaries live.
+pub fn is_user_home(dir: &Path) -> bool {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    if let Some(h) = std::env::var_os("SAIPEN0_HOME") {
+        homes.push(PathBuf::from(h));
+    }
+    for k in ["USERPROFILE", "HOME"] {
+        if let Some(h) = std::env::var_os(k).filter(|h| !h.is_empty()) {
+            homes.push(PathBuf::from(h).join(DIR));
+        }
+    }
+    let real = |p: &Path| fs::canonicalize(p).ok();
+    let d = real(dir);
+    homes.iter().any(|h| match (&d, real(h)) {
+        (Some(a), Some(b)) => *a == b,
+        _ => h.as_path() == dir,
+    })
+}
+
 /// Held store lock; released on drop.
 pub struct Lock(#[allow(dead_code)] fs::File);
 
@@ -26,11 +47,15 @@ impl Store {
         Store { root: root.to_path_buf(), dir: root.join(DIR) }
     }
 
-    /// Walk up from `start` to the nearest directory holding a store.
+    /// Walk up from `start` to the nearest directory holding a store. The
+    /// user's SAIPEN home is never one, though it carries the same name: it
+    /// would bind every project below the home directory to the user's
+    /// journal and binaries, and fingerprint the whole home for evidence.
     pub fn find(start: &Path) -> Option<Store> {
         let mut cur = Some(start);
         while let Some(p) = cur {
-            if p.join(DIR).is_dir() {
+            let dir = p.join(DIR);
+            if dir.is_dir() && !is_user_home(&dir) {
                 return Some(Store::at(p));
             }
             cur = p.parent();

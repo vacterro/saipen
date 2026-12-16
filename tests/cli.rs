@@ -1822,3 +1822,51 @@ fn cc_carries_actionable_tasks_to_the_end() {
     say(&p, "", "cc");
     assert!(p.hook_as("Stop", "", "").contains("- T5 [todo] Changelog"));
 }
+
+#[test]
+fn the_user_saipen_home_is_never_a_project_store() {
+    // On a real machine the temp folder, and most projects, sit below the
+    // account's home, whose `.saipen0/` holds the user's journal, style and
+    // installed binaries. It must never bind those projects.
+    let p = Proj::new(false);
+    let home = p.root.join("home");
+    let proj = home.join("work").join("plain project");
+    fs::create_dir_all(home.join(".saipen0").join("said")).unwrap();
+    fs::write(home.join(".saipen0").join("said").join("x.jsonl"), "{}\n").unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    let run = |dir: &Path, args: &[&str], via: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_saipen"));
+        c.args(args).current_dir(dir);
+        c.env("GIT_CEILING_DIRECTORIES", &p.root);
+        c.env_remove("SAIPEN_HOME").env_remove("CLAUDE_CODE_SESSION_ID");
+        match via {
+            "account" => {
+                c.env_remove("SAIPEN0_HOME").env("USERPROFILE", &home).env("HOME", &home);
+            }
+            _ => {
+                c.env("SAIPEN0_HOME", home.join(".saipen0"));
+            }
+        }
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        let payload = format!("{{\"session_id\":\"s\",\"hook_event_name\":\"SessionStart\",\"cwd\":{:?}}}", dir.display().to_string());
+        child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for via in ["account", "configured"] {
+        let o = run(&proj, &["json"], via);
+        assert!(out(&o).contains("\"present\":false"), "{via}: {}", out(&o));
+        assert_eq!(code(&run(&proj, &["brief"], via)), 1, "{via}");
+        let o = run(&proj, &["hook", "claude"], via);
+        assert!(o.status.success() && out(&o).is_empty(), "{via}: hooks stay silent outside a project: {}", out(&o));
+        let o = run(&home, &["init"], via);
+        assert_eq!(code(&o), 3, "{via}: {}", out(&o));
+        assert!(out(&o).contains("the user's SAIPEN home"), "{via}: {}", out(&o));
+    }
+    let left: Vec<String> = fs::read_dir(home.join(".saipen0")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    assert_eq!(left, vec!["said".to_string()], "nothing was written to the user home");
+    // a real project below the home directory still works
+    assert_eq!(code(&run(&proj, &["init"], "account")), 0);
+    let o = run(&proj, &["json"], "account");
+    assert!(out(&o).contains("\"present\":true"), "{}", out(&o));
+}

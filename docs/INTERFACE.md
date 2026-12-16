@@ -12,6 +12,11 @@ saipen version            -> "saipen 0.0.1"          (exit 0)
 saipen json               -> snapshot, see below     (exit 0, also without a store)
 ```
 
+The store is the nearest `.saipen0/` at or above the working folder, never the
+user's SAIPEN home (`$SAIPEN0_HOME`, default `~/.saipen0`, where an installer
+may put the binary): a project below the home folder with no store of its own
+reports `"present":false`.
+
 Not on PATH, exit code non-zero, or unparsable output: treat SAIPEN as
 unavailable and say so. Never report a SAIPEN feature as working when it is not.
 
@@ -126,8 +131,8 @@ Task writes carry their session in the environment instead:
 `CLAUDE_CODE_SESSION_ID`, the id the host also sends to the hooks as
 `session_id` (Claude Code sets it for every command its agent runs; a host
 such as ZAICODE sets it for its agent's shell commands too). An active task
-is written only by the session that started it: any other writer, one with
-no session included, is refused with exit `3` and must take the task over
+is written only by the session that started it: any other writer, including
+one with no session, is refused with exit `3` and must take the task over
 (`task start <id> --take-over`) first. Without an id, writers cannot be
 told apart (see the [reference](../README.reference.md#tasks)). A task
 dependency that is not a task id, a `done` whose task is not active or still
