@@ -188,7 +188,13 @@ points at an empty directory). `bench/remote/dshost.py --host local` runs one
 model session with the prompt `cc <task>` through the same hook protocol as
 Claude Code. The model is DeepSeek V4.1 Flash (free tier, through an
 OpenAI-compatible router, temperature 0.2, reasoning effort low). After the
-session, hidden tests the model never saw are added and `cargo test` judges.
+session, hidden tests the model never saw are added and `cargo test` judges:
+a trial passes only when every hidden test and every original visible test
+(run from an untouched copy) ran and passed and nothing else failed. Zero
+tests run is a failure, and tests the model added never stand in for missing
+originals (controls: `bench/profiles/test_run.py`; the 32 trials below were
+re-judged with this rule on 2026-12-16: same result). `run.py` exits 1 when a
+trial fails or is missing.
 Two tasks, small Rust crates:
 
 - `feature`: implement `parse_principles` from a stub (2 visible + 6 hidden tests);
@@ -297,6 +303,7 @@ Rerun (DeepSeek or any OpenAI-compatible endpoint; the key file is read, never l
 LLM_URL=<.../v1/chat/completions> LLM_MODEL=<model> LLM_KEY_FILE=<key file> \
   python bench/profiles/run.py --out <scratch dir> --reps 3 --recovery
 python bench/profiles/summarize.py <scratch dir>/results.jsonl
+cd bench/profiles && python -m unittest test_run.py   # judge controls, real cargo
 ```
 
 Raw rows of this run: `bench/profiles/results-2026-12-16.jsonl`.
