@@ -46,7 +46,10 @@ How to think, plan and work is left to the model.
 | evidence | `.saipen0/checks.log` | your project's own test commands, exit codes, and a fingerprint of the tree they ran on |
 | behavior | `~/.saipen0/style.md`, then `.saipen0/style.md` | optional [behavior profile](#behavior-profile): implementation, communication level, personality, principles, reply language; never touches the goal, memory, code, commands, JSON or evidence |
 
-All of it is plain markdown a human can read and fix by hand. Every
+All of it is plain markdown a human can read and fix by hand. The paths above
+are those of the store `saipen init` creates today; a project moved to the
+canonical store by `saipen migrate` keeps the same files in `.saipen/` (see
+[Canonical store](#canonical-store-and-saipen-migrate)). Every
 read-modify-write takes an OS file lock on `.saipen0/.lock` (released by the
 OS if the process dies), so parallel agents and hooks never lose each other's
 updates.
@@ -108,7 +111,7 @@ What the tree fingerprint sees: in a git work tree, everything git does not
 ignore (tracked changes, untracked files, nested repositories and initialized
 submodules up to four levels deep) plus the contents of tracked files flagged
 `assume-unchanged` or `skip-worktree`, which `git diff` would hide. It does not
-see ignored files, `.saipen0/` itself, the handoff inbox (`audit/ingest/`,
+see ignored files, the store itself (`.saipen/`, `.saipen0/`), the handoff inbox (`audit/ingest/`,
 `audit/archive/`: bookkeeping, not code), uninitialized submodules, or changes
 git is configured to misreport (a faulty fsmonitor, a clean filter that drops
 content). Outside git it reads every file except well-known build and cache
@@ -121,7 +124,7 @@ stdin; the brief shows the first 6000 characters and points at the rest.
 ## Hosts
 
 Claude Code: `saipen init --claude` writes `.claude/settings.local.json` with
-three hooks, all silent in projects without `.saipen0/`:
+three hooks, all silent in projects without a store:
 
 - SessionStart: injects the brief (about 1-2 KB) at startup, resume, clear and
   after compaction.
@@ -352,22 +355,68 @@ every skipped file with the reason. Both generations can live in one project:
 the generation you want by its executable path; the brief names the exact
 binary when the `saipen` on PATH is the old one.
 
-A project's store is the nearest `.saipen0/` at or above the working folder,
-except the user's SAIPEN home (`SAIPEN0_HOME`, or `.saipen0` in the account's
-home folder): it holds the user's journal, style and installed binaries, so it
-never binds the projects below it, and `saipen init` refuses to make a store
-there (exit `3`).
+A project's store is the nearest store at or above the working folder: a
+`.saipen/` whose `format` file reads `saipen-rebirth 1`, or else a
+`.saipen0/`. A `.saipen/` without that marker is 8.x history and is passed
+over; a store that cannot be read (a marker naming another format, a file
+where the folder should be) stops every command with exit `1` instead of
+falling back to another folder. The user's SAIPEN home (`SAIPEN0_HOME`, or
+`.saipen0` in the account's home folder) is never a project store: it holds
+the user's journal, style and installed binaries, so it never binds the
+projects below it, and `saipen init` refuses to make a store there (exit `3`).
+
+### Canonical store and `saipen migrate`
+
+`.saipen0/` is transitional: `saipen migrate` moves a project to the
+canonical `.saipen/`. It prints its plan and changes nothing; `saipen
+migrate --apply` carries it out. Every step is a rename, never a copy, so
+there is one writable store at every moment:
+
+1. an 8.x `.saipen/` is parked inside the store as `legacy-8x/` (a project
+   with only the 8.x folder first gets a new store);
+2. the marker `.saipen0/format` (`saipen-rebirth 1`) is written and
+   `.saipen0/` is renamed to `.saipen/`; goal, checkpoint, tasks, memory,
+   style, checks and history move byte for byte;
+3. `legacy-8x/` is cut to what is worth keeping: STATE, BOARD, LOG and the
+   other top-level 8.x files, `KNOWLEDGE/`, `intake/`, and notes (`.md`,
+   `.txt` up to 256 KB) anywhere else. Backups, caches, locks, logs,
+   receipts, audio and other generated output go. `legacy-8x/RETENTION.md`
+   lists every discarded folder; files git tracked stay in its history.
+   What is kept is meant to fit 100 MB; more is reported as an exception
+   and kept, never deleted;
+4. live 8.x work and knowledge come in as import candidates, as with
+   `saipen import-legacy`; finished 8.x work is not reopened.
+
+`legacy-8x/` is listed in the store's `.gitignore`: private, never published.
+In git the 8.x files then show as deleted (their history keeps them);
+committing that is the owner's step. A run stopped anywhere is finished by
+the next one, and a finished project answers "already canonical". Nothing is
+overwritten: the run refuses (exit `3`, nothing changed, the dry run says so
+too) while
+
+- an 8.x guard is still wired in the project's or the account's Claude,
+  Codex or ZAICODE configuration (it would take `.saipen/` for its own);
+- the Claude hooks run a `saipen` older than the canonical store (it would
+  find no store after the move: install the new binary first);
+- the 8.x `.saipen/` was written in the last 15 minutes (a live 8.x session);
+- a `legacy-8x/` already exists, or a stray `.saipen0/` beside `.saipen/`
+  holds a different version of a file (files the store lacks move in;
+  identical ones go).
+
+`saipen init` keeps creating `.saipen0/` until the hosts that read SAIPEN
+stores have confirmed `.saipen/`; in a migrated project it uses `.saipen/`.
 
 ## Turning it off
 
-Rename `.saipen0/` to `.saipen0-off/`. SAIPEN 0.x and its hooks go silent
-there, the 8.x guard stops standing down, and every goal, checkpoint, memory
+Rename `.saipen0/` to `.saipen0-off/` (a migrated store: `.saipen/` to
+`.saipen-off/`). SAIPEN 0.x and its hooks go silent there, the 8.x guard stops standing down, and every goal, checkpoint, memory
 entry and history line stays on disk; rename it back to return. Remove the
 three `saipen ... hook claude` entries from `.claude/settings.local.json` only
 if you want them gone for good; leave the rest of that file alone.
 
 > [!WARNING]
-> Never delete `.saipen0/` to roll back: it is the project's memory.
+> Never delete `.saipen0/` or a migrated `.saipen/` to roll back: it is the
+> project's memory.
 
 ## Tested configurations and limits
 

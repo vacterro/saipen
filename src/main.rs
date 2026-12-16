@@ -293,7 +293,7 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
         }
         "task" | "tasks" => task_cmd(&cli),
         "json" => {
-            match Store::find(&cwd()) {
+            match Store::locate(&cwd()).map_err(Fail::Error)? {
                 None => println!("{{\"schema\":\"saipen.v1\",\"version\":{},\"present\":false}}", json::esc(env!("CARGO_PKG_VERSION"))),
                 Some(st) => {
                     // Under the store lock every writer's read-modify-write

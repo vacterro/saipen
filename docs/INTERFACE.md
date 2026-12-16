@@ -12,10 +12,30 @@ saipen version            -> "saipen 0.0.1"          (exit 0)
 saipen json               -> snapshot, see below     (exit 0, also without a store)
 ```
 
-The store is the nearest `.saipen0/` at or above the working folder, never the
+The store is the nearest store at or above the working folder, never the
 user's SAIPEN home (`$SAIPEN0_HOME`, default `~/.saipen0`, where an installer
 may put the binary): a project below the home folder with no store of its own
-reports `"present":false`.
+reports `"present":false`. Prefer `saipen json` (its `store` field) to looking
+for folders yourself; if you must, apply the same rule, folder by folder
+upward:
+
+| layout (`json` field) | on disk | the store |
+|---|---|---|
+| `canonical` | `.saipen/` whose `format` file's first line is `saipen-rebirth 1` | `.saipen/` |
+| `parallel` | as canonical, plus a stray `.saipen0/` | `.saipen/` (the brief warns; `saipen migrate --apply` merges) |
+| `transitional` | `.saipen0/`, no `.saipen/` | `.saipen0/` |
+| `both` | `.saipen0/` and an 8.x `.saipen/` (no `format` file) | `.saipen0/` |
+| `legacy` | an 8.x `.saipen/` only | none here: keep looking upward |
+| `plain` | neither | none here: keep looking upward |
+| damaged | `.saipen/` with another `format`, or a file where a store folder should be | none: commands and `json` exit `1` naming it, the hooks say it |
+
+A `.saipen/` without the marker is 8.x and is never a REBIRTH store; a marker
+naming another format belongs to a saipen this one cannot read. `.saipen0/`
+is transitional: `saipen init` creates it until the hosts confirm `.saipen/`,
+and `saipen migrate --apply` moves a project to `.saipen/` (see the
+[reference](../README.reference.md#canonical-store-and-saipen-migrate)). A
+binary that knows the canonical store prints `layout` in `saipen json`; one
+that does not (0.0.1-rc1) shows a migrated project as `"present":false`.
 
 Not on PATH, exit code non-zero, or unparsable output: treat SAIPEN as
 unavailable and say so. Never report a SAIPEN feature as working when it is not.
@@ -33,6 +53,8 @@ path you call; never by comparing version numbers across generations.
   "version": "0.0.1",
   "present": true,
   "root": "C:\\path\\to\\project",
+  "store": "C:\\path\\to\\project\\.saipen",
+  "layout": "canonical | parallel | transitional | both",
   "goal": {
     "id": "g20261215T160000Z-3fa2c1",
     "status": "open | blocked | done",
@@ -149,7 +171,7 @@ refused (exit `3`, or `2` for the option), never silently dropped. `goal
 pause` with no goal open stops the Stop hook from carrying tasks and the
 inbox until the next `cc`.
 
-## Files (`.saipen0/`)
+## Files (the store: `.saipen/`, or `.saipen0/` until migrated)
 
 Plain UTF-8 markdown, LF, readable and editable by hand. Readers should
 prefer `saipen json`; the file layout may change between schemas.
@@ -163,9 +185,11 @@ prefer `saipen json`; the file layout may change between schemas.
 | `checks` | one verification command per line |
 | `checks.log` | TSV: ts, fingerprint (`moved`/`unknown` when the run is not evidence), exit, ms, command |
 | `history.md` | closed and replaced goals with their evidence |
+| `format` | canonical store only: `saipen-rebirth 1`, the store format |
+| `legacy-8x/` | after `saipen migrate`, the parked 8.x store cut to its knowledge, requests and notes; `RETENTION.md` lists what was discarded. Private: git-ignored, never published |
 | `style.md` | optional behavior profile; frontmatter keys `implementation`, `communication`, `personality`, `principles`, `reply_language`, `max_lines`, the body is free voice text. Overrides `~/.saipen0/style.md` key by key |
 
-Machine-local, git-ignored: `.lock`, `.stop-guard`, `checks.log`, `last-check.log`, `import/`, and only when no user home is known `said.jsonl`, `said.jsonl.lock`.
+Machine-local, git-ignored: `.lock`, `.stop-guard`, `checks.log`, `last-check.log`, `import/`, `legacy-8x/`, and only when no user home is known `said.jsonl`, `said.jsonl.lock`.
 
 The operator's journal is not in the project: `~/.saipen0/said/<FNV-1a 64 of
 the canonical project root>.jsonl` (`$SAIPEN0_HOME/said/...`; in the store as
@@ -187,8 +211,9 @@ that edits files directly should do the same or use the CLI. Check evidence is b
 The fingerprint covers what git does not ignore, nested repositories and
 initialized submodules (four levels), and the contents of tracked files
 flagged `assume-unchanged`/`skip-worktree`; it does not cover ignored files,
-`.saipen0/`, the handoff inbox (`audit/ingest/`, `audit/archive/`),
+the store (`.saipen/`, `.saipen0/`), the handoff inbox (`audit/ingest/`, `audit/archive/`),
 uninitialized submodules, or what git is configured to misreport.
 
 Disable a project without losing anything: rename `.saipen0/` to
-`.saipen0-off/` (rename back to re-enable). Never delete it.
+`.saipen0-off/`, or a migrated `.saipen/` to `.saipen-off/` (rename back to
+re-enable). Never delete it.

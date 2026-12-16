@@ -2028,6 +2028,10 @@ fn canonical_store_is_found_only_with_its_marker() {
     let o = p.run(&["goal"]);
     assert_ne!(code(&o), 0);
     assert!(format!("{}{}", out(&o), String::from_utf8_lossy(&o.stderr)).contains("format"), "{}", out(&o));
+    // Integrations and hooks hear it too, never "no store here".
+    assert_ne!(code(&p.run(&["json"])), 0, "json does not pass a damaged store off as absent");
+    assert!(p.hook("SessionStart").contains("saipen-rebirth 9"), "the session is told");
+    assert!(p.hook_prompt("UserPromptSubmit", "cc").contains("not loaded"));
 }
 
 #[test]

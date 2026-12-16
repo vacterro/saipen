@@ -50,10 +50,22 @@ pub fn claude() -> i32 {
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    // No store: this project does not use SAIPEN. Stay silent.
-    let Some(st) = Store::find(&cwd) else { return 0 };
+    let event = payload.str_of("hook_event_name").unwrap_or("");
+    // No store: this project does not use SAIPEN. Stay silent. A store this
+    // saipen cannot read is said, not passed over as if there were none.
+    let st = match Store::locate(&cwd) {
+        Ok(Some(st)) => st,
+        Ok(None) => return 0,
+        Err(why) => {
+            if event == "SessionStart" || event == "UserPromptSubmit" {
+                let text = format!("SAIPEN: {}. Its goal, tasks and memory are not loaded; tell the user before relying on them.", why);
+                println!("{{\"hookSpecificOutput\":{{\"hookEventName\":{},\"additionalContext\":{}}}}}", esc(event), esc(&text));
+            }
+            return 0;
+        }
+    };
     let session = payload.str_of("session_id").unwrap_or("");
-    match payload.str_of("hook_event_name").unwrap_or("") {
+    match event {
         "SessionStart" => {
             // Under the lock the goal this brief shows is the goal recorded
             // as known to this session.

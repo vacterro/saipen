@@ -8,7 +8,7 @@ Inventory taken 2026-12-15 by reading each repository (tracked files only,
 | | 8.x (legacy) | 0.0.1 |
 |---|---|---|
 | executable | `C:\ProgramData\SAI\SAIPEN\bin\saipen.cmd`, `~/bin/saipen` -> Python `tools/saipen.py` | `saipen.exe`, native, path of your choice |
-| project state | `.saipen/` | `.saipen0/` |
+| project state | `.saipen/` (no `format` file) | `.saipen0/` (transitional); after `saipen migrate`, `.saipen/` with `format` = `saipen-rebirth 1` |
 | user files | `~/.claude/skills/saipen` and 5 other skill homes | `~/.saipen0/style.md` |
 | Claude hooks | global, `~/.claude/settings.json` | per project, `.claude/settings.local.json`, silent without `.saipen0/` |
 | source | local: branch `archive/saipen-8.1.3`, tag `archive/saipen-8.1.3-final`, full history in `_SAIPEN_ARCHIVE_8x/` (private); remote: `archive/pre-rebirth-main-2026-12-15` | GitHub `main` (from branch `rebirth/0.0.1`) |
@@ -103,13 +103,33 @@ by `release/runtime-lock.json` (5ad7c931e, the same commit).
    runtime, until AUDAPACK merges its 8.x-free pack and SAITULS's launch
    readiness stops requiring 8.x (handoffs delivered to both owners, and to
    ZAICODE for its launcher's `SAIPEN_HOME`).
-9. Last, when 0.x has proven itself in daily use and nothing reads 8.x any
-   more (owner decision, 2026-12-15): per project, bring the useful knowledge
-   over (`saipen import-legacy`), then delete the 8.x `.saipen/` with its
-   evidence folders and other 8.x output instead of archiving it (the projects
-   themselves are intact; the 8.x source history stays in the archives listed
-   above), and rename `.saipen0/` to `.saipen/`. That rename needs a release
-   that reads `.saipen/` as its store, and it is safe only once no 8.x runtime,
-   guard or consumer can find that folder and misread it.
+9. Canonical store (SAIHANDOFF XXXIII, 2026-12-16; it replaces the earlier
+   plan to delete the 8.x store outright): `saipen migrate --apply` per
+   project parks the 8.x `.saipen/` as `legacy-8x/` inside the store, cut to
+   its knowledge, requests and notes within 100 MB (what goes is listed in
+   `legacy-8x/RETENTION.md`; more than 100 MB worth keeping is reported, not
+   deleted), writes the `format` marker and renames `.saipen0/` to
+   `.saipen/`. Rules, refusals and restart behavior: the
+   [reference](../README.reference.md#canonical-store-and-saipen-migrate).
+   Order: (a) install a saipen that reads `.saipen/` wherever hooks or hosts
+   call one (migrate refuses while a Claude hook names an older binary);
+   (b) every 8.x guard unwired (migrate refuses while one is wired); (c) the
+   hosts that read stores confirm `.saipen/` (handoffs in `docs/handoffs/`);
+   (d) projects one by one, under the operator's policy; the user home
+   (`~/.saipen0`) last, as its own step. `saipen init` keeps creating
+   `.saipen0/` until (c).
 
 Each step has its own handoff in `docs/handoffs/`.
+
+## Canonical store: inventory 2026-12-16 (dry runs, nothing changed)
+
+71 projects under `V:\___VAC\__K\__CODE`: 65 with the 8.x store only, 1
+transitional (`_SAIPEN_0`), 5 with both (`_ZAICODE`, `__SAIMAIL__`,
+`_AUDAPACK`, `_LIMISAW`, `__SAITULS`). 8.x stores hold about 16.3 GB, 10 of
+them over 100 MB (largest `_FastPrompter`, 4.0 GB), 42 tracked in git. The
+retention rules keep, for example: `_ZAICODE` 40.0 of 469.0 MB, `__SAITULS`
+18.4 of 3742.3 MB, `_FastPrompter` 5.1 of 4010.4 MB, `_SAIPEN` 98.7 of
+1784.9 MB. Every `--apply` is refused today: ZAICODE's
+`~/.zcode/cli/config.json` wires the 8.x `saipen-guard.py` again
+(UserPromptSubmit, Stop), and the installed `~/.saipen0/bin/saipen.exe` is
+0.0.1-rc1, which does not read `.saipen/`.
