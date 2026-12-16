@@ -2188,6 +2188,12 @@ fn migrate_refuses_competing_or_live_data_and_resumes_after_a_crash() {
     p.write(".claude/settings.local.json", &hooks(&env!("CARGO_BIN_EXE_saipen").replace('\\', "/")));
     let o = migrate(&p, &["--apply"]);
     assert_eq!(code(&o), 0, "a current saipen in the hooks: {}", out(&o));
+    // A stray .saipen0/ is not merged while the old binary that writes it is wired in.
+    p.write(".saipen0/memory/stray.md", "---\ntitle: stray\n---\nold\n");
+    p.write(".claude/settings.local.json", &hooks(&p.root.join("old/saipen.exe").display().to_string().replace('\\', "/")));
+    let o = migrate(&p, &["--apply"]);
+    assert_ne!(code(&o), 0, "{}", out(&o));
+    assert!(p.root.join(".saipen0/memory/stray.md").is_file(), "{}", out(&o));
 
     // Killed after the legacy store moved in, before the rename: resumes.
     let p = Proj::new(false);
@@ -2200,9 +2206,17 @@ fn migrate_refuses_competing_or_live_data_and_resumes_after_a_crash() {
     // A stray .saipen0/ beside the canonical store: new files merge in,
     // a different version of the same file is never overwritten.
     p.write(".saipen0/memory/new.md", "---\ntitle: new\n---\nfrom an old binary\n");
+    // What an older binary writes beside it: a shorter .gitignore, and a
+    // journal with a line the store lacks. Neither is a conflict.
+    p.write(".saipen0/.gitignore", "# machine-local SAIPEN files\n.lock\nimport/\n");
+    p.write(".saipen/said.jsonl", "{\"said\":\"one\"}\n");
+    p.write(".saipen0/said.jsonl", "{\"said\":\"one\"}\r\n{\"said\":\"two\"}\r\n");
+    let gi = p.read(".saipen/.gitignore");
     let o = migrate(&p, &["--apply"]);
     assert_eq!(code(&o), 0, "{}", out(&o));
     assert!(p.root.join(".saipen/memory/new.md").is_file() && !p.root.join(".saipen0").exists());
+    assert_eq!(p.read(".saipen/.gitignore"), gi, "the store's own .gitignore already covers the older one");
+    assert_eq!(p.read(".saipen/said.jsonl"), "{\"said\":\"one\"}\n{\"said\":\"two\"}\n", "the journal keeps every line once");
     p.ok(&["goal", "set", "canonical goal"]);
     p.write(".saipen0/goal.md", "---\nid: g9\nstatus: open\n---\n\nstray goal\n");
     let o = migrate(&p, &["--apply"]);
@@ -2235,6 +2249,8 @@ fn migrated_legacy_candidates_are_named_until_reviewed() {
     assert!(p.hook("SessionStart").contains("## Legacy import"));
     assert!(!p.ok(&["task"]).contains("T-9"), "no legacy item becomes a task by itself");
     fs::remove_dir_all(p.root.join(".saipen/import/legacy")).unwrap();
+    assert!(out(&migrate(&p, &["--apply"])).contains("already canonical"));
+    assert!(!p.root.join(".saipen/import/legacy").exists(), "reviewed candidates never come back");
     assert!(p.hook_prompt("UserPromptSubmit", "cc").contains("nothing authorized remains"));
     assert!(!p.hook("SessionStart").contains("Legacy import"));
 }

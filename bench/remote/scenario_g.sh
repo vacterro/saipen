@@ -69,11 +69,13 @@ if [ -n "${ZAICODE_GUI_INSTALLER:-}" ]; then
   scp -q "${K[@]}" "$ZAICODE_GUI_INSTALLER" "$H:C:/saipen-test/zaicode/installer-${ZC:0:9}.exe" 2>&1 | quiet
   scp -q "${K[@]}" "$S/zaicode/zinstall.ps1" "$H:$RBF/" 2>&1 | quiet
   GI="C:\\saipen-test\\zaicode\\inst-${ZC:0:9}"
+  # set before the install: a failed check must not leave the app installed
+  trap 'kill $RELAY $TUN 2> /dev/null; rps zinstall.ps1 -Dir "$GI" -Uninstall > "$OUT/uninstall.json"' EXIT
   rps zinstall.ps1 -Dir "$GI" -Installer "C:\\saipen-test\\zaicode\\installer-${ZC:0:9}.exe" | tr -d '\r' | grep '^{' | tail -1 > "$OUT/install.json"
   echo "installed: $(cat "$OUT/install.json") (installer sha256 here $ISHA)"
   python -c "import json,sys; j=json.load(open(sys.argv[1])); sys.exit(not (j.get('exit')==0 and j.get('installer_sha256')==sys.argv[2] and j.get('exe_sha256')))" "$OUT/install.json" "$ISHA" \
     || fail "the installer did not install this package"
-  GR="$GI"; trap 'kill $RELAY $TUN 2> /dev/null; rps zinstall.ps1 -Dir "$GI" -Uninstall > "$OUT/uninstall.json"' EXIT
+  GR="$GI"
 fi
 
 PW="${ZAICODE_PLAYWRIGHT:-$(ls -d "$GUI"/../../../../node_modules/playwright-core "$GUI"/../../../../node_modules/.pnpm/playwright-core@*/node_modules/playwright-core 2>/dev/null | head -1)}"

@@ -36,6 +36,9 @@ const DROP_DIRS: [&str; 10] = ["recovery", "cache", "gc", "locks", "logs", "work
 const MAX_NOTE: u64 = 256 * 1024;
 /// Files of a store that belong to one machine and one moment: never merged.
 const EPHEMERAL: [&str; 6] = [".lock", ".stop-guard", "checks.log", "last-check.log", "said.jsonl.lock", "desktop.ini"];
+/// Line-set files: a stray copy merges by adding the lines the store lacks
+/// (an older binary wrote a shorter `.gitignore`; journals only grow).
+const LINE_MERGED: [&str; 2] = [".gitignore", "said.jsonl"];
 
 pub struct Outcome {
     pub code: i32,
@@ -96,7 +99,7 @@ pub fn run(root: &Path, apply: bool) -> Result<Outcome, String> {
         let plan = classify(d, root);
         o.push_str(&format!("- {}\n", plan.summary()));
     }
-    let import_pending = legacy_now.as_ref().is_some_and(|d| d.join("STATE.md").is_file() || d.join("KNOWLEDGE").is_dir())
+    let import_pending = legacy_now.as_ref().is_some_and(|d| (d.join("STATE.md").is_file() || d.join("KNOWLEDGE").is_dir()) && !imported(d))
         && !canon.path("import").join("legacy").exists() && !Store::at(root).path("import").join("legacy").exists();
     if import_pending {
         o.push_str("- bring live 8.x work and knowledge in as import candidates (.saipen/import/legacy/)\n");
@@ -106,8 +109,10 @@ pub fn run(root: &Path, apply: bool) -> Result<Outcome, String> {
         o.push_str("already canonical: nothing to do\n");
         return Ok(Outcome { code: 0, text: o });
     }
-    // Refusals, before any change and in a dry run too.
-    if moving {
+    // Refusals, before any change and in a dry run too. A stray .saipen0/
+    // is what an older binary writes: merging it while that binary is still
+    // wired in only grows a new one.
+    if moving || lay == Layout::Parallel {
         let guards = legacy_guards(root);
         if !guards.is_empty() {
             let list: Vec<String> = guards.iter().map(|p| p.display().to_string()).collect();
@@ -188,7 +193,12 @@ pub fn run(root: &Path, apply: bool) -> Result<Outcome, String> {
     // 2. A stray .saipen0/ beside the canonical store.
     if lay == Layout::Parallel {
         match merge_stray(root, &canon)? {
-            Ok(msg) => o.push_str(&msg),
+            Ok(msg) => {
+                o.push_str(&msg);
+                if root.join(store::DIR).exists() {
+                    return Ok(refused(o, ".saipen0/ could not be removed (a file in it is in use or was written during the merge): two stores remain; run again"));
+                }
+            }
             Err(conflicts) => {
                 return Ok(refused(
                     o,
@@ -208,9 +218,19 @@ pub fn run(root: &Path, apply: bool) -> Result<Outcome, String> {
             let plan = classify(&leg_after, root);
             o.push_str(&plan.apply(&leg_after)?);
         }
-        if !canon.path("import").join("legacy").exists() && (leg_after.join("STATE.md").is_file() || leg_after.join("KNOWLEDGE").is_dir()) {
+        if !canon.path("import").join("legacy").exists()
+            && !imported(&leg_after)
+            && (leg_after.join("STATE.md").is_file() || leg_after.join("KNOWLEDGE").is_dir())
+        {
             let _lock = canon.lock()?;
             let rep = legacy::import(&canon, &leg_after)?;
+            // Recorded, so candidates the model reviewed and deleted never come back.
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(leg_after.join(RETENTION))
+                .and_then(|mut f| std::io::Write::write_all(&mut f, format!("imported: {} candidate files ({})\n", rep.files.len(), store::now_utc()).as_bytes()))
+                .map_err(|e| e.to_string())?;
             o.push_str(&format!(
                 "imported {} candidate files into {} (live work and knowledge; promote what is still true with `saipen remember`)\n",
                 rep.files.len(),
@@ -262,6 +282,19 @@ fn newest_write(dir: &Path) -> Option<SystemTime> {
 
 fn complete(leg: &Path) -> bool {
     store::read_text(&leg.join(RETENTION)).is_some_and(|t| t.lines().any(|l| l == "status: complete"))
+}
+
+/// The parked store's candidates were imported once already.
+fn imported(leg: &Path) -> bool {
+    store::read_text(&leg.join(RETENTION)).is_some_and(|t| t.lines().any(|l| l.starts_with("imported: ")))
+}
+
+/// The lines of `stray` that `canon` lacks, in order, once each.
+fn missing_lines(canon: &[u8], stray: &[u8]) -> Vec<String> {
+    let norm = |b: &[u8]| String::from_utf8_lossy(b).replace("\r\n", "\n");
+    let have: HashSet<String> = norm(canon).lines().map(str::to_string).collect();
+    let mut seen = HashSet::new();
+    norm(stray).lines().filter(|l| !l.is_empty() && !have.contains(*l) && seen.insert(l.to_string())).map(str::to_string).collect()
 }
 
 /// The store's `.gitignore` keeps the parked 8.x material out of git.
@@ -344,45 +377,67 @@ fn stale_hooks(root: &Path) -> Vec<String> {
 /// identical ones; any file that differs stops the merge before anything moves.
 fn merge_stray(root: &Path, canon: &Store) -> Result<Result<String, Vec<String>>, String> {
     let stray = root.join(store::DIR);
-    let _lock = canon.lock()?;
     let mut moves = Vec::new();
+    let mut merges = Vec::new();
     let mut same = Vec::new();
-    let mut conflicts = Vec::new();
-    for (rel, _) in files(&stray) {
-        let name = rel.rsplit('/').next().unwrap_or(&rel);
-        if EPHEMERAL.contains(&name) || name.ends_with(".tmp") {
-            same.push(rel);
-            continue;
+    {
+        // Both stores locked, canonical first: writers of either generation
+        // wait while files move.
+        let _lock = canon.lock()?;
+        let _stray_lock = Store::at(root).lock()?;
+        let mut conflicts = Vec::new();
+        for (rel, _) in files(&stray) {
+            let name = rel.rsplit('/').next().unwrap_or(&rel);
+            if EPHEMERAL.contains(&name) || name.ends_with(".tmp") {
+                same.push(rel);
+                continue;
+            }
+            let dest = canon.dir.join(&rel);
+            if !dest.exists() {
+                moves.push(rel);
+                continue;
+            }
+            // A file that cannot be read is never taken for identical.
+            match (fs::read(&dest), fs::read(stray.join(&rel))) {
+                (Ok(a), Ok(b)) if a == b => same.push(rel),
+                (Ok(a), Ok(b)) if LINE_MERGED.contains(&name) => {
+                    let add = missing_lines(&a, &b);
+                    if add.is_empty() {
+                        same.push(rel);
+                    } else {
+                        merges.push((rel, add));
+                    }
+                }
+                _ => conflicts.push(rel),
+            }
         }
-        let dest = canon.dir.join(&rel);
-        if !dest.exists() {
-            moves.push(rel);
-        } else if fs::read(&dest).ok() == fs::read(stray.join(&rel)).ok() {
-            same.push(rel);
-        } else {
-            conflicts.push(rel);
+        if !conflicts.is_empty() {
+            return Ok(Err(conflicts));
         }
-    }
-    if !conflicts.is_empty() {
-        return Ok(Err(conflicts));
-    }
-    for rel in &moves {
-        let dest = canon.dir.join(rel);
-        if let Some(d) = dest.parent() {
-            fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        for rel in &moves {
+            let dest = canon.dir.join(rel);
+            if let Some(d) = dest.parent() {
+                fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            }
+            store::patient(|| fs::rename(stray.join(rel), &dest)).map_err(|e| format!("cannot move .saipen0/{}: {}", rel, e))?;
         }
-        store::patient(|| fs::rename(stray.join(rel), &dest)).map_err(|e| format!("cannot move .saipen0/{}: {}", rel, e))?;
+        for (rel, add) in &merges {
+            let _said = if rel == "said.jsonl" { Some(store::lock_file(&canon.path("said.jsonl.lock"))?) } else { None };
+            let cur = canon.read(rel).unwrap_or_default();
+            let sep = if cur.is_empty() || cur.ends_with('\n') { "" } else { "\n" };
+            canon.append(rel, &format!("{}{}\n", sep, add.join("\n"))).map_err(|e| format!("cannot merge .saipen0/{}: {}", rel, e))?;
+            same.push(rel.clone());
+        }
     }
     for rel in &same {
         let _ = fs::remove_file(stray.join(rel));
     }
     remove_empty_dirs(&stray);
-    let left = stray.exists();
     Ok(Ok(format!(
-        "merged the stray .saipen0/: {} files moved in, {} identical or machine-local dropped{}\n",
+        "merged the stray .saipen0/: {} files moved in, {} merged line by line, {} identical or machine-local dropped\n",
         moves.len(),
-        same.len(),
-        if left { "; .saipen0/ could not be removed (a file in it is in use or new): run again" } else { "" }
+        merges.len(),
+        same.len() - merges.len()
     )))
 }
 
