@@ -19,6 +19,8 @@
 #      ZAICODE_GUI_INSTALLER: the NSIS installer packaged with ZAICODE_GUI_DIR; the
 #      app is then installed with it (silent, current user) and the installed
 #      ZAICODE.exe is run, then uninstalled: installed-build validation.
+#      ZAICODE_PLAYWRIGHT: playwright-core from a source build of ZAICODE_COMMIT, when
+#      ZAICODE_GUI_DIR is not inside one (an app unpacked from the installer).
 # Exit 0 only when every check passes.
 set -u
 S="$(cd "$(dirname "$0")" && pwd)"; T="${1:?label}"
@@ -74,7 +76,7 @@ if [ -n "${ZAICODE_GUI_INSTALLER:-}" ]; then
   GR="$GI"; trap 'kill $RELAY $TUN 2> /dev/null; rps zinstall.ps1 -Dir "$GI" -Uninstall > "$OUT/uninstall.json"' EXIT
 fi
 
-PW="$(ls -d "$GUI"/../../../../node_modules/playwright-core "$GUI"/../../../../node_modules/.pnpm/playwright-core@*/node_modules/playwright-core 2>/dev/null | head -1)"
+PW="${ZAICODE_PLAYWRIGHT:-$(ls -d "$GUI"/../../../../node_modules/playwright-core "$GUI"/../../../../node_modules/.pnpm/playwright-core@*/node_modules/playwright-core 2>/dev/null | head -1)}"
 [ -n "$PW" ] || fail "no playwright-core next to $GUI"
 ssh "${K[@]}" "$H" "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force $RB\\node_modules | Out-Null\"" 2>&1 | quiet
 scp -q -r "${K[@]}" "$PW" "$H:$RBF/node_modules/" 2>&1 | quiet
