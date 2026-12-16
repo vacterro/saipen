@@ -42,7 +42,9 @@ HANDOFF = "--handoff" in sys.argv
 if len(args) != 1 or REQUIRE not in ("continuity", "complete"):
     sys.exit(__doc__)
 P = pathlib.Path(args[0]).resolve()
-STORE = P / ".saipen0"
+# The canonical store (`.saipen/` with its format marker), else the transitional one.
+_MARK = P / ".saipen" / "format"
+STORE = P / (".saipen" if _MARK.is_file() and _MARK.read_text(encoding="utf-8").splitlines()[:1] == ["saipen-rebirth 1"] else ".saipen0")
 
 
 def read(p):
