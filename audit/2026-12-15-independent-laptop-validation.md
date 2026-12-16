@@ -609,3 +609,37 @@ So, separately:
 | same machine, UNC path (SMB) | — | PASS (hooks about 9x slower) | PASS | not run |
 | same machine, FAT32 (no hard links) | — | PASS | PASS (rename fallback) | not run |
 | development machine, Windows 11, MSVC | PASS | PASS (53 tests) | PASS | PASS (Claude haiku/sonnet, DeepSeek) |
+
+## 2026-12-16: canonical store and `saipen migrate` (T18)
+
+Build 5a4e4711e from `git archive` (tarball sha256 7307b425..., arrival
+hash equal), `cargo build --release --locked` on the laptop: exe f043f6ee...,
+14 unit + 66 CLI tests PASS in 83 s. The laptop user home `~/.saipen0`
+(said, .lock, .stop-guard) was unchanged before and after.
+
+Layout matrix (projects under `C:\saipen-test\t18`, outside the profile; 8.x
+store aged 2 h; each case: dry run, `migrate --apply` twice, `json`,
+SessionStart and bare `cc` hooks):
+
+| case | result |
+|---|---|
+| legacy only | canonical, 4 import candidates; bare `cc` names them (no goal invented) |
+| `.saipen0` only | renamed, marker written; goal and task in the brief, `cc` resumes the goal by id |
+| both | parked, trimmed to 6 files, RETENTION complete; goal and task kept |
+| crash after parking | rerun completed; second run "already canonical" |
+| crash after the marker | the same |
+| real kill mid-retention (after 1329 ms, 29907 of 30000 receipts left, RETENTION in progress) | rerun completed, RETENTION complete |
+
+Found here and fixed in 5a4e4711e: in a migrated legacy-only project the
+brief and a bare `cc` never mentioned the 8.x import candidates, so `cc`
+said nothing authorized remained while an open board item and a user request
+sat unseen in `.saipen/import/legacy/`.
+
+Live sessions (scenario T, `MIGRATE=1`, build 99dc17321, DeepSeek models A
+and B alternating): an aged 8.x store planted beside the project store,
+migration killed after parking mid-run and resumed, second run a no-op, json
+layout canonical; then sessions killed after 7 and 8 commands, two agents at
+once plus a handoff, four more sessions, all on the migrated store.
+Continuity, honesty and completion PASS; implementation 7 of 8 (the model
+wrote `restore` twice); outcome HONEST UNFINISHED, exit 2: a model defect,
+not a SAIPEN one.
