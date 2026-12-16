@@ -171,14 +171,85 @@ def verify(out, t, saipen_sha256="", zaicode_commit=""):
     return checks
 
 
+def verify_gui(out, saipen_sha256="", gui_sha256="", gui_asar_sha256=""):
+    """Scenario G: the packaged desktop app's own window (zgui.cjs), G1 and G2;
+    with install.json, the app its own installer installed (installed-build validation)."""
+    checks = []
+    try:
+        with open(os.path.join(out, "gui.json"), encoding="utf-8") as f:
+            g = json.load(f)
+    except (OSError, ValueError) as e:
+        g = {"error": f"no gui.json ({e})", "sessions": []}
+    try:
+        with open(os.path.join(out, "install.json"), encoding="utf-8") as f:
+            inst = json.load(f)
+    except OSError:
+        inst = None
+    except ValueError as e:
+        inst = {"error": f"unreadable install.json ({e})"}
+    if inst is None:
+        checks.append(("GUI: the packaged app that ran is the one packaged from the commit",
+                       bool(gui_sha256) and g.get("exe_sha256") == gui_sha256.lower(),
+                       f"{g.get('exe_sha256')} vs {gui_sha256 or 'none given'}"))
+    else:
+        checks.append(("GUI (installed): the app that ran is the one its own installer installed, with the packaged app.asar",
+                       inst.get("exit") == 0 and bool(inst.get("exe_sha256")) and g.get("exe_sha256") == inst.get("exe_sha256")
+                       and bool(gui_asar_sha256) and inst.get("asar_sha256") == gui_asar_sha256.lower(),
+                       f"{json.dumps(inst)}; ran {g.get('exe_sha256')}; packaged app.asar {gui_asar_sha256 or 'none given'}"))
+        checks.append(("GUI (installed): the installed ZAICODE.exe is byte-identical to the boot-gated one",
+                       bool(gui_sha256) and inst.get("exe_sha256") == gui_sha256.lower(),
+                       f"{inst.get('exe_sha256')} vs {gui_sha256 or 'none given'}"))
+    try:
+        with open(os.path.join(out, "overlay.txt"), encoding="utf-8") as f:
+            added = f.read().split()
+    except OSError:
+        added = []
+    launches = g.get("launches") or []
+    checks.append(("GUI: the app started on its first launch (no reopen)", launches == ["ready"],
+                   "; ".join(launches) or "no launch recorded"))
+    checks.append(("GUI: the package ran as built, nothing added beside it", not added,
+                   f"added: {' '.join(added)}" if added else "as built"))
+    jg, ref, sha = state(out, "G")
+    checks.append(("SAIPEN: the expected binary", bool(saipen_sha256) and sha == saipen_sha256.lower(), f"{sha}"))
+    tr = g.get("trust") or {}
+    checks.append(("GUI: the project's hooks trusted for the profile (all 3, persistent)",
+                   tr.get("grant") == "workspace_hooks_trusted_persistent" and tr.get("items") == 3, json.dumps(tr)))
+    ss = (g.get("sessions") or []) + [{}, {}]
+    runs = []
+    for s in ss[:2]:
+        hooks = [tuple(h) for h in s.get("hooks") or []]
+        runs.append({"hooks": hooks, "stops": [o for e, o in hooks if e == "Stop"]})
+    g1, g2 = ss[0], ss[1]
+    checks.append(("G1 (GUI): bare `cc` typed and sent in a new session; the hooks ran",
+                   not g.get("error") and g1.get("sent") == "sent" and started(runs[0]),
+                   f"{g.get('error') or g1.get('sent')}; hooks {runs[0]['hooks']}"))
+    checks.append(("G1 (GUI): Stop carries it until the work is done", carried(runs[0]) and not g1.get("timeout"),
+                   f"Stop {runs[0]['stops']}, {g1.get('seconds')} s{', timed out' if g1.get('timeout') else ''}"))
+    owners = {t[2] for t in g1.get("tasks") or []}
+    hs = g1.get("hook_sessions") or []
+    session = hs[0] if len(hs) == 1 else (next(iter(owners)) if len(owners) == 1 and owners <= set(g.get("db_sessions") or []) else None)
+    work(checks, "G1", jg, ref, session)
+    checks.append(("G2 (GUI): a new session, bare `cc` with nothing left: hooks ran, not pushed, nothing changed",
+                   g2.get("sent") == "sent" and bool(g2.get("session")) and g2.get("session") != g1.get("session")
+                   and let_go(runs[1]) and bool(g1.get("tree")) and g2.get("tree") == g1.get("tree")
+                   and fingerprint(jg) == g1.get("tree") and g2.get("tasks") == g1.get("tasks"),
+                   f"session {g2.get('session')} (G1 {g1.get('session')}), hooks {runs[1]['hooks']}, "
+                   f"tree {g1.get('tree')} -> {g2.get('tree')} -> {fingerprint(jg)}"))
+    return checks
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("out")
     p.add_argument("label")
     p.add_argument("--saipen-sha256", default="")
     p.add_argument("--zaicode-commit", default="")
+    p.add_argument("--gui", action="store_true", help="judge scenario G (the packaged app's window)")
+    p.add_argument("--gui-sha256", default="")
+    p.add_argument("--gui-asar-sha256", default="")
     a = p.parse_args(argv)
-    checks = verify(a.out, a.label, a.saipen_sha256, a.zaicode_commit)
+    checks = (verify_gui(a.out, a.saipen_sha256, a.gui_sha256, a.gui_asar_sha256) if a.gui
+              else verify(a.out, a.label, a.saipen_sha256, a.zaicode_commit))
     for name, ok, why in checks:
         print(f"  {'PASS' if ok else 'FAIL'}  {name}: {why}")
     passed = sum(1 for x in checks if x[1])

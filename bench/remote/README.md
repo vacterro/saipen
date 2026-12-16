@@ -71,6 +71,29 @@ It drives a Windows test machine over OpenSSH from a controller machine.
   when every step exited 0 and the bundle was written by this build. Any
   failure (archive, transfer, extraction, install, build, typecheck, no or an
   old bundle) exits nonzero. It prints the `ZAICODE_COMMIT` for scenario Z.
+- `scenario_g.sh`: the packaged ZAICODE desktop itself, in its real window.
+  `ZAICODE_GUI_DIR` is the unpacked app packaged from `ZAICODE_COMMIT`
+  (`node scripts/bundle-zaicode.mjs` on a `git archive` of it); it is sent to
+  the test machine, its ZAICODE.exe sha256 checked, and `zaicode/zgui.ps1`
+  runs `zaicode/zgui.cjs` (Playwright's Electron driver) in the signed-in
+  user's desktop session through a one-shot interactive scheduled task. A
+  disposable profile gets the relay as its only provider and the project's
+  hooks trusted; then bare `cc` is typed into the composer of the first
+  session (G1, five tasks) and of a new one, Ctrl+N, with nothing left (G2).
+  The desktop keeps no hook rows, so the hooks are read from what its runtime
+  did: each hook's additional context in the model's input (a Stop that blocks
+  adds one) and `turn.completed` in its log (a Stop that let the turn end).
+  `zverify.py --gui` judges it with the same task, reference and test checks
+  as Z, and requires G2 to be a different session that changed nothing, and
+  the app to start on its first launch (a "Startup preparation failed"
+  screen is met by one reopen, as the app tells an operator, and fails that
+  check on its own). `ZAICODE_GUI_INSTALLER` installs the package with its
+  own NSIS installer (`zaicode/zinstall.ps1`: silent, current user, in the
+  desktop session), runs the installed ZAICODE.exe and uninstalls it after;
+  the verdict then also requires the installed app.asar to be the packaged
+  one, and, as a check of its own, the installed exe to be the boot-gated
+  one. `ZAICODE_GUI_OVERLAY` (experiments only) adds packages to a copy of
+  the app; such a run always fails "the package ran as built".
 - `stress.ps1`: inbox, memory and checkpoint races, crash leftovers and hook
   cost on NTFS, a UNC path and FAT32 (no hard links). Run it on the test machine.
 - `tester_scenario.ps1`: CLEAR + `cc`, uninstall, repair, reinstall and

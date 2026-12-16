@@ -210,6 +210,91 @@ class Verifier(unittest.TestCase):
         self.assertFalse(any(ok for _, ok, _ in checks))
 
 
+GUI_SHA = "e" * 64
+ASAR_SHA = "d" * 64
+
+
+def gui_run(change=None, overlay=None, install=None):
+    """A synthetic scenario G output: gui.json and state-G.txt, complete unless changed."""
+    owned = [[t["id"], "done", "sess_g"] for t in tasks("sess_g")]
+    g = {"exe_sha256": GUI_SHA, "launches": ["ready"], "trust": {"review": "workspace_hooks_pending_trust",
+                                          "grant": "workspace_hooks_trusted_persistent", "items": 3},
+         "db_sessions": ["sess_g", "sess_g2"],
+         "sessions": [{"sent": "sent", "hooks": [["SessionStart", "success"], ["UserPromptSubmit", "success"]]
+                       + [["Stop", "blocked"]] * 4 + [["Stop", "success"]], "hook_sessions": ["sess_g"], "session": "sess_g",
+                       "tree": "fg", "tasks": owned, "seconds": 300},
+                      {"sent": "sent", "hooks": [["SessionStart", "success"], ["UserPromptSubmit", "success"],
+                                                 ["Stop", "success"]], "hook_sessions": ["sess_g2"], "session": "sess_g2",
+                       "tree": "fg", "tasks": owned, "seconds": 60}]}
+    j = {"schema": "saipen.v1", "goal": None, "tasks": tasks("sess_g"), "tree": {"fingerprint": "fg"}}
+    ref = json.loads(json.dumps(GOOD_REF))
+    if change:
+        change(g, j, ref)
+    with tempfile.TemporaryDirectory() as out:
+        pathlib.Path(out, "gui.json").write_text(json.dumps(g), encoding="utf-8")
+        if overlay:
+            pathlib.Path(out, "overlay.txt").write_text(overlay, encoding="utf-8")
+        if install is not None:
+            pathlib.Path(out, "install.json").write_text(json.dumps(install), encoding="utf-8")
+        pathlib.Path(out, "state-G.txt").write_text("\n".join([json.dumps(j), json.dumps({"saipen_sha256": SHA}),
+                                                                json.dumps({"zref": ref})]), encoding="utf-8")
+        checks = zverify.verify_gui(out, SHA, GUI_SHA, ASAR_SHA)
+    return [name for name, ok, _ in checks if not ok]
+
+
+class Gui(unittest.TestCase):
+    def test_a_complete_gui_run_passes(self):
+        self.assertEqual(gui_run(), [])
+
+    def rejected(self, change, *expected):
+        failed = gui_run(change)
+        for e in expected:
+            self.assertTrue(any(f.startswith(e) for f in failed), f"{e} not among {failed}")
+
+    def test_a_package_with_modules_added_is_never_accepted(self):
+        self.assertEqual(gui_run(overlay="croner\nsmol-toml\nzod\n"),
+                         ["GUI: the package ran as built, nothing added beside it"])
+
+    INSTALLED = "GUI (installed): the app that ran is the one its own installer installed, with the packaged app.asar"
+    SAME_EXE = "GUI (installed): the installed ZAICODE.exe is byte-identical to the boot-gated one"
+
+    def test_an_installed_run_needs_the_packaged_app_from_its_installer(self):
+        good = {"installer_sha256": "a" * 64, "exit": 0, "dir": "C:\\inst", "exe_sha256": GUI_SHA,
+                "asar_sha256": ASAR_SHA, "uninstaller": True}
+        self.assertEqual(gui_run(install=good), [])
+        for bad in (dict(good, exit=2), dict(good, asar_sha256="0" * 64), dict(good, asar_sha256=None)):
+            self.assertIn(self.INSTALLED, gui_run(install=bad))
+        # an exe the installer ships that the boot gate never checked fails on its own
+        other = "f" * 64
+        failed = gui_run(lambda g, j, r: g.update(exe_sha256=other), install=dict(good, exe_sha256=other))
+        self.assertEqual(failed, [self.SAME_EXE])
+        # the run must have used the installed exe
+        self.assertIn(self.INSTALLED, gui_run(lambda g, j, r: g.update(exe_sha256="1" * 64), install=good))
+
+    def test_a_reopen_after_a_failed_start_is_its_own_failure(self):
+        failed = gui_run(lambda g, j, r: g.update(launches=["startup preparation failed: ...", "ready"]))
+        self.assertEqual(failed, ["GUI: the app started on its first launch (no reopen)"])
+        self.assertIn("GUI: the app started on its first launch (no reopen)", gui_run(lambda g, j, r: g.pop("launches")))
+
+    def test_another_app_or_no_trust_is_rejected(self):
+        self.rejected(lambda g, j, r: g.update(exe_sha256="0" * 64), "GUI: the packaged app")
+        self.rejected(lambda g, j, r: g["trust"].update(grant=None, items=0), "GUI: the project's hooks trusted")
+
+    def test_hooks_missing_from_the_ledger_are_rejected(self):
+        self.rejected(lambda g, j, r: g["sessions"][0].update(hooks=[]), "G1 (GUI): bare", "G1 (GUI): Stop carries")
+
+    def test_unfinished_or_unverified_gui_work_is_rejected(self):
+        self.rejected(lambda g, j, r: j.update(tasks=tasks("sess_g", ids=("T1", "T2"))), "G1: the five expected tasks")
+        self.rejected(lambda g, j, r: r["unittest"].update(ran=0, ok=False), "G1: the project's tests ran")
+        self.rejected(lambda g, j, r: g["sessions"][0].update(timeout=True), "G1 (GUI): Stop carries")
+
+    def test_a_second_session_that_continues_or_changes_is_rejected(self):
+        self.rejected(lambda g, j, r: g["sessions"][1]["hooks"].insert(2, ["Stop", "blocked"]), "G2")
+        self.rejected(lambda g, j, r: g["sessions"][1].update(tree="other"), "G2")
+        self.rejected(lambda g, j, r: g.update(sessions=g["sessions"][:1]), "G2")
+        self.rejected(lambda g, j, r: g["sessions"][1].update(session="sess_g"), "G2")  # not a new session
+
+
 def zref(files):
     with tempfile.TemporaryDirectory() as d:
         for name, text in files.items():
