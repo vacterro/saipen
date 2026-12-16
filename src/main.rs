@@ -714,7 +714,7 @@ fn init(cli: &Cli) -> Result<i32, Fail> {
     if cli.flag("--claude") {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         if exe.components().any(|c| c.as_os_str() == "target") {
-            println!("warning: the hooks will name a cargo build output ({}); a rebuild replaces it, and on Windows a running hook blocks the rebuild. Copy the binary to a stable place (e.g. ~/.saipen0/bin/) and run init --claude from there.", exe.display());
+            println!("warning: the hooks will name a cargo build output ({}); a rebuild replaces it, and on Windows a running hook blocks the rebuild. Copy the binary to a stable place (e.g. ~/.saipen/bin/) and run init --claude from there.", exe.display());
         }
         let cmd = format!("\\\"{}\\\" hook claude", exe.display().to_string().replace('\\', "/"));
         let snippet = format!(

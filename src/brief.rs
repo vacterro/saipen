@@ -63,15 +63,20 @@ pub fn with_exe(template: &str) -> String {
     if e == "saipen" { template.to_string() } else { template.replace("saipen ", &format!("{} ", e)) }
 }
 
-/// Per-user SAIPEN 0.x directory: `SAIPEN0_HOME`, else `~/.saipen0`. Not
-/// `SAIPEN_HOME`: that variable belongs to the 8.x generation.
+/// Per-user SAIPEN directory: `SAIPEN0_HOME`; else `~/.saipen0` where an
+/// older install still has it; else `~/.saipen` (the old 8.x path, which the
+/// 8.x retirement freed). Not `SAIPEN_HOME`: that variable belongs to the 8.x
+/// generation.
 pub fn user_home() -> Option<PathBuf> {
-    std::env::var_os("SAIPEN0_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| PathBuf::from(h).join(".saipen0")))
+    if let Some(h) = std::env::var_os("SAIPEN0_HOME").filter(|h| !h.is_empty()) {
+        return Some(PathBuf::from(h));
+    }
+    let base = PathBuf::from(std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?);
+    let older = base.join(".saipen0");
+    Some(if older.is_dir() { older } else { base.join(".saipen") })
 }
 
-/// The behavior profile from `style.md`: the user's file (`~/.saipen0`)
+/// The behavior profile from `style.md`: the user's file (`~/.saipen`)
 /// first, the project's (`.saipen0/`) over it key by key; a body (free voice
 /// text) in the project file replaces the user's. Absent both, no profile.
 pub struct Profile {

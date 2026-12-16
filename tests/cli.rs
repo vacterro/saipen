@@ -716,6 +716,27 @@ fn generation_homes_do_not_mix() {
 }
 
 #[test]
+fn the_default_home_is_dot_saipen_unless_an_older_install_has_dot_saipen0() {
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    let acct = p.root.join("acct");
+    p.write("acct/.saipen/style.md", "NEW PATH VOICE\n");
+    let brief = || {
+        let o = p.cmd(&["brief"]).env_remove("SAIPEN0_HOME").env("USERPROFILE", &acct).env("HOME", &acct).output().unwrap();
+        out(&o)
+    };
+    let b = brief();
+    assert!(b.contains("NEW PATH VOICE"), "{}", b);
+    // A machine that still has the older ~/.saipen0 keeps using it.
+    p.write("acct/.saipen0/style.md", "OLDER INSTALL VOICE\n");
+    let b = brief();
+    assert!(b.contains("OLDER INSTALL VOICE") && !b.contains("NEW PATH VOICE"), "{}", b);
+    // SAIPEN0_HOME, when set, names the home outright.
+    let o = p.cmd(&["brief"]).env("SAIPEN0_HOME", acct.join(".saipen")).env("USERPROFILE", &acct).env("HOME", &acct).output().unwrap();
+    assert!(out(&o).contains("NEW PATH VOICE"), "{}", out(&o));
+}
+
+#[test]
 fn import_legacy_reports_skips_avoids_collisions_and_keeps_requests() {
     let p = Proj::new(false);
     p.write(".saipen/STATE.md", "task: T-9\n");

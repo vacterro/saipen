@@ -4,7 +4,7 @@
 //! itself and nothing is shown per prompt: only a bare `cc` reads it back,
 //! bounded, and the model judges what is a task, a constraint or a question.
 //!
-//! The journal lives in the user's SAIPEN home (`~/.saipen0/said/<hash of the
+//! The journal lives in the user's SAIPEN home (`~/.saipen/said/<hash of the
 //! project root>.jsonl`), outside the project, so no commit, copy or archive
 //! of the project carries it; only when no home is known, in the store, whose
 //! `.gitignore` is then made to list it. It is keyed by this OS account, home

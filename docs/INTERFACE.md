@@ -13,7 +13,7 @@ saipen json               -> snapshot, see below     (exit 0, also without a sto
 ```
 
 The store is the nearest store at or above the working folder, never the
-user's SAIPEN home (`$SAIPEN0_HOME`, default `~/.saipen0`, where an installer
+user's SAIPEN home (`$SAIPEN0_HOME`, default `~/.saipen`, or `~/.saipen0` where an older install still has it, where an installer
 may put the binary): a project below the home folder with no store of its own
 reports `"present":false`. Prefer `saipen json` (its `store` field) to looking
 for folders yourself; if you must, apply the same rule, folder by folder
@@ -187,11 +187,11 @@ prefer `saipen json`; the file layout may change between schemas.
 | `history.md` | closed and replaced goals with their evidence |
 | `format` | canonical store only: `saipen-rebirth 1`, the store format |
 | `legacy-8x/` | after `saipen migrate`, the parked 8.x store cut to its knowledge, requests and notes; `RETENTION.md` lists what was discarded. Private: git-ignored, never published |
-| `style.md` | optional behavior profile; frontmatter keys `implementation`, `communication`, `personality`, `principles`, `reply_language`, `max_lines`, the body is free voice text. Overrides `~/.saipen0/style.md` key by key |
+| `style.md` | optional behavior profile; frontmatter keys `implementation`, `communication`, `personality`, `principles`, `reply_language`, `max_lines`, the body is free voice text. Overrides `~/.saipen/style.md` key by key |
 
 Machine-local, git-ignored: `.lock`, `.stop-guard`, `checks.log`, `last-check.log`, `import/`, `legacy-8x/`, and only when no user home is known `said.jsonl`, `said.jsonl.lock`.
 
-The operator's journal is not in the project: `~/.saipen0/said/<FNV-1a 64 of
+The operator's journal is not in the project: `~/.saipen/said/<FNV-1a 64 of
 the canonical project root>.jsonl` (`$SAIPEN0_HOME/said/...`; in the store as
 `said.jsonl` only when no home is known, and then the store's `.gitignore`
 is made to list it first, so git and exports that follow git's ignore rules

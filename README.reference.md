@@ -44,7 +44,7 @@ How to think, plan and work is left to the model.
 | memory | `.saipen/memory/*.md` | one fact per file: `fact`, `hypothesis` or `stale`; the session sees titles only and recalls bodies on demand |
 | tasks | `.saipen/tasks/T<n>.md` | optional work list for work in parts: title, status (todo, active, blocked, done), priority, the tasks it waits for, progress, evidence; the brief and `cc` show the unfinished ones in working order |
 | evidence | `.saipen/checks.log` | your project's own test commands, exit codes, and a fingerprint of the tree they ran on |
-| behavior | `~/.saipen0/style.md`, then `.saipen/style.md` | optional [behavior profile](#behavior-profile): implementation, communication level, personality, principles, reply language; never touches the goal, memory, code, commands, JSON or evidence |
+| behavior | `~/.saipen/style.md`, then `.saipen/style.md` | optional [behavior profile](#behavior-profile): implementation, communication level, personality, principles, reply language; never touches the goal, memory, code, commands, JSON or evidence |
 
 All of it is plain markdown a human can read and fix by hand. The paths above
 are those of the canonical store `saipen init` creates; a store an older
@@ -79,7 +79,7 @@ release notes name and compare SHA-256 (`sha256sum`, or
 `SHA256SUMS` file: check it before running anything from the archive.
 
 Hooks call the binary by its full path (see the tip under [Hosts](#hosts)),
-so give it a stable home such as `~/.saipen0/bin/saipen.exe` and run
+so give it a stable home such as `~/.saipen/bin/saipen.exe` and run
 `saipen init --claude` from there. PATH is optional: neither the hooks nor
 the brief depend on it.
 
@@ -171,7 +171,7 @@ three hooks, all silent in projects without a store:
 
 > [!TIP]
 > The hooks name the binary that wrote them, so run `init --claude` from a
-> stable copy (e.g. `~/.saipen0/bin/saipen.exe`), not from `target/`: a rebuild
+> stable copy (e.g. `~/.saipen/bin/saipen.exe`), not from `target/`: a rebuild
 > replaces that file, and on Windows a running hook blocks the rebuild.
 
 Any other host (Codex, opencode, Gemini, scripts): run `saipen` at session
@@ -216,7 +216,7 @@ Optional free text: your own voice, in your words.
   for example with [rust-anything](https://github.com/erkamyaman/rust-anything)),
   quality over time, evidence first, YAGNI and KISS.
 
-`~/.saipen0/style.md` holds the user's defaults; a project's `.saipen0/style.md`
+`~/.saipen/style.md` holds the user's defaults; a project's `.saipen0/style.md`
 overrides them key by key (its free text replaces the user's). An unknown key or
 value is reported in the brief and in `saipen json`, never guessed. The profile is
 part of the brief, so it comes back after `/clear`, compaction, a restart, a
@@ -234,7 +234,7 @@ With the Claude Code hooks installed, every chat message that is not `cc` is
 kept verbatim, so an instruction given in passing survives a session that
 dies before the model records it. It is local, plain and bounded:
 
-- **Where.** `~/.saipen0/said/<hash of the project path>.jsonl` (under
+- **Where.** `~/.saipen/said/<hash of the project path>.jsonl` (under
   `SAIPEN0_HOME` when that is set): outside the project, so no commit, copy
   or archive of the project carries it. Only when no SAIPEN home can be found
   does it fall back to the store's `said.jsonl`, and the store's `.gitignore` is
@@ -356,7 +356,7 @@ run replaces the previous candidates (kept once as `legacy.prev`) and lists
 every skipped file with the reason. Both generations can live in one project:
 8.x uses an unmarked `.saipen/`, `SAIPEN_HOME` and `tools/saipen.py`; 0.0.1
 uses `.saipen/` with a `format` marker (`.saipen0/` until migrated),
-`SAIPEN0_HOME` (default `~/.saipen0`) and its own binary. Call
+`SAIPEN0_HOME` (default `~/.saipen`; `~/.saipen0` where an older install still has it) and its own binary. Call
 the generation you want by its executable path; the brief names the exact
 binary when the `saipen` on PATH is the old one.
 
