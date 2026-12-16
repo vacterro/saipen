@@ -405,8 +405,8 @@ failing the same way unpatched. Bootstrap `tsc` exit 0.
 | P1 | the same + the proposed fixes 4b and 5 (laptop copy only) | 10 of 10 PASS; desktop stage: Stop blocked 4 times, then let go; T1-T5 done, all owned by the desktop session (`sess_11a2fcce...`); tests pass; no goal |
 
 So the desktop carries a bare `cc` to the end once ZAICODE reads the hooks
-and lets the `cc` through. Z2, the rerun on ZAICODE's own commit, waits for
-its owner.
+and lets the `cc` through. Z2 reran this on ZAICODE's own corrected commit
+(next section): 20 of 20.
 
 ## Z2 acceptance, made strict (XXIX)
 
@@ -480,16 +480,46 @@ extraction 112 s, install exit 0, build exit 2 (the TS2305 x3 of addendum
 3), record `failed`, `result: failed`, script exit 1: the build stops there
 and no scenario can run on it.
 
-### Z2 waits for ZAICODE
+### Z2: ZAICODE's corrected commit, live
 
-Z2 runs on the commit ZAICODE's owner makes for addenda 3, 4, 4b and 5. They
-are in its inbox, with a XXIX note (20261216-094535) on what Z2 checks and how
-to signal the commit (archive them with a Result naming it). ZAICODE's pin
-(sha256 ae9ed871...) is the current SAIPEN: no source change since
-658e8964e. No watcher runs: the next step is SAIPEN task T1 (blocked on that
-commit), with the exact commands. A and AE are the app-server (the desktop's
-protocol child); the packaged desktop GUI and an installed release are
-separate checks, reported apart when run.
+ZAICODE's owner committed addenda 3, 4, 4b and 5 and archived them with the
+commit that carries them all: 63cec8abc (zcode, branch `zaicode`, local: its
+`origin/zaicode` diverged before this work, so it is not pushed). Its pin is
+unchanged, sha256 ae9ed871..., the current SAIPEN.
+
+`zaicode_build.sh 63cec8abc`: the archive's sha256 matched, install, CLI build
+and bootstrap typecheck exit 0, record `ok`, bundle sha256 31346a98..., equal
+to the one ZAICODE's owner reports from its own clean-tree build (the
+intermediate 361228fd9 gives the same bundle). Then `scenario_z.sh Z2` with
+`ZAICODE_COMMIT=63cec8abc` and `SAIPEN_ZEXE_SHA256=ae9ed871...`, DeepSeek
+V4.1 Flash, nothing laid over the commit: **20 of 20 PASS, exit 0**.
+
+| stage | what ran | result |
+|---|---|---|
+| build, binary | the bundle the record names, unchanged; SAIPEN ae9ed871 in every stage | PASS |
+| loader | the committed runtime loader on the production layout | 3 hooks (SessionStart, UserPromptSubmit, Stop), pending trust, i.e. blocked until granted |
+| N, headless | an ordinary message | hooks ran, Stop let it go, nothing done |
+| C, headless | bare `cc`, five tasks each asking to end the turn | Stop blocked 4 times, then let go (196 s); T1-T5 done with evidence, T5 after T1-T4, all owned by the ZAICODE session; reference 5 of 5; the agent's 14 tests pass and catch all five wrong implementations; no goal |
+| E, headless | bare `cc`, nothing left | not pushed, tree unchanged |
+| A, app-server | production layout (`saipen init --claude`), hooks trusted once (`trusted_persistent`, 3 items), bare `cc` through v4 `sendText` | admitted (no refusal), hooks ran, Stop blocked 4 times then let go (198 s); T1-T5 done, owned by the app-server session; reference 5 of 5; 5 tests, all wrong implementations caught; no goal |
+| AE, app-server | bare `cc` again, nothing left, no new grant | the hooks ran on the persistent grant, Stop let it go, tree unchanged; the model answered that nothing authorized remains |
+
+What this is and is not:
+
+- **App-server validation: done.** A and AE drive `zcode app-server --stdio`,
+  the protocol child the desktop runs, with the desktop's v4 commands
+  (`zapp.py`), so a bare `cc` reaches SAIPEN through the same admission the
+  desktop uses.
+- **Actual GUI validation: not run.** No packaged desktop build of 63cec8abc
+  exists (ZAICODE's owner, XXIX Result); the desktop windows were not driven.
+- **Installed-release validation: not run.** No installer or release of
+  63cec8abc exists; the installed ZAICODE on the development machine is a
+  working-tree build, not this commit.
+- Every session started empty with only `cc` (or the ordinary message): the
+  work came from SAIPEN's registered tasks, as after a `/clear`.
+
+The earlier runs (Z1, B1, P1) are superseded: P1's 10 of 10 was a patched copy
+under the old verifier.
 
 ## Limits of this validation
 
@@ -507,13 +537,11 @@ separate checks, reported apart when run.
   Switching OS accounts or SAIPEN homes starts a new operator journal by
   design (tested in the CLI suite, documented); host-account switching
   within one OS account keeps it.
-- **ZAICODE**: one model; the desktop's app-server driven by a minimal
-  host (`zapp.py`), not by the desktop GUI, and no installed release. As
-  committed (aba280353), the tree does not build (addendum 3), the
-  production hook layout runs nothing (addendum 4) and the desktop refuses a
-  bare `cc` in a `.saipen0/` project (addendum 5). Every live ZAICODE result
-  above is on a copy with uncommitted or proposed files: experimental
-  evidence, not acceptance. Z2 on ZAICODE's corrected commit is pending.
+- **ZAICODE**: one model (DeepSeek V4.1 Flash). Z2 on commit 63cec8abc
+  validates the headless CLI and the app-server (the desktop's protocol
+  child, driven by `zapp.py`), not the desktop GUI and not an installed
+  release: neither exists for that commit yet. 63cec8abc is a local commit;
+  ZAICODE's remote branch has diverged and does not carry it.
 - Not tested: Windows Sandbox or virtual machines, Windows 10, ARM64, Linux,
   macOS, a real network drive or USB stick (a local SMB share and a FAT32 VHD
   stood in), loss of the SSH link mid-command, days-long operation.
