@@ -116,12 +116,12 @@ by `release/runtime-lock.json` (5ad7c931e, the same commit).
    (b) every 8.x guard unwired (migrate refuses while one is wired); (c) the
    hosts that read stores confirm `.saipen/` (handoffs in `docs/handoffs/`);
    (d) projects one by one, under the operator's policy; the user home
-   (`~/.saipen0`) last, as its own step. `saipen init` keeps creating
-   `.saipen0/` until (c).
+   (`~/.saipen0`) stays where it is: it is never a project store (T20).
+   `saipen init` creates `.saipen/` since d7bf84ac9.
 
 Each step has its own handoff in `docs/handoffs/`.
 
-## Canonical store: inventory 2026-12-16 (dry runs, nothing changed)
+## Canonical store: inventory 2026-12-16 (dry runs, before the move)
 
 71 projects under `V:\___VAC\__K\__CODE`: 65 with the 8.x store only, 1
 transitional (`_SAIPEN_0`), 5 with both (`_ZAICODE`, `__SAIMAIL__`,
@@ -133,3 +133,98 @@ retention rules keep, for example: `_ZAICODE` 40.0 of 469.0 MB, `__SAITULS`
 `~/.zcode/cli/config.json` wires the 8.x `saipen-guard.py` again
 (UserPromptSubmit, Stop), and the installed `~/.saipen0/bin/saipen.exe` is
 0.0.1-rc1, which does not read `.saipen/`.
+
+## Canonical store: fleet migration 2026-12-16 (SAIHANDOFF XXXIV)
+
+Built and installed d7bf84ac9 (`~/.saipen0/bin/saipen.exe`, sha256
+b99739947a…; RC1 kept in `~/.saipen0/prev/`). A rescan of
+`V:\___VAC\__K\__CODE` (6 levels) found 119 folders with a store. Each one
+not skipped got a dry run, then `saipen migrate --apply` when the dry run
+passed. Results:
+
+- **42 migrated**, none failed. Each check passed: one store, `.saipen/`
+  with its `format` marker, `legacy-8x/RETENTION.md` saying `status:
+  complete`, a rerun that says "already canonical: nothing to do". Together
+  they keep 57.7 MB of 8.x knowledge, requests and notes (65 MB on disk; the
+  largest is `_BZ_ODF_SHAMAN` at 36.8 MB) and drop 1380 MB of generated
+  files. 12890 of the dropped files are committed, so git history still
+  holds them. No project needed more than 100 MB.
+  - Migrated: COMPLIANCE_CAMPAIGN, Gemini-CLI-UI, HOVERSTRATA,
+    ProBlipAndroid, ProTrail, SubtitleEditContextMenu, UPDATE_CAMPAIGN,
+    _9router_extra, _AICHATBUTTONS, _BZ_MAP_CONVERTER, _BZ_ODF_SHAMAN,
+    _BZ_TOTAL_RETRANSLATE, _BZ_WORKSHOP_CREATOR, _BZ_XSI_MSH_FBX_CONVERTER,
+    _C4D_STUDY, _CGHOTMAN_STUDY, _EAGLECOOL_REA, _FREEBUFF_SAI,
+    _FastVRecorder, _GREYSCALEGORILLA_STUDY, _LUMIS_STUDY, _NEXUS_STUDY,
+    _PR Video Random Cut, _PROBLIP, _SAIAUDIT, _SAICODE, _archive\_SAICONT,
+    _SAIMASTER, _SAIPAL, _SAIPET, _SAIRELAY, _SAITALK,
+    _SMART_VAC_DUPLICATE_REMOVER, _SMART_VAC_MEDIA_COMPRESSOR,
+    _SPLINEKIT_STUDY, _SUNO_DOWNLOADER, _ZAICODER, _archive\__TERMISAI,
+    _toetus, _yt_cm, _WIN95THEME\archive, vac34_ae_plugs.
+  - In git, the migrated projects show their tracked 8.x files as deleted.
+    Committing that is each owner's step.
+- **Recovered work**: 41 projects got `.saipen/import/legacy/`:
+  - `open-work.md`: the board's TODO/DOING/BLOCKED items and the active
+    requests (`intake/active`), never a done ticket;
+  - the request texts, knowledge, IDENTITY and the last 8.x state.
+
+  Bare `cc` there names the candidates and how to review them. A request
+  stays material until the project shows it unfinished (ProTrail: 2 blocked
+  tickets and 21 active requests; SRC-001 names T-013, which the 8.x board
+  marks done, so the review must check before acting). Checked on copies of
+  _BZ_ODF_SHAMAN, ProTrail and _SAIPAL.
+- **19 skipped as active**: an 8.x or 0.x store written in the last 6 h, a
+  Claude session here in the last 3 h, or a ZAICODE session naming the
+  folder in the last 3 h.
+  - The projects: _ZAICODE, __SAIMAIL__, __SAITULS, _AUDAPACK, _LIMISAW,
+    _SAIPENVIEW, _SAIPLAN, _SAISENT, _SMART_VAC_CLEANER, _VACZEN_CALENDAR,
+    _VacWPlayer, _FastPrompter, _SAI_WEBSITE, Wintage, _BZDECOMP,
+    _BZ_MAP_MAG, _BZ_REA (a live 8.x session, T-602), _OCTANE_STUDY,
+    _RESONIC_STUDY.
+  - Later, once a project is quiet, run `saipen migrate --apply` in it.
+    Migrate refuses on its own while 8.x writes there, a guard is wired or
+    an 8.x process works there.
+- **Left as they are**:
+  - `_AI_STUFF_AGENTIC`: a category folder. A store there would bind every
+    store-less project below it.
+  - `_SAIPEN` and `_SAIPEN_0`: they move together (T21).
+  - 55 nested copies and fixtures inside other projects: 8.x test homes,
+    vendored trees and the like. They stay as read-only history.
+
+## Main cutover (prepared 2026-12-16, not run)
+
+Remote refs checked 2026-12-16 (`git ls-remote`):
+
+| remote | ref | commit | note |
+|---|---|---|---|
+| github-backup | main | ceb8eb21 | 0.x public tree, ancestor of rebirth/0.0.1 |
+| github-backup | rebirth/0.0.1 | d7bf84ac9 | canonical-store build |
+| github-backup | archive/pre-rebirth-main-2026-12-15 | 5ad7c931 | public 8.x main before the rebirth |
+| github-backup | archive/saipen-8.1.3-public | bfe92054 | |
+| origin (GitLab) | main | 60783ac4 | 8.x; ancestor of local main, not of rebirth |
+
+Archive recoverability, verified the same day: the private bundle
+`_SAIPEN_ARCHIVE_8x/saipen-8.x-full-history.bundle` (sha256 c5ef7bd5…, as its
+README says) passes `git bundle verify` as complete history with 428 refs,
+including main and `legacy/8.x` = f21905a00 and `archive/saipen-8.1.3` =
+5485271b3. The checkout's uncommitted 8.x work outside `.saipen/` (87 files)
+is the local branch `archive/8x-uncommitted-2026-12-16` (e4521213c), each blob
+checked against its working file; `saipen-8x-uncommitted-2026-12-16.bundle`
+beside the full bundle holds that commit too (restore checked). Both bundles
+are private: never push them.
+
+Steps, each only with the operator's approval:
+
+1. Preconditions: T6 closed on ZAICODE's final pinned installer; T21 done
+   (the `_SAIPEN` checkout runs `rebirth/0.0.1`).
+2. Recheck: `git ls-remote github-backup refs/heads/main` still prints
+   ceb8eb21, and `git merge-base --is-ancestor ceb8eb21 rebirth/0.0.1`.
+   Anything else on the remote main: stop and ask.
+3. Publish: `git push github-backup rebirth/0.0.1:refs/heads/main`. A plain
+   push: the remote refuses it unless it is a fast-forward. No `--force`, no
+   tag.
+4. Local: `git branch -f main rebirth/0.0.1` (its old commit stays on
+   `legacy/8.x`), then `git branch --unset-upstream main` or point it at
+   `github-backup/main`.
+5. GitLab `origin` keeps its 8.x main: rebirth does not descend from it, so
+   only a force push could replace it. Leave it, or retire the remote, as the
+   operator decides.
