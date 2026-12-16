@@ -356,6 +356,14 @@ SAIPEN tests pass from the clean archive: services 31 of 32 (the one above),
 shared 3, adapters 3, core 7 (including addendum 2's 4), against its pinned
 binary. Both defects are in ZAICODE's inbox (XXVIII addenda 3 and 4).
 
+A loader fix was tried on the laptop's copy only (not in the ZAICODE
+repository): `.claude/settings.local.json` read for its `hooks` alone, wrapped
+as `events` like the trust review does, other Claude keys ignored. A new
+5-case test passes 2 of 5 unpatched and 5 of 5 patched; adapters
+`tsc --noEmit` exit 0; the production-layout project then gives 1 hook
+source with the 3 events, equal to the trust review's. It went to ZAICODE's
+inbox as addendum 4b, a proposal for its owner.
+
 ## Limits of this validation
 
 - **Claude Code sessions on this machine are not part of the validation**:
