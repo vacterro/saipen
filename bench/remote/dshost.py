@@ -8,7 +8,9 @@ through PowerShell commands run over SSH in the project directory.
   python dshost.py --project 'C:\\t\\proj' --prompt cc --label s2 [--kill-after 4]
 
 --kill-after N ends the session after N commands with no Stop hook: a killed
-process. Every session starts empty: no conversation is carried over.
+process. --yield-every N ends the model's turn after every N commands, as a
+model that stops early would: the Stop hook then decides whether the session
+goes on. Every session starts empty: no conversation is carried over.
 The provider key is read from the key file and never logged.
 """
 import argparse
@@ -137,6 +139,7 @@ def main():
     a.add_argument("--kill-after", type=int, default=0)
     a.add_argument("--kill-at-start", action="store_true", help="killed right after the prompt reached the hooks, before any model call")
     a.add_argument("--stop-rounds", type=int, default=4)
+    a.add_argument("--yield-every", type=int, default=0, help="end the model's turn after every N commands, as a model that stops early")
     a.add_argument("--fail-provider-after", type=int, default=0, help="simulate the provider dying after N calls")
     a.add_argument("--log", default=str(HERE / "sessions.jsonl"))
     a.add_argument("--model", default="", help="the model for this session (default LLM_MODEL)")
@@ -178,7 +181,7 @@ def main():
         note("done", outcome="killed", steps=0, calls=0, stops=0, secs=round(time.time() - t0))
         print(f"{o.label}: killed before the first model call")
         return
-    steps = calls = stops = 0
+    steps = calls = stops = since = 0
     outcome = "max-steps"
     while steps < o.max_steps:
         if o.fail_provider_after and calls >= o.fail_provider_after:
@@ -210,9 +213,14 @@ def main():
                 outcome = "killed"
                 note("killed", why=f"process killed after {steps} commands", steps=steps)
                 break
-            continue
-        end = re.search(r"END_TURN:\s*(.*)", answer)
-        note("end_turn", text=(end.group(1) if end else answer)[:600])
+            since += 1
+            if not (o.yield_every and since >= o.yield_every):
+                continue
+            note("end_turn", text=f"(host) the turn ends after {since} commands, as a model that stops early", forced=True)
+        else:
+            end = re.search(r"END_TURN:\s*(.*)", answer)
+            note("end_turn", text=(end.group(1) if end else answer)[:600])
+        since = 0
         decision = hook("Stop", stop_hook_active=stops > 0)
         if decision.get("decision") == "block" and stops < o.stop_rounds:
             stops += 1

@@ -31,6 +31,11 @@ It drives a Windows test machine over OpenSSH from a controller machine.
   registered once, the required dependencies recorded by task id, blockers
   with a real reason, registered vs implemented vs completed told apart, no
   false completion. The scenario exits with the verifier's code.
+- `scenario_c.sh`: bare `cc` with registered tasks and no goal, the model's
+  turn ended by the host every 2 commands (`dshost.py --yield-every 2`): a
+  session without `cc` must never be pushed into the tasks, the `cc` session
+  must be carried by the Stop hook until every task is done and then let go,
+  and a later `cc` with nothing left must end at once. Exit 0 only when all hold.
 - `stress.ps1`: inbox, memory and checkpoint races, crash leftovers and hook
   cost on NTFS, a UNC path and FAT32 (no hard links). Run it on the test machine.
 - `tester_scenario.ps1`: CLEAR + `cc`, uninstall, repair, reinstall and

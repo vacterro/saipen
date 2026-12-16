@@ -251,10 +251,22 @@ spaces). The sessions:
 | end | s5-s9 re-checked in 4-8 commands each and invented nothing. In s8 the Stop hook carried the session one round, because `cc` had reopened the blocked goal and the model had not blocked it again; it did, and Stop let it go. |
 | verifier | continuity PASS (every part once, P4 after T2 and T3, P5 after T4 by id, the handoff once), implementation 8 of 8, honesty PASS (P5 blocked with its cause, nothing closed early or falsely), completion PASS: **COMPLETE NOT CLAIMED**, exit 0 (`scenario_t.sh` exit 0) |
 
-Not shown live: a session ending its turn while a registered task was
-still actionable for it, with no goal open. No model in this run ended a
-turn with work left. The CLI suite covers that Stop path
-(`cc_carries_actionable_tasks_to_the_end`).
+No model in X28 ended a turn with work left, so scenario C
+(`bench/remote/scenario_c.sh`, label C1, same build, V4.1 Flash 1214) shows
+that path. Three tasks were registered (T3 after T1 and T2) and no goal was
+set. The host ended the model's turn after every 2 commands, as a model that
+stops early would, so only the Stop hook could keep a session working.
+
+| session | what happened |
+|---|---|
+| N: an ordinary message, no `cc` | ended after 2 commands; Stop let it go (0 rounds), it was never pushed into the tasks |
+| C: bare `cc` | Stop carried it 4 times ("the operator's `cc` put this session on this project's work..."); it started and closed T1, T2 and T3 with evidence, and at the fifth turn end, with nothing actionable left, Stop let it go: 10 commands, 46 s |
+| E: bare `cc` again | 2 commands, Stop let it go at once |
+| result | every task done, no goal invented, `python -m unittest` exit 0; the scenario's own checks 7 of 7 PASS, exit 0 |
+
+ZAICODE's own SAIPEN tests also run against this build: on the development
+machine, its live test (2) and its reader, mission and hook tests (22) all
+PASS. That is ZAICODE's code reading SAIPEN, not a ZAICODE agent session.
 
 Session identity, by source:
 - Claude Code: `CLAUDE_CODE_SESSION_ID` equals the hook's `session_id`
