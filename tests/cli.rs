@@ -2136,6 +2136,14 @@ fn migrate_refuses_competing_or_live_data_and_resumes_after_a_crash() {
     assert_ne!(code(&o), 0);
     assert!(out(&o).contains("8.x") && p.root.join(".saipen0").is_dir(), "{}", out(&o));
 
+    // An 8.x project nested in a SAIPEN project is migrated itself, not its parent.
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    p.write("sub/.saipen/STATE.md", "nested 8.x\n");
+    age(&p.root.join("sub/.saipen"));
+    let o = p.cmd(&["migrate"]).current_dir(p.root.join("sub")).env("USERPROFILE", p.root.join("fake-home")).env("HOME", p.root.join("fake-home")).output().unwrap();
+    assert!(out(&o).contains("layout: legacy") && out(&o).contains("sub"), "{}", out(&o));
+
     // The user's home folder: its .saipen0/ is the SAIPEN home, its .saipen/
     // the 8.x home. Never migrated as a project.
     let p = Proj::new(false);

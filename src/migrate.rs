@@ -55,7 +55,7 @@ pub fn run(root: &Path, apply: bool) -> Result<Outcome, String> {
         ));
     }
     let lay = store::layout(root);
-    let mut o = format!("layout: {}\n", lay.name());
+    let mut o = format!("project: {}\nlayout: {}\n", root.display(), lay.name());
     let parked = root.join(store::DIR).join(LEGACY);
     match &lay {
         Layout::Plain => {
