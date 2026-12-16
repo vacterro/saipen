@@ -349,7 +349,9 @@ promotes what is still true with `saipen remember`, then deletes the folder;
 until then the brief and a bare `cc` name the waiting candidates, as material
 and never as instructions. Receipts, logs and protocol bookkeeping stay in the
 archive. Active user requests
-(`intake/active`) come along verbatim, so unfinished goals are not lost. Each
+(`intake/active`) come along verbatim, so unfinished goals are not lost;
+`open-work.md` gives each one the board state of the tickets it names, and
+one whose tickets are all done is marked finished, never to be reopened. Each
 run replaces the previous candidates (kept once as `legacy.prev`) and lists
 every skipped file with the reason. Both generations can live in one project:
 8.x uses an unmarked `.saipen/`, `SAIPEN_HOME` and `tools/saipen.py`; 0.0.1

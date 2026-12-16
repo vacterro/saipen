@@ -10,7 +10,7 @@
 //! Every file that is not copied is listed with the reason.
 
 use crate::store::{self, Store};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -128,8 +128,34 @@ pub fn import(st: &Store, from: &Path) -> Result<Report, String> {
         out.copy(src, &rel, &target)?;
     }
 
+    // The board, once: its open rows, and the section of every ticket it lists.
+    let mut open = String::new();
+    let mut ticket_state: HashMap<String, String> = HashMap::new();
+    if let Some(board) = store::read_text(&from.join("BOARD.md")) {
+        let mut section = String::new();
+        for line in board.lines() {
+            if let Some(h) = line.strip_prefix("## ") {
+                section = h.trim().to_uppercase();
+                continue;
+            }
+            let row = line.trim_start();
+            if !(row.starts_with("- ") || row.starts_with("| T-") || row.starts_with("|T-")) {
+                continue;
+            }
+            let head: String = row.chars().take(40).collect();
+            for t in ticket_ids(&head) {
+                ticket_state.entry(t).or_insert_with(|| section.split_whitespace().next().unwrap_or("").to_string());
+            }
+            if ["TODO", "DOING", "BLOCKED"].iter().any(|s| section.starts_with(s)) {
+                let short: String = row.chars().take(240).collect();
+                open.push_str(&format!("[{}] {}\n", section, short));
+            }
+        }
+    }
+
     // Unfinished user requests: the verbatim text of every active intake
-    // source. These are the goals 8.x had not finished.
+    // source. These are the goals 8.x had not finished, unless the tickets
+    // they name are done on the board: each line says which.
     let active = from.join("intake").join("active");
     let linked = store::is_link(&from.join("intake")) || store::is_link(&active);
     let mut requests: Vec<PathBuf> = if linked {
@@ -154,31 +180,24 @@ pub fn import(st: &Store, from: &Path) -> Result<Report, String> {
                 .map(|l| l.trim().trim_start_matches('#').trim().to_string())
                 .find(|l| !l.is_empty())
                 .unwrap_or_default();
-            let received = store::read_text(&src.with_extension("meta.json"))
-                .and_then(|t| crate::json::parse(&t).ok())
-                .and_then(|j| j.str_of("received_at").map(|s| s.chars().take(10).collect::<String>()))
-                .unwrap_or_else(|| "?".into());
-            req_index.push_str(&format!("- {} ({}): {}\n", name, received, first.chars().take(160).collect::<String>()));
+            let meta = store::read_text(&src.with_extension("meta.json")).and_then(|t| crate::json::parse(&t).ok());
+            let received = meta.as_ref().and_then(|j| j.str_of("received_at").map(|s| s.chars().take(10).collect::<String>())).unwrap_or_else(|| "?".into());
+            let linked: Vec<String> = match meta.as_ref().and_then(|j| j.get("linked_work")) {
+                Some(crate::json::J::Str(s)) => ticket_ids(s),
+                Some(crate::json::J::Arr(a)) => a.iter().filter_map(|x| if let crate::json::J::Str(s) = x { Some(ticket_ids(s)) } else { None }).flatten().collect(),
+                _ => Vec::new(),
+            };
+            let states: Vec<String> = linked.iter().map(|t| format!("{} {}", t, ticket_state.get(t).map(String::as_str).filter(|s| !s.is_empty()).unwrap_or("not on the board"))).collect();
+            let finished = !linked.is_empty() && linked.iter().all(|t| ticket_state.get(t).is_some_and(|s| s == "DONE"));
+            let note = match (states.is_empty(), finished) {
+                (true, _) => String::new(),
+                (false, true) => format!(" [{}: finished on the 8.x board, never reopened]", states.join(", ")),
+                (false, false) => format!(" [{}]", states.join(", ")),
+            };
+            req_index.push_str(&format!("- {} ({}): {}{}\n", name, received, first.chars().take(160).collect::<String>(), note));
         }
     }
 
-    // Unfinished work: open rows of BOARD.md, titles only.
-    let mut open = String::new();
-    if let Some(board) = store::read_text(&from.join("BOARD.md")) {
-        let mut section = String::new();
-        for line in board.lines() {
-            if let Some(h) = line.strip_prefix("## ") {
-                section = h.trim().to_uppercase();
-                continue;
-            }
-            let live = ["TODO", "DOING", "BLOCKED"].iter().any(|s| section.starts_with(s));
-            let row = line.trim_start();
-            if live && (row.starts_with("- ") || row.starts_with("| T-") || row.starts_with("|T-")) {
-                let short: String = row.chars().take(240).collect();
-                open.push_str(&format!("[{}] {}\n", section, short));
-            }
-        }
-    }
     if !open.is_empty() || !req_index.is_empty() {
         let mut text = String::from("# Open legacy work\n\n");
         if !open.is_empty() {
@@ -226,6 +245,24 @@ pub fn import(st: &Store, from: &Path) -> Result<Report, String> {
     }
     store::patient(|| fs::rename(&fresh, &dest)).map_err(|e| format!("cannot publish the import: {}", e))?;
     Ok(out.rep)
+}
+
+/// The ticket ids (`T-<digits>`) in a text, in order.
+fn ticket_ids(s: &str) -> Vec<String> {
+    let b = s.as_bytes();
+    let mut ids = Vec::new();
+    let mut i = 0;
+    while i + 2 < b.len() {
+        let starts = b[i] == b'T' && b[i + 1] == b'-' && (i == 0 || !b[i - 1].is_ascii_alphanumeric());
+        let digits = b[i + 2..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if starts && digits > 0 && b.get(i + 2 + digits).is_none_or(|c| !c.is_ascii_alphanumeric()) {
+            ids.push(s[i..i + 2 + digits].to_string());
+            i += 2 + digits;
+        } else {
+            i += 1;
+        }
+    }
+    ids
 }
 
 fn collect_md(dir: &Path, out: &mut Vec<PathBuf>, depth: usize, skipped: &mut Vec<String>, from: &Path) {

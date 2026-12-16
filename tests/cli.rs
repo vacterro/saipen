@@ -724,6 +724,14 @@ fn import_legacy_reports_skips_avoids_collisions_and_keeps_requests() {
     p.write(".saipen/KNOWLEDGE/big.md", &"x".repeat(300 * 1024));
     p.write(".saipen/intake/active/SRC-007.md", "# Port the HUD to DDS\nfull user request text\n");
     p.write(".saipen/intake/active/SRC-007.meta.json", "{\"received_at\":\"2026-11-02T10:00:00Z\"}");
+    // requests that name tickets: done on the board, open on it, not on it
+    p.write(".saipen/BOARD.md", "## DOING\n\n## BLOCKED\n- [ ] T-20 waits on the vendor (after T-13)\n\n## DONE (last 50)\n- [x] T-13 HUD port shipped\n- [x] T-21 parser\n");
+    p.write(".saipen/intake/active/SRC-008.md", "# Ship the HUD port\n");
+    p.write(".saipen/intake/active/SRC-008.meta.json", "{\"received_at\":\"2026-11-03T10:00:00Z\",\"linked_work\":\"T-13\"}");
+    p.write(".saipen/intake/active/SRC-009.md", "# Two things\n");
+    p.write(".saipen/intake/active/SRC-009.meta.json", "{\"received_at\":\"2026-11-04T10:00:00Z\",\"linked_work\":[\"T-21\",\"T-20\"]}");
+    p.write(".saipen/intake/active/SRC-010.md", "# Lost ticket\n");
+    p.write(".saipen/intake/active/SRC-010.meta.json", "{\"received_at\":\"2026-11-05T10:00:00Z\",\"linked_work\":\"T-99\"}");
     p.write(".saipen/KNOWLEDGE/gone.md", "will be removed\n");
     p.ok(&["init"]);
     let o = p.ok(&["import-legacy"]);
@@ -733,7 +741,12 @@ fn import_legacy_reports_skips_avoids_collisions_and_keeps_requests() {
     assert_eq!(p.read(&format!("{}KNOWLEDGE__a__b-2.md", dest)), "flat b\n");
     assert!(p.read(&format!("{}request__SRC-007.md", dest)).contains("full user request text"));
     let open = p.read(&format!("{}open-work.md", dest));
-    assert!(open.contains("SRC-007.md (2026-11-02): Port the HUD to DDS"), "{}", open);
+    assert!(open.contains("SRC-007.md (2026-11-02): Port the HUD to DDS\n"), "{}", open);
+    // finished work is marked, never offered as open
+    assert!(open.contains("SRC-008.md (2026-11-03): Ship the HUD port [T-13 DONE: finished on the 8.x board, never reopened]\n"), "{}", open);
+    assert!(open.contains("SRC-009.md (2026-11-04): Two things [T-21 DONE, T-20 BLOCKED]\n"), "{}", open);
+    assert!(open.contains("SRC-010.md (2026-11-05): Lost ticket [T-99 not on the board]\n"), "{}", open);
+    assert!(open.contains("[BLOCKED] - [ ] T-20 waits on the vendor (after T-13)\n") && !open.contains("HUD port shipped"), "{}", open);
     assert!(p.read(&format!("{}INDEX.md", dest)).contains("SKIPPED KNOWLEDGE/big.md"));
     // a second run never mixes with files from the first
     fs::remove_file(p.root.join(".saipen/KNOWLEDGE/gone.md")).unwrap();

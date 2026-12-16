@@ -164,7 +164,9 @@ passed. Results:
     Committing that is each owner's step.
 - **Recovered work**: 41 projects got `.saipen/import/legacy/`:
   - `open-work.md`: the board's TODO/DOING/BLOCKED items and the active
-    requests (`intake/active`), never a done ticket;
+    requests (`intake/active`), never a done ticket. Since 2026-12-16 each
+    request names the board state of its linked tickets; one whose tickets
+    are all done is marked finished, never to be reopened;
   - the request texts, knowledge, IDENTITY and the last 8.x state.
 
   `saipen init --claude` wired the three hooks in all 42 (a new
@@ -178,7 +180,15 @@ passed. Results:
   stays material until the project shows it unfinished (ProTrail: 2 blocked
   tickets and 21 active requests; SRC-001 names T-013, which the 8.x board
   marks done, so the review must check before acting). Checked on copies of
-  _BZ_ODF_SHAMAN, ProTrail and _SAIPAL.
+  _BZ_ODF_SHAMAN, ProTrail and _SAIPAL. A read-only scan of the imports
+  (2026-12-16T21:30Z) found 107 active requests in 20 projects: 56 name only
+  tickets the 8.x board marks done (ProTrail 20 of 21, _SAIPAL 14 of 15,
+  _SAIMASTER 13 of 14, _BZ_XSI_MSH_FBX_CONVERTER 3, _SAICODE 3, __TERMISAI,
+  _SAIRELAY and _PROBLIP 1 each). The 19 imported `open-work.md` files
+  that list requests with tickets now carry the same per-request note as a
+  new import: 53 requests are marked finished (a request the import skipped,
+  with its reason in `INDEX.md`, has no line to mark). The originals are
+  kept in the private `audit/evidence/20261216/openwork-orig/`.
 - **19 skipped as active**: an 8.x or 0.x store written in the last 6 h, a
   Claude session here in the last 3 h, or a ZAICODE session naming the
   folder in the last 3 h.
