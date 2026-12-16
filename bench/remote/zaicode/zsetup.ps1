@@ -45,7 +45,9 @@ New-Item -ItemType Directory -Force $p | Out-Null
 Set-Location -LiteralPath $p
 git init -q; git config user.email t@example.invalid; git config user.name t
 if ($Hooks -eq 'project') { & $Exe init --claude } else { & $Exe init }
-Add-Content -LiteralPath .saipen0\checks 'python -m unittest -q' -Encoding utf8
+# init makes the canonical .saipen/ (format marker) since d7bf84ac9; older binaries make .saipen0/
+$store = if (Test-Path -LiteralPath .saipen\format) { '.saipen' } elseif (Test-Path -LiteralPath .saipen0) { '.saipen0' } else { throw "saipen init made no store in $p" }
+Add-Content -LiteralPath (Join-Path $store 'checks') 'python -m unittest -q' -Encoding utf8
 if ($Tasks -eq '3') {
   & $Exe task add "calc add" --do "calc.py: add(a, b) returns a + b"
   & $Exe task add "calc mul" --do "calc.py: mul(a, b) returns a * b"

@@ -101,7 +101,10 @@ pub fn run(root: &Path, apply: bool) -> Result<Outcome, String> {
     let legacy_now = legacy_src.clone().or_else(|| [parked.clone(), leg_after.clone()].into_iter().find(|p| p.is_dir()));
     let retain_pending = legacy_now.as_ref().is_some_and(|d| !complete(d));
     if let (Some(d), true) = (&legacy_now, retain_pending) {
-        let plan = classify(d, root);
+        let plan = match classify(d, root) {
+            Ok(plan) => plan,
+            Err(why) => return Ok(refused(o, &why)),
+        };
         o.push_str(&format!("- {}\n", plan.summary()));
     }
     let import_pending = legacy_now.as_ref().is_some_and(|d| (d.join("STATE.md").is_file() || d.join("KNOWLEDGE").is_dir()) && !imported(d))
@@ -241,7 +244,7 @@ pub fn run(root: &Path, apply: bool) -> Result<Outcome, String> {
         }
         ignore_legacy(&canon)?;
         if !complete(&leg_after) {
-            let plan = classify(&leg_after, root);
+            let plan = classify(&leg_after, root)?;
             o.push_str(&plan.apply(&leg_after)?);
         }
         if !canon.path("import").join("legacy").exists()
@@ -699,7 +702,7 @@ fn keeps(rel: &str, size: u64) -> bool {
     note()
 }
 
-fn classify(leg: &Path, root: &Path) -> Retention {
+fn classify(leg: &Path, root: &Path) -> Result<Retention, String> {
     let (all, links) = walk_store(leg);
     let mut r = Retention { keep: Vec::new(), drop: Vec::new(), committed: HashSet::new(), changed: 0, links };
     for (rel, size) in all {
@@ -713,40 +716,76 @@ fn classify(leg: &Path, root: &Path) -> Retention {
         }
     }
     // Tracked is not committed: only bytes equal to the last commit's are
-    // in history. A tracked file changed since is kept.
-    let (committed, tracked) = committed(root, leg, &r.drop);
+    // in history. A tracked file changed since, or staged, is kept.
+    let (committed, tracked) = committed(root, leg, &r.drop)?;
     let (gone, kept): (Vec<_>, Vec<_>) = r.drop.drain(..).partition(|(rel, _)| committed.contains(rel) || !tracked.contains(rel));
     r.changed = kept.len();
     r.keep.extend(kept);
     r.keep.sort();
     r.drop = gone;
     r.committed = committed;
-    r
+    Ok(r)
 }
 
-/// Of the files `drop` names, which git tracks at `.saipen/<rel>` in HEAD,
-/// and which of those hold on disk exactly what HEAD holds (raw, or after
-/// git's own line-ending filters). Both empty outside a repository.
-fn committed(root: &Path, leg: &Path, drop: &[(String, u64)]) -> (HashSet<String>, HashSet<String>) {
-    let none = (HashSet::new(), HashSet::new());
-    let Ok(o) = std::process::Command::new("git").arg("-C").arg(root).args(["ls-tree", "-r", "-z", "HEAD", "--", ".saipen"]).output() else {
-        return none;
+/// Of the files `drop` names: which git tracks at `.saipen/<rel>`, in HEAD
+/// or in the index, and which of those history keeps as they are: in HEAD,
+/// the index holding HEAD's blob or nothing (a staged removal), and on disk
+/// exactly what HEAD holds (raw, or after git's own line-ending filters).
+/// A file only staged (also before the first commit) or with a staged
+/// change is unique work. Both empty outside a repository; inside one that
+/// git cannot read, an error: committed cannot be told from uncommitted.
+fn committed(root: &Path, leg: &Path, drop: &[(String, u64)]) -> Result<(HashSet<String>, HashSet<String>), String> {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git").arg("-C").arg(root).args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()
     };
-    if !o.status.success() {
-        return none;
+    // (meta fields, path under .saipen/) of each NUL-terminated record
+    let records = |out: &[u8]| -> Vec<(Vec<String>, String)> {
+        String::from_utf8_lossy(out)
+            .split('\0')
+            .filter_map(|rec| {
+                let (meta, path) = rec.split_once('\t')?;
+                Some((meta.split(' ').map(str::to_string).collect(), path.strip_prefix(".saipen/")?.to_string()))
+            })
+            .collect()
+    };
+    let unreadable = |what: &str| {
+        Err(format!(
+            "{} is inside a git repository, but `git {}` fails there (git missing, safe.directory, a damaged repository?): committed files cannot be told from uncommitted ones, so nothing was deleted; make git work here, then run again",
+            root.display(),
+            what
+        ))
+    };
+    // The index first: it tracks files before the first commit too.
+    let mut index: HashMap<String, String> = HashMap::new();
+    match git(&["ls-files", "-s", "-z", "--", ".saipen"]) {
+        Some(o) if o.status.success() => {
+            for (m, rel) in records(&o.stdout) {
+                // "<mode> <blob> <stage>"; a path in conflict (stages 1-3) is never HEAD's
+                let blob = if m.get(2).map(String::as_str) == Some("0") { m.get(1).cloned().unwrap_or_default() } else { "unmerged".into() };
+                index.entry(rel).and_modify(|b| *b = "unmerged".into()).or_insert(blob);
+            }
+        }
+        _ if root.ancestors().any(|d| d.join(".git").exists()) => return unreadable("ls-files"),
+        _ => return Ok((HashSet::new(), HashSet::new())),
     }
     let mut head: HashMap<String, String> = HashMap::new();
-    for rec in String::from_utf8_lossy(&o.stdout).split('\0') {
-        let Some((meta, path)) = rec.split_once('\t') else { continue };
-        let m: Vec<&str> = meta.split(' ').collect();
-        if let (Some(&"blob"), Some(sha), Some(rel)) = (m.get(1), m.get(2), path.strip_prefix(".saipen/")) {
-            head.insert(rel.to_string(), sha.to_string());
+    match git(&["ls-tree", "-r", "-z", "HEAD", "--", ".saipen"]) {
+        Some(o) if o.status.success() => {
+            for (m, rel) in records(&o.stdout) {
+                // "<mode> <type> <object>": a submodule is no file of the store
+                if m.get(1).map(String::as_str) == Some("blob") {
+                    head.insert(rel, m.get(2).cloned().unwrap_or_default());
+                }
+            }
         }
+        // no HEAD yet: nothing is committed, the index alone tracks
+        _ if git(&["rev-parse", "-q", "--verify", "HEAD"]).is_some_and(|o| o.status.code() == Some(1)) => {}
+        _ => return unreadable("ls-tree HEAD"),
     }
-    let cands: Vec<&String> = drop.iter().map(|x| &x.0).filter(|r| head.contains_key(*r)).collect();
-    let tracked: HashSet<String> = cands.iter().map(|r| r.to_string()).collect();
+    let tracked: HashSet<String> = drop.iter().map(|x| &x.0).filter(|r| head.contains_key(*r) || index.contains_key(*r)).cloned().collect();
+    let cands: Vec<&String> = drop.iter().map(|x| &x.0).filter(|r| head.get(*r).is_some_and(|h| index.get(*r).is_none_or(|i| i == h))).collect();
     if cands.is_empty() {
-        return (HashSet::new(), tracked);
+        return Ok((HashSet::new(), tracked));
     }
     let paths: String = cands.iter().map(|r| format!("{}\n", leg.join(r).display())).collect();
     let hash = |filters: bool| -> Vec<String> {
@@ -777,7 +816,7 @@ fn committed(root: &Path, leg: &Path, drop: &[(String, u64)]) -> (HashSet<String
             same.insert(rel.to_string());
         }
     }
-    (same, tracked)
+    Ok((same, tracked))
 }
 
 impl Retention {

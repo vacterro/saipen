@@ -386,8 +386,10 @@ there is one writable store at every moment:
    other top-level 8.x files, `KNOWLEDGE/`, `intake/`, and notes (`.md`,
    `.txt` up to 256 KB) anywhere else. Backups, caches, locks, logs,
    receipts, audio and other generated output go. Only a file whose bytes
-   equal the last commit's is in git history: a tracked file changed since
-   is unique work and is kept. Links and junctions are left as they are and
+   equal the last commit's, with nothing else staged for it, is in git
+   history: a tracked file changed since, a file only staged (also before
+   the first commit) and one with a staged change are unique work and are
+   kept. Links and junctions are left as they are and
    never followed. `legacy-8x/RETENTION.md` lists every discarded file; it
    is read back, and every file to keep checked, before anything is deleted.
    What is kept is meant to fit 100 MB; more is reported as an exception
@@ -414,6 +416,9 @@ too) while
   the store names a running process: quiet files alone do not prove a
   session ended;
 - `.saipen/` or `.saipen0/` is itself a link to another place;
+- the project is inside a git repository that git cannot read here (git
+  missing, `safe.directory`, a damaged repository): committed files cannot
+  be told from uncommitted ones;
 - a `legacy-8x/` already exists, or a stray `.saipen0/` beside `.saipen/`
   holds a different version of a file, or one that cannot be read (files
   the store lacks move in; identical ones go; `.gitignore` and `said.jsonl`

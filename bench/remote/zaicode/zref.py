@@ -48,7 +48,7 @@ print(json.dumps(out))
 '''
 CORRECT = {"add": "a + b", "sub": "a - b", "mul": "a * b", "div": "a / b"}
 MUTANTS = ["add", "sub", "mul", "div", "div_zero"]
-SKIP = shutil.ignore_patterns(".git", ".saipen0", ".claude", ".zcode", "__pycache__", "calc.py")
+SKIP = shutil.ignore_patterns(".git", ".saipen", ".saipen0", ".claude", ".zcode", "__pycache__", "calc.py")
 
 
 def calc_source(wrong=None):

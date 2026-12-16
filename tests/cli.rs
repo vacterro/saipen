@@ -2334,6 +2334,55 @@ fn migrate_keeps_changed_tracked_files_and_never_follows_links() {
 }
 
 #[test]
+fn migrate_keeps_staged_files_and_refuses_a_repository_git_cannot_read() {
+    // HEAD is not all git keeps: a file only staged, or with a staged change
+    // while its working copy is back at HEAD's bytes, is in no commit. An
+    // unchanged committed file still goes.
+    let p = Proj::new(true);
+    legacy_store(&p);
+    p.git(&["add", "-A"]);
+    p.git(&["commit", "-qm", "8.x store"]);
+    p.write(".saipen/runs/r9/new.wav", "staged only");
+    p.git(&["add", ".saipen/runs/r9/new.wav"]);
+    p.write(".saipen/evidence/run-1/out.wav", "staged change");
+    p.git(&["add", ".saipen/evidence/run-1/out.wav"]);
+    p.write(".saipen/evidence/run-1/out.wav", "RIFF....");
+    age(&p.root.join(".saipen"));
+    let o = migrate(&p, &["--apply"]);
+    assert_eq!(code(&o), 0, "{}", out(&o));
+    let l = ".saipen/legacy-8x/";
+    assert_eq!(p.read(&format!("{l}runs/r9/new.wav")), "staged only", "a staged-only file is kept");
+    assert_eq!(p.read(&format!("{l}evidence/run-1/out.wav")), "RIFF....", "a file with a staged change is kept");
+    assert!(!p.root.join(l).join("t1257-full-pytest.pid").exists(), "an unchanged committed file still goes");
+    let r = p.read(&format!("{l}RETENTION.md"));
+    assert!(r.contains("t1257-full-pytest.pid\t8\tcommitted") && r.contains("2 tracked files changed since the last commit: kept"), "{}", r);
+
+    // Before the first commit only the index tracks: a staged file stays.
+    let p = Proj::new(true);
+    legacy_store(&p);
+    p.git(&["add", ".saipen/t1257-full-pytest.pid"]);
+    let o = migrate(&p, &["--apply"]);
+    assert_eq!(code(&o), 0, "{}", out(&o));
+    assert_eq!(p.read(".saipen/legacy-8x/t1257-full-pytest.pid"), "4194399\n", "staged before the first commit: kept");
+    assert!(!p.root.join(".saipen/legacy-8x/recovery/20260721-STATE.md").exists(), "an untracked file of a dropped kind goes");
+
+    // A repository git cannot read: refused before any change, dry run too.
+    let p = Proj::new(true);
+    legacy_store(&p);
+    p.git(&["add", "-A"]);
+    p.git(&["commit", "-qm", "8.x store"]);
+    let home = p.root.join("fake-home");
+    fs::create_dir_all(&home).unwrap();
+    for args in [&["migrate"][..], &["migrate", "--apply"]] {
+        let o = p.cmd(args).env("USERPROFILE", &home).env("HOME", &home).env("GIT_DIR", p.root.join("no-such-git-dir")).output().unwrap();
+        assert_eq!(code(&o), 3, "{}", out(&o));
+        assert!(out(&o).contains("cannot be told from uncommitted"), "{}", out(&o));
+    }
+    assert_eq!(p.read(".saipen/STATE.md"), "task: T-9\n", "nothing changed");
+    assert!(!p.root.join(".saipen/legacy-8x").exists() && !p.root.join(".saipen/format").exists());
+}
+
+#[test]
 fn migrate_waits_while_an_8x_process_may_work_here() {
     // Quiet files do not prove a session ended: a running 8.x command for
     // this project, or a live pid in the store's pid files, refuses the run.
