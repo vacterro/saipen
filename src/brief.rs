@@ -223,7 +223,10 @@ new non-trivial logic gets a test. Say what you deliberately left out.\n",
         o.push_str(&format!("- Reply language: {}, whatever language the user writes in, unless the user asks otherwise.\n", l));
     }
     if let Some(n) = pr.get("max_lines").and_then(|n| n.parse::<u32>().ok()) {
-        o.push_str(&format!("- Chat prose: at most {} lines unless the user asks for depth.\n", n));
+        o.push_str(&format!(
+            "- Routine chat reports: at most {} lines. Code, diagnostics, necessary evidence, handoffs and explanations the user asks for are never cut to fit.\n",
+            n
+        ));
     }
     for w in &pr.warnings {
         o.push_str(&format!("- Ignored, fix the file: {}\n", w));

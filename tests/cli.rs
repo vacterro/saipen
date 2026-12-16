@@ -701,6 +701,9 @@ fn generation_homes_do_not_mix() {
     let b = out(&o);
     assert!(b.contains("NEW VOICE") && !b.contains("LEGACY VOICE"), "{}", b);
     assert!(b.contains("Reply language: et") && b.contains("at most 6 lines"), "{}", b);
+    // The cap is for routine reports: it never cuts what the work needs.
+    let cap = b.lines().find(|l| l.contains("at most 6 lines")).unwrap();
+    assert!(cap.contains("Routine") && cap.contains("diagnostics") && cap.contains("evidence") && cap.contains("handoffs"), "{}", cap);
     let o = p.cmd(&["brief"]).env("SAIPEN_HOME", p.root.join("legacy-home")).output().unwrap();
     assert!(!out(&o).contains("LEGACY VOICE"), "SAIPEN_HOME belongs to 8.x and is ignored");
 }

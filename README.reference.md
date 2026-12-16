@@ -189,7 +189,7 @@ communication: full              # normal | light | full | ultra
 personality: ded                 # none | ded
 principles: rust-first, quality-over-time, evidence-first, yagni-kiss
 reply_language: auto             # or a language, e.g. ru
-max_lines: 12                    # optional cap on chat prose
+max_lines: 12                    # optional cap on routine chat reports
 ---
 Optional free text: your own voice, in your words.
 ```
@@ -207,6 +207,8 @@ Optional free text: your own voice, in your words.
   turns it off for the session.
 - **personality: ded**: a direct, witty, skeptical old hand
   ([styles/ded.md](styles/ded.md)); chat only.
+- **max_lines**: caps routine chat reports only; code, diagnostics, necessary
+  evidence, handoffs and explanations the user asks for are never cut to fit.
 - **principles**: Rust first (port a legacy part only with verified parity,
   for example with [rust-anything](https://github.com/erkamyaman/rust-anything)),
   quality over time, evidence first, YAGNI and KISS.
