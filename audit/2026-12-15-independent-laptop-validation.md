@@ -408,6 +408,89 @@ So the desktop carries a bare `cc` to the end once ZAICODE reads the hooks
 and lets the `cc` through. Z2, the rerun on ZAICODE's own commit, waits for
 its owner.
 
+## Z2 acceptance, made strict (XXIX)
+
+### The scenario Z verifier accepted incomplete work
+
+The verifier embedded in `scenario_z.sh` judged the tasks the run happened to
+register (`all(v == "done" for v in tasks.values())`), the tests by the text
+`unittest exit 0`, ownership as `owners == {session}` (so `{None} == {None}`
+passed), and never the ownership of the desktop stage's tasks. Reproduced
+with a synthetic run: one task done of five, `Ran 0 tests` with exit 0, every
+hook outcome as expected: **10 of 10 PASS, exit 0**.
+
+Now `bench/remote/zaicode/zverify.py` judges from expectations of its own
+and `zaicode/zref.py` checks each project on the test machine after the
+stage, independent of what the model or its tests claim:
+
+| what | how |
+|---|---|
+| the work | T1-T5 by id: title, dependencies (T5 after T1-T4), done with evidence; a missing or extra task fails |
+| ownership | every expected task names the session that ran the stage, and that session id is not empty |
+| implementation | calc.py against reference cases the agents never saw (add, sub, mul, div, the ValueError) |
+| tests | the project's suite runs at least one test and passes; it passes against a correct calc.py written by zref and fails against each of five wrong ones |
+| what ran | the SAIPEN binary's sha256 in every stage equals `SAIPEN_ZEXE_SHA256`; the ZAICODE CLI is the bundle `zaicode_build.sh` built from `ZAICODE_COMMIT` (its record `ok`, the bundle's sha256 unchanged since) |
+| trust | before the grant, the runtime reports the project's hooks as pending trust (blocked); AE runs them on the persistent grant |
+| no needless continuation | E (headless) and the new AE (app-server, no new trust grant): bare `cc` with nothing left runs the hooks, is never blocked, changes nothing |
+
+Its controls (`python -m unittest test_zverify.py`, 21) include that
+negative control, now rejected on the tasks, their ownership and the tests;
+a lost task, a wrong dependency, done without evidence, code failing the
+reference, tests that miss a function, zero tests reported as OK, no session
+owner, the wrong or no SAIPEN hash, no or a failed or a changed ZAICODE build,
+continuation after the work is done, too few continuations, and an empty run
+directory (all checks fail, no crash). zref itself runs on real projects in
+the controls. The earlier verifier's own suite (`test_verify.py`) still passes.
+
+zref on the projects the earlier runs left on the laptop: P1 and P1-A (the
+patched copy) and B1 (headless): reference 5 of 5, the suites ran 4, 5 and 15
+tests and caught all five wrong implementations. B1-A (the desktop `cc` that
+ZAICODE refused): nothing implemented, no test (exit 5). The new verifier
+gives P1 13 of 20: it has no build record, no binary hash, no independent
+results and no AE stage, so P1 stays what it was, experimental evidence on a
+patched copy, not acceptance of ZAICODE's commit.
+
+### Build evidence
+
+`zaicode_build.sh` accepted a build when the output had a line
+`bundle: C:...`, which `zbuild.ps1` printed whenever the file existed,
+whatever the steps' exit codes; `scp` exit codes were lost in a pipe, so a
+failed transfer could rebuild an older archive already on the machine. Now:
+
+- the controller sends the archive's sha256; `zbuild.ps1` refuses an archive
+  that differs, removes the previous tree, record and logs of that commit
+  (or fails), and writes `zcode-<sha9>.build.json`: `failed` first, `ok` only
+  when extraction, `pnpm install`, the CLI build and the bootstrap typecheck
+  all exited 0 and the bundle is newer than the attempt. Its last line is
+  `result: ok|failed`, its exit code 0 or 1.
+- `zaicode_build.sh` stops with exit 1 on a failed archive, transfer or remote
+  exit, and accepts only `result: ok` as the last line.
+- `scenario_z.sh` takes `ZAICODE_COMMIT`, reads that record and the bundle's
+  current sha256 (`zprov.ps1`) and requires `SAIPEN_ZEXE_SHA256`.
+
+`zbuild.ps1` under Windows PowerShell 5.1 with stub pnpm and node, every
+path: success (exit 0, record ok); install, build and typecheck failures; no
+bundle; a bundle older than the attempt (shipped in the archive); a wrong
+archive hash; no archive; a corrupt archive; a leftover file in an earlier
+tree (removed): each failure exit 1 with the reason in the record. The first
+run of the matrix found a crash on a step that prints nothing; it failed
+closed (`result: failed`) and was fixed. On the laptop, ZAICODE's committed
+HEAD aba280353 through `zaicode_build.sh`: the archive's sha256 matched,
+extraction 112 s, install exit 0, build exit 2 (the TS2305 x3 of addendum
+3), record `failed`, `result: failed`, script exit 1: the build stops there
+and no scenario can run on it.
+
+### Z2 waits for ZAICODE
+
+Z2 runs on the commit ZAICODE's owner makes for addenda 3, 4, 4b and 5. They
+are in its inbox, with a XXIX note (20261216-094535) on what Z2 checks and how
+to signal the commit (archive them with a Result naming it). ZAICODE's pin
+(sha256 ae9ed871...) is the current SAIPEN: no source change since
+658e8964e. No watcher runs: the next step is SAIPEN task T1 (blocked on that
+commit), with the exact commands. A and AE are the app-server (the desktop's
+protocol child); the packaged desktop GUI and an installed release are
+separate checks, reported apart when run.
+
 ## Limits of this validation
 
 - **Claude Code sessions on this machine are not part of the validation**:
@@ -425,11 +508,12 @@ its owner.
   design (tested in the CLI suite, documented); host-account switching
   within one OS account keeps it.
 - **ZAICODE**: one model; the desktop's app-server driven by a minimal
-  host (`zapp.py`), not by the desktop app itself. As committed, the
-  production hook layout runs nothing until ZAICODE's loader reads
-  `.claude/settings.local.json` (addendum 4), and the desktop refuses a bare
-  `cc` in a `.saipen0/` project (addendum 5). Its committed tree builds only
-  with two uncommitted files (addendum 3).
+  host (`zapp.py`), not by the desktop GUI, and no installed release. As
+  committed (aba280353), the tree does not build (addendum 3), the
+  production hook layout runs nothing (addendum 4) and the desktop refuses a
+  bare `cc` in a `.saipen0/` project (addendum 5). Every live ZAICODE result
+  above is on a copy with uncommitted or proposed files: experimental
+  evidence, not acceptance. Z2 on ZAICODE's corrected commit is pending.
 - Not tested: Windows Sandbox or virtual machines, Windows 10, ARM64, Linux,
   macOS, a real network drive or USB stick (a local SMB share and a FAT32 VHD
   stood in), loss of the SSH link mid-command, days-long operation.
