@@ -53,7 +53,10 @@ It drives a Windows test machine over OpenSSH from a controller machine.
   event stream).
   Prerequisite on the test machine: Node 24, a ZAICODE tree from
   `git archive`, `pnpm install --frozen-lockfile --ignore-scripts`, then
-  `pnpm --filter "@zcode/cli..." run build`.
+  `pnpm --filter "@zcode/cli..." run build`. `zaicode_build.sh <commit>`
+  does this for one exact commit of `ZAICODE_REPO` (remote side
+  `zaicode/zbuild.ps1`, each step's log kept next to the tree) and prints the
+  `ZAICODE_TREE` and `ZAICODE_CJS` that point `scenario_z.sh` at it.
 - `stress.ps1`: inbox, memory and checkpoint races, crash leftovers and hook
   cost on NTFS, a UNC path and FAT32 (no hard links). Run it on the test machine.
 - `tester_scenario.ps1`: CLEAR + `cc`, uninstall, repair, reinstall and

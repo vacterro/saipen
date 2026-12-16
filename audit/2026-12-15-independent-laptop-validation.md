@@ -351,6 +351,11 @@ committed. Its export line is also uncommitted. From a clean archive:
 | load continue-owner.ts | SyntaxError: no export named 'managedSuiteFromEnv' | loads |
 | zaicodeSaipen0Live | 0 of 1 | 2 of 2 |
 
+`bench/remote/zaicode_build.sh aba280353` repeats this from the commit
+alone: install exit 0, `pnpm --filter "@zcode/cli..." run build` exit 2 (the
+same TS2305 x3), no bundle. A ZAICODE commit is rerun with that script, then
+`scenario_z.sh` with the `ZAICODE_TREE`/`ZAICODE_CJS` it prints.
+
 Every live run above used aba280353 plus those two files. ZAICODE's other
 SAIPEN tests pass from the clean archive: services 31 of 32 (the one above),
 shared 3, adapters 3, core 7 (including addendum 2's 4), against its pinned
