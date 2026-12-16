@@ -14,7 +14,7 @@
 
 use crate::legacy;
 use crate::store::{self, Layout, Store};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -62,6 +62,11 @@ pub fn run(root: &Path, apply: bool) -> Result<Outcome, String> {
     }
     let lay = store::layout(root);
     let mut o = format!("project: {}\nlayout: {}\n", root.display(), lay.name());
+    for name in [store::CANONICAL, store::DIR] {
+        if store::is_link(&root.join(name)) {
+            return Ok(refused(o, &format!("{}/ is a link to another place: migrate never moves or trims data outside the project; nothing was changed", name)));
+        }
+    }
     let parked = root.join(store::DIR).join(LEGACY);
     match &lay {
         Layout::Plain => {
@@ -150,6 +155,22 @@ pub fn run(root: &Path, apply: bool) -> Result<Outcome, String> {
         }
     }
 
+    if let Some(src) = &legacy_src {
+        match legacy_processes(root, src) {
+            Ok(live) if live.is_empty() => {}
+            Ok(live) => {
+                return Ok(refused(
+                    o,
+                    &format!(
+                        "an 8.x process may be working here: {}. Quiet files do not prove a session ended; run again once it has; nothing was changed",
+                        live.join("; ")
+                    ),
+                ))
+            }
+            Err(e) => return Ok(refused(o, &format!("cannot list running processes to rule out a live 8.x session ({}); nothing was changed", e))),
+        }
+    }
+
     if !apply {
         o.push_str("dry run: nothing changed. Apply with `saipen migrate --apply`.\n");
         return Ok(Outcome { code: 0, text: o });
@@ -213,6 +234,11 @@ pub fn run(root: &Path, apply: bool) -> Result<Outcome, String> {
 
     // 3. The parked 8.x store: kept within budget, the rest discarded.
     if leg_after.is_dir() {
+        // The destination first: nothing of the source goes before the
+        // store reads as one canonical store.
+        if store::layout(root) != Layout::Canonical {
+            return Err(format!("the layout reads {} before trimming the 8.x store: stop and look; nothing was deleted", store::layout(root).name()));
+        }
         ignore_legacy(&canon)?;
         if !complete(&leg_after) {
             let plan = classify(&leg_after, root);
@@ -250,25 +276,112 @@ fn mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_048_576.0)
 }
 
-/// Every file under `dir`, relative with `/`, and its size.
+/// Every file under `dir`, relative with `/`, and its size. Links and
+/// junctions are not files of the store: never followed, never listed.
 fn files(dir: &Path) -> Vec<(String, u64)> {
-    fn walk(base: &Path, d: &Path, out: &mut Vec<(String, u64)>) {
+    walk_store(dir).0
+}
+
+fn walk_store(dir: &Path) -> (Vec<(String, u64)>, Vec<String>) {
+    fn walk(base: &Path, d: &Path, out: &mut Vec<(String, u64)>, links: &mut Vec<String>) {
         let Ok(rd) = fs::read_dir(d) else { return };
         for e in rd.flatten() {
             let p = e.path();
             let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() {
-                walk(base, &p, out);
+            let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            if ft.is_symlink() {
+                links.push(rel);
+            } else if ft.is_dir() {
+                walk(base, &p, out, links);
             } else {
                 let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                out.push((p.strip_prefix(base).unwrap_or(&p).to_string_lossy().replace('\\', "/"), size));
+                out.push((rel, size));
             }
         }
     }
-    let mut v = Vec::new();
-    walk(dir, dir, &mut v);
+    let (mut v, mut l) = (Vec::new(), Vec::new());
+    walk(dir, dir, &mut v, &mut l);
     v.sort();
-    v
+    l.sort();
+    (v, l)
+}
+
+/// What a running process may be doing to this project's 8.x store: one
+/// that runs the 8.x runtime and names this project, or names no project
+/// at all (its working folder cannot be seen, so it may be here), or whose
+/// pid a pid file of the store holds. Our own process and its parents are
+/// left out.
+fn legacy_processes(root: &Path, legacy: &Path) -> Result<Vec<String>, String> {
+    let procs = processes()?;
+    let parent: HashMap<u32, u32> = procs.iter().map(|p| (p.0, p.1)).collect();
+    let mut mine = HashSet::new();
+    let mut at = std::process::id();
+    while mine.insert(at) {
+        match parent.get(&at) {
+            Some(&pp) if pp != 0 => at = pp,
+            _ => break,
+        }
+    }
+    let norm = |s: &str| s.to_lowercase().replace('\\', "/");
+    let here = norm(&root.display().to_string());
+    let here = here.trim_end_matches('/');
+    let mut hits = Vec::new();
+    for (pid, _, cmd) in &procs {
+        if mine.contains(pid) {
+            continue;
+        }
+        let c = norm(cmd);
+        let runtime = ["saipen.cmd", "tools/saipen.py", "scheduled-source", "/sai/saipen/", "saipen-guard"].iter().any(|m| c.contains(m));
+        if runtime && (c.contains(here) || !c.contains("project-root")) {
+            hits.push(format!("pid {} `{}`", pid, cmd.chars().take(160).collect::<String>()));
+        }
+    }
+    let running: HashSet<u32> = procs.iter().map(|p| p.0).filter(|p| !mine.contains(p)).collect();
+    for (rel, size) in files(legacy) {
+        if rel.ends_with(".pid") && size < 64 {
+            if let Some(pid) = store::read_text(&legacy.join(&rel)).and_then(|t| t.trim().parse::<u32>().ok()) {
+                if running.contains(&pid) {
+                    hits.push(format!("{} names running pid {}", rel, pid));
+                }
+            }
+        }
+    }
+    Ok(hits)
+}
+
+/// Running processes: (pid, parent pid, command line).
+fn processes() -> Result<Vec<(u32, u32, String)>, String> {
+    let out = if cfg!(windows) {
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process | ForEach-Object { [string]$_.ProcessId + [char]9 + [string]$_.ParentProcessId + [char]9 + $_.CommandLine }",
+            ])
+            .output()
+    } else {
+        std::process::Command::new("ps").args(["-axww", "-o", "pid=,ppid=,command="]).output()
+    }
+    .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().chars().take(200).collect());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut v = Vec::new();
+    for line in text.lines() {
+        let mut it: Vec<&str> = if cfg!(windows) { line.splitn(3, '\t').collect() } else { line.trim_start().splitn(3, char::is_whitespace).collect() };
+        if !cfg!(windows) && it.len() == 3 {
+            it[2] = it[2].trim_start();
+        }
+        if let (Some(a), Some(b)) = (it.first().and_then(|x| x.trim().parse().ok()), it.get(1).and_then(|x| x.trim().parse().ok())) {
+            v.push((a, b, it.get(2).unwrap_or(&"").trim().to_string()));
+        }
+    }
+    if v.is_empty() {
+        return Err("the process list came back empty".into());
+    }
+    Ok(v)
 }
 
 fn size_of(dir: &Path) -> (usize, u64) {
@@ -278,6 +391,15 @@ fn size_of(dir: &Path) -> (usize, u64) {
 
 fn newest_write(dir: &Path) -> Option<SystemTime> {
     files(dir).iter().filter_map(|(rel, _)| fs::metadata(dir.join(rel)).and_then(|m| m.modified()).ok()).max()
+}
+
+const FULL_LIST: &str = "## Every discarded file (path, bytes, committed or untracked)";
+
+/// The paths the report's full list names.
+fn listed(text: &str) -> HashSet<String> {
+    text.split_once(FULL_LIST)
+        .map(|(_, list)| list.lines().filter_map(|l| l.strip_prefix("- ")).filter_map(|l| l.split('\t').next()).map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 fn complete(leg: &Path) -> bool {
@@ -456,8 +578,14 @@ fn remove_empty_dirs(dir: &Path) {
 struct Retention {
     keep: Vec<(String, u64)>,
     drop: Vec<(String, u64)>,
-    /// Paths git tracks under `.saipen/` (history keeps those).
-    tracked: HashSet<String>,
+    /// Dropped paths whose bytes are exactly what the last commit holds at
+    /// `.saipen/<rel>`: git history keeps those.
+    committed: HashSet<String>,
+    /// Files git tracks but that changed since the last commit: unique
+    /// work, so kept whatever the rules say.
+    changed: usize,
+    /// Links and junctions: left as they are, never followed.
+    links: Vec<String>,
 }
 
 fn keeps(rel: &str, size: u64) -> bool {
@@ -483,8 +611,9 @@ fn keeps(rel: &str, size: u64) -> bool {
 }
 
 fn classify(leg: &Path, root: &Path) -> Retention {
-    let mut r = Retention { keep: Vec::new(), drop: Vec::new(), tracked: HashSet::new() };
-    for (rel, size) in files(leg) {
+    let (all, links) = walk_store(leg);
+    let mut r = Retention { keep: Vec::new(), drop: Vec::new(), committed: HashSet::new(), changed: 0, links };
+    for (rel, size) in all {
         if rel == RETENTION {
             continue;
         }
@@ -494,13 +623,72 @@ fn classify(leg: &Path, root: &Path) -> Retention {
             r.drop.push((rel, size));
         }
     }
-    // The index still names the 8.x files at their old place, `.saipen/<rel>`.
-    if let Ok(o) = std::process::Command::new("git").arg("-C").arg(root).args(["ls-files", "-z", "--", ".saipen"]).output() {
-        if o.status.success() {
-            r.tracked = String::from_utf8_lossy(&o.stdout).split('\0').filter_map(|p| p.strip_prefix(".saipen/").map(str::to_string)).collect();
+    // Tracked is not committed: only bytes equal to the last commit's are
+    // in history. A tracked file changed since is kept.
+    let (committed, tracked) = committed(root, leg, &r.drop);
+    let (gone, kept): (Vec<_>, Vec<_>) = r.drop.drain(..).partition(|(rel, _)| committed.contains(rel) || !tracked.contains(rel));
+    r.changed = kept.len();
+    r.keep.extend(kept);
+    r.keep.sort();
+    r.drop = gone;
+    r.committed = committed;
+    r
+}
+
+/// Of the files `drop` names, which git tracks at `.saipen/<rel>` in HEAD,
+/// and which of those hold on disk exactly what HEAD holds (raw, or after
+/// git's own line-ending filters). Both empty outside a repository.
+fn committed(root: &Path, leg: &Path, drop: &[(String, u64)]) -> (HashSet<String>, HashSet<String>) {
+    let none = (HashSet::new(), HashSet::new());
+    let Ok(o) = std::process::Command::new("git").arg("-C").arg(root).args(["ls-tree", "-r", "-z", "HEAD", "--", ".saipen"]).output() else {
+        return none;
+    };
+    if !o.status.success() {
+        return none;
+    }
+    let mut head: HashMap<String, String> = HashMap::new();
+    for rec in String::from_utf8_lossy(&o.stdout).split('\0') {
+        let Some((meta, path)) = rec.split_once('\t') else { continue };
+        let m: Vec<&str> = meta.split(' ').collect();
+        if let (Some(&"blob"), Some(sha), Some(rel)) = (m.get(1), m.get(2), path.strip_prefix(".saipen/")) {
+            head.insert(rel.to_string(), sha.to_string());
         }
     }
-    r
+    let cands: Vec<&String> = drop.iter().map(|x| &x.0).filter(|r| head.contains_key(*r)).collect();
+    let tracked: HashSet<String> = cands.iter().map(|r| r.to_string()).collect();
+    if cands.is_empty() {
+        return (HashSet::new(), tracked);
+    }
+    let paths: String = cands.iter().map(|r| format!("{}\n", leg.join(r).display())).collect();
+    let hash = |filters: bool| -> Vec<String> {
+        let mut c = std::process::Command::new("git");
+        c.arg("-C").arg(root).args(["hash-object", "--stdin-paths"]);
+        if !filters {
+            c.arg("--no-filters");
+        }
+        let Ok(mut child) = c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() else {
+            return Vec::new();
+        };
+        let mut stdin = child.stdin.take();
+        let input = paths.clone();
+        let writer = std::thread::spawn(move || {
+            if let Some(w) = stdin.as_mut() {
+                let _ = std::io::Write::write_all(w, input.as_bytes());
+            }
+        });
+        let out = child.wait_with_output().map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect()).unwrap_or_default();
+        let _ = writer.join();
+        out
+    };
+    let (raw, filtered) = (hash(false), hash(true));
+    let mut same = HashSet::new();
+    for (i, rel) in cands.iter().enumerate() {
+        let want = &head[*rel];
+        if raw.get(i) == Some(want) || filtered.get(i) == Some(want) {
+            same.insert(rel.to_string());
+        }
+    }
+    (same, tracked)
 }
 
 impl Retention {
@@ -510,16 +698,22 @@ impl Retention {
 
     fn summary(&self) -> String {
         let gone: u64 = self.drop.iter().map(|x| x.1).sum();
-        let tracked = self.drop.iter().filter(|(r, _)| self.tracked.contains(r)).count();
+        let committed = self.drop.iter().filter(|(r, _)| self.committed.contains(r)).count();
         let mut s = format!(
-            "legacy: keep {} files ({}), discard {} files ({}; {} tracked by git, whose history keeps them; {} untracked, gone for good)",
+            "legacy: keep {} files ({}), discard {} files ({}; {} as committed, whose git history keeps them; {} untracked, gone for good)",
             self.keep.len(),
             mb(self.kept_bytes()),
             self.drop.len(),
             mb(gone),
-            tracked,
-            self.drop.len() - tracked
+            committed,
+            self.drop.len() - committed
         );
+        if self.changed > 0 {
+            s.push_str(&format!("; {} tracked files changed since the last commit: kept", self.changed));
+        }
+        if !self.links.is_empty() {
+            s.push_str(&format!("; {} links left as they are, never followed", self.links.len()));
+        }
         if self.kept_bytes() > BUDGET {
             s.push_str(&format!("; EXCEPTION: what is kept is over the 100 MB budget ({}): kept, not destroyed, review it", mb(self.kept_bytes())));
         }
@@ -554,11 +748,38 @@ Discarded: backup copies (recovery), caches, locks, duplicate logs, scratch, wor
                 let more = if *n > names.len() { format!(", +{} more", n - names.len()) } else { String::new() };
                 text.push_str(&format!("- {}/: {} files, {} ({}{})\n", dir, n, mb(*size), names.join(", "), more));
             }
-            store::write_atomic(&report, &text).map_err(|e| e.to_string())?;
+            if !self.links.is_empty() {
+                text.push_str("\n## Links and junctions, left as they are (never followed)\n");
+                for l in &self.links {
+                    text.push_str(&format!("- {}\n", l));
+                }
+            }
+            text.push_str(&format!("\n{}\n", FULL_LIST));
+        }
+        // Every file to delete is in the report's full list before anything
+        // goes; a resumed run adds what the first one had not listed.
+        let have: HashSet<String> = listed(&text);
+        for (rel, size) in &self.drop {
+            if !have.contains(rel) {
+                let how = if self.committed.contains(rel) { "committed" } else { "untracked" };
+                text.push_str(&format!("- {}\t{}\t{}\n", rel, size, how));
+            }
+        }
+        store::write_atomic(&report, &text).map_err(|e| e.to_string())?;
+        // Verify before deleting: the report reads back with every file, and
+        // every file to keep is there at its size.
+        let back = store::read_text(&report).unwrap_or_default();
+        let back_listed = listed(&back);
+        if !back.lines().any(|l| l == "status: in progress") || self.drop.iter().any(|(r, _)| !back_listed.contains(r)) {
+            return Err(format!("{} does not read back with every file to discard: nothing was deleted", RETENTION));
+        }
+        let intact = |keep: &[(String, u64)]| keep.iter().all(|(r, size)| fs::symlink_metadata(leg.join(r)).is_ok_and(|m| m.is_file() && m.len() == *size));
+        if !intact(&self.keep) {
+            return Err("a file to keep changed or went missing before trimming: nothing was deleted; run again".into());
         }
         for (rel, _) in &self.drop {
             let p = leg.join(rel);
-            if p.exists() {
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
                 store::patient(|| fs::remove_file(&p)).map_err(|e| format!("cannot remove {}: {}; run again", rel, e))?;
             }
         }
@@ -567,7 +788,10 @@ Discarded: backup copies (recovery), caches, locks, duplicate logs, scratch, wor
                 remove_empty_dirs(&e.path());
             }
         }
-        store::write_atomic(&report, &text.replacen("status: in progress", "status: complete", 1)).map_err(|e| e.to_string())?;
+        if !intact(&self.keep) {
+            return Err("a file to keep is missing after trimming: stop and look".into());
+        }
+        store::write_atomic(&report, &back.replacen("status: in progress", "status: complete", 1)).map_err(|e| e.to_string())?;
         Ok(format!("{}; report: .saipen/{}/{}\n", self.summary(), LEGACY, RETENTION))
     }
 }

@@ -89,6 +89,12 @@ pub const LOCK: &str = ".lock";
 /// Whether `dir` is a user's SAIPEN home rather than a project store: the
 /// one `SAIPEN0_HOME` names, or `.saipen0` in this account's home directory,
 /// where the user-level journal, style and installed binaries live.
+/// A symbolic link or junction (any name-surrogate reparse point on
+/// Windows): never followed, moved into or deleted through.
+pub fn is_link(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+}
+
 pub fn is_user_home(dir: &Path) -> bool {
     let mut homes: Vec<PathBuf> = Vec::new();
     if let Some(h) = std::env::var_os("SAIPEN0_HOME") {

@@ -2005,7 +2005,7 @@ fn legacy_store(p: &Proj) {
     p.write(".saipen/recovery/20260721-STATE.md", "old copy\n");
     p.write(".saipen/evidence/run-1/out.wav", "RIFF....");
     p.write(".saipen/evidence/AUDIT.md", "the audit that matters\n");
-    p.write(".saipen/t1257-full-pytest.pid", "4242\n");
+    p.write(".saipen/t1257-full-pytest.pid", "4194399\n");
     age(&p.root.join(".saipen"));
 }
 
@@ -2233,6 +2233,104 @@ fn migrate_refuses_competing_or_live_data_and_resumes_after_a_crash() {
     let o = migrate(&p, &["--apply"]);
     assert_ne!(code(&o), 0);
     assert!(p.root.join(".saipen/STATE.md").exists() && p.read(".saipen0/legacy-8x/STATE.md") == "another\n");
+}
+
+/// A link (a junction on Windows) at `link` pointing to the folder `target`.
+fn link_dir(target: &Path, link: &Path) {
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(windows)]
+    {
+        let w = |p: &Path| p.display().to_string().replace('/', "\\");
+        let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(w(link)).arg(w(target)).output().unwrap().status.success();
+        assert!(ok, "mklink /J {}", link.display());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// A process that lives about 30 s, with `words` on its command line.
+fn idle_process(words: &str) -> std::process::Child {
+    #[cfg(windows)]
+    let c = Command::new("cmd").args(["/c", &format!("ping -n 30 127.0.0.1 >nul & rem {}", words)]).stdout(Stdio::null()).spawn();
+    #[cfg(unix)]
+    let c = Command::new("sh").args(["-c", "sleep 30", words]).spawn();
+    c.unwrap()
+}
+
+#[test]
+fn migrate_keeps_changed_tracked_files_and_never_follows_links() {
+    // Tracked is not committed: a tracked file changed since the last
+    // commit is unique work and is kept; an unchanged one goes (history
+    // keeps it), and the report lists every discarded file first.
+    let p = Proj::new(true);
+    legacy_store(&p);
+    p.git(&["add", "-A"]);
+    p.git(&["commit", "-qm", "8.x store"]);
+    p.write(".saipen/recovery/20260721-STATE.md", "old copy, edited after the commit\n");
+    // Links lead out of the store: never followed, never deleted through.
+    p.write("outside/precious.log", "not the store's\n");
+    p.write("outside/secret.md", "not the store's either\n");
+    age(&p.root.join(".saipen"));
+    link_dir(&p.root.join("outside"), &p.root.join(".saipen/logs/ext"));
+    link_dir(&p.root.join("outside"), &p.root.join(".saipen/KNOWLEDGE/ext"));
+    let o = migrate(&p, &["--apply"]);
+    assert_eq!(code(&o), 0, "{}", out(&o));
+    let l = ".saipen/legacy-8x/";
+    assert_eq!(p.read(&format!("{l}recovery/20260721-STATE.md")), "old copy, edited after the commit\n", "changed tracked file kept");
+    assert!(!p.root.join(l).join("evidence/run-1/out.wav").exists(), "unchanged committed file discarded");
+    let r = p.read(&format!("{l}RETENTION.md"));
+    assert!(r.contains("changed since the last commit: kept") && r.contains("evidence/run-1/out.wav\t8\tcommitted"), "{}", r);
+    assert!(r.contains("status: complete") && r.contains("logs/ext"), "{}", r);
+    assert_eq!(p.read("outside/precious.log"), "not the store's\n");
+    assert!(p.root.join("outside/secret.md").is_file());
+    assert!(!p.root.join(".saipen/import/legacy/KNOWLEDGE__ext__secret.md").exists(), "import never follows a link");
+    let idx = p.read(".saipen/import/legacy/INDEX.md");
+    assert!(idx.contains("a link, not followed"), "{}", idx);
+
+    // A store that is itself a link: refused.
+    let p = Proj::new(false);
+    p.write("elsewhere/STATE.md", "8.x\n");
+    age(&p.root.join("elsewhere"));
+    link_dir(&p.root.join("elsewhere"), &p.root.join(".saipen"));
+    let o = migrate(&p, &["--apply"]);
+    assert_ne!(code(&o), 0, "{}", out(&o));
+    assert!(out(&o).contains("link") && p.read("elsewhere/STATE.md") == "8.x\n", "{}", out(&o));
+}
+
+#[test]
+fn migrate_waits_while_an_8x_process_may_work_here() {
+    // Quiet files do not prove a session ended: a running 8.x command for
+    // this project, or a live pid in the store's pid files, refuses the run.
+    let p = Proj::new(false);
+    legacy_store(&p);
+    p.ok(&["init"]);
+    let root = p.root.display().to_string();
+    let mut busy = idle_process(&format!("tools/saipen.py ticket done T-9 --project-root {}", root));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let o = migrate(&p, &[]);
+    let _ = busy.kill();
+    let _ = busy.wait();
+    assert_eq!(code(&o), 3, "even a dry run says so: {}", out(&o));
+    assert!(out(&o).contains("8.x process") && out(&o).contains("tools/saipen.py"), "{}", out(&o));
+
+    // Another project's 8.x command does not hold this one up.
+    let mut other = idle_process("tools/saipen.py status --project-root V:/somewhere/else");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let o = migrate(&p, &[]);
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(code(&o), 0, "{}", out(&o));
+
+    let mut live = idle_process("plain");
+    p.write(".saipen/locks/agent.pid", &format!("{}\n", live.id()));
+    age(&p.root.join(".saipen"));
+    let o = migrate(&p, &["--apply"]);
+    let _ = live.kill();
+    let _ = live.wait();
+    assert_eq!(code(&o), 3, "{}", out(&o));
+    assert!(out(&o).contains("locks/agent.pid") && p.root.join(".saipen/STATE.md").is_file(), "{}", out(&o));
+    let o = migrate(&p, &["--apply"]);
+    assert_eq!(code(&o), 0, "once it has ended: {}", out(&o));
 }
 
 #[test]

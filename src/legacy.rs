@@ -113,10 +113,12 @@ pub fn import(st: &Store, from: &Path) -> Result<Report, String> {
 
     // Durable knowledge: KNOWLEDGE/**/*.md, identity, user/persona notes, decisions.
     let mut sources: Vec<PathBuf> = Vec::new();
-    collect_md(&from.join("KNOWLEDGE"), &mut sources, 0, &mut out.rep.skipped, from);
+    if !store::is_link(&from.join("KNOWLEDGE")) {
+        collect_md(&from.join("KNOWLEDGE"), &mut sources, 0, &mut out.rep.skipped, from);
+    }
     for name in ["IDENTITY.md", "USERPERSON.md", "DECISIONS.md", "decisions.md", "ARCHITECTURE.md", "CONVENTIONS.md"] {
         let p = from.join(name);
-        if p.is_file() {
+        if p.is_file() && !store::is_link(&p) {
             sources.push(p);
         }
     }
@@ -128,9 +130,16 @@ pub fn import(st: &Store, from: &Path) -> Result<Report, String> {
 
     // Unfinished user requests: the verbatim text of every active intake
     // source. These are the goals 8.x had not finished.
-    let mut requests: Vec<PathBuf> = fs::read_dir(from.join("intake").join("active"))
-        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|x| x.to_str()) == Some("md")).collect())
-        .unwrap_or_default();
+    let active = from.join("intake").join("active");
+    let linked = store::is_link(&from.join("intake")) || store::is_link(&active);
+    let mut requests: Vec<PathBuf> = if linked {
+        out.rep.skipped.push("intake/active/ (a link, not followed)".into());
+        Vec::new()
+    } else {
+        fs::read_dir(active)
+            .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|x| x.to_str()) == Some("md") && !store::is_link(p)).collect())
+            .unwrap_or_default()
+    };
     requests.sort();
     let mut req_index = String::new();
     for src in &requests {
@@ -230,7 +239,10 @@ fn collect_md(dir: &Path, out: &mut Vec<PathBuf>, depth: usize, skipped: &mut Ve
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        // A link or junction may lead out of the store: never followed.
+        if e.file_type().is_ok_and(|t| t.is_symlink()) {
+            skipped.push(format!("{} (a link, not followed)", rel(&p)));
+        } else if p.is_dir() {
             collect_md(&p, out, depth + 1, skipped, from);
         } else if p.extension().and_then(|x| x.to_str()) == Some("md") {
             out.push(p);

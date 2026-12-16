@@ -382,8 +382,11 @@ there is one writable store at every moment:
 3. `legacy-8x/` is cut to what is worth keeping: STATE, BOARD, LOG and the
    other top-level 8.x files, `KNOWLEDGE/`, `intake/`, and notes (`.md`,
    `.txt` up to 256 KB) anywhere else. Backups, caches, locks, logs,
-   receipts, audio and other generated output go. `legacy-8x/RETENTION.md`
-   lists every discarded folder; files git tracked stay in its history.
+   receipts, audio and other generated output go. Only a file whose bytes
+   equal the last commit's is in git history: a tracked file changed since
+   is unique work and is kept. Links and junctions are left as they are and
+   never followed. `legacy-8x/RETENTION.md` lists every discarded file; it
+   is read back, and every file to keep checked, before anything is deleted.
    What is kept is meant to fit 100 MB; more is reported as an exception
    and kept, never deleted;
 4. live 8.x work and knowledge come in as import candidates, as with
@@ -402,7 +405,11 @@ too) while
   Codex or ZAICODE configuration (it would take `.saipen/` for its own);
 - the Claude hooks run a `saipen` older than the canonical store (it would
   find no store after the move: install the new binary first);
-- the 8.x `.saipen/` was written in the last 15 minutes (a live 8.x session);
+- the 8.x `.saipen/` was written in the last 15 minutes, or an 8.x process
+  runs for this project or for no named project (its working folder cannot
+  be seen), or a pid file in the store names a running process: quiet files
+  alone do not prove a session ended;
+- `.saipen/` or `.saipen0/` is itself a link to another place;
 - a `legacy-8x/` already exists, or a stray `.saipen0/` beside `.saipen/`
   holds a different version of a file, or one that cannot be read (files
   the store lacks move in; identical ones go; `.gitignore` and `said.jsonl`
