@@ -190,6 +190,28 @@ passed. Results:
   - Later, once a project is quiet, run `saipen migrate --apply` in it.
     Migrate refuses on its own while 8.x writes there, a guard is wired or
     an 8.x process works there.
+  - Recheck 2026-12-16T20:35Z (T22), with a93a789a3 installed
+    (`~/.saipen0/bin/saipen.exe` sha256 da0c40bf…; b9973994 kept in
+    `~/.saipen0/prev/`). Since that build, a file that is only staged, or
+    has a staged change, is kept, and a repository git cannot read
+    refuses. A read-only audit of the 42 found no staged file among the
+    52 899 discarded ones. None of the 19 was migrated:
+    - 7 are quiet and their dry runs pass: _AUDAPACK, _LIMISAW, _SAIPLAN,
+      _SAISENT, _SMART_VAC_CLEANER, _VACZEN_CALENDAR, _VacWPlayer.
+      Migrate still refuses them, because at 19:51:52Z a live 8.x process
+      wired the 8.x guard into `~/.zcode/cli/config.json` again
+      (`_SAIPEN/tools/install_host_guard.py`; T7).
+    - 2 wait on their owners, because their own code reads the 8.x store
+      at its old path: _SAIPENVIEW (tests and `tools/export_source.py`
+      read `.saipen/STATE.md`, `BOARD.md` and `LOG.md`) and _BZ_MAP_MAG
+      (`.audapack/audit.json` names `.saipen/evidence/suite/*.json`).
+    - 10 are still active: _ZAICODE, __SAIMAIL__, __SAITULS, _BZDECOMP,
+      _BZ_REA, _OCTANE_STUDY, _RESONIC_STUDY, _FastPrompter,
+      _SAI_WEBSITE and Wintage.
+  - The rewired guard takes any folder that has `.saipen/STATE.md` for
+    8.x. On Windows the canonical store's `state.md` matches that name, so
+    ZAICODE CLI sessions in canonical projects meet the 8.x guard until it
+    is unwired again.
 - **Left as they are**:
   - `_AI_STUFF_AGENTIC`: a category folder. A store there would bind every
     store-less project below it.

@@ -8,6 +8,7 @@ param(
   [Parameter(Mandatory = $true)][string]$Proj,
   [Parameter(Mandatory = $true)][string]$Out,
   [Parameter(Mandatory = $true)][string]$Cli,
+  [Parameter(Mandatory = $true)][string]$Saipen,
   [string]$Sessions = 'cc,cc',
   [int]$Minutes = 40,
   [string]$Label = 'g',
@@ -22,7 +23,7 @@ if (Test-Path -LiteralPath $Out) { '{"error": "cannot clear the output folder of
 New-Item -ItemType Directory -Force $Out | Out-Null
 $done = Join-Path $Out 'zgui.done'
 $cmd = Join-Path $Out 'zgui.cmd'
-$line = '"{0}" "{1}" --exe "{2}" --proj "{3}" --out "{4}" --cli "{5}" --sessions {6} --minutes {7} --label {8}{10} > "{9}" 2>&1' -f $ZNode, (Join-Path $PSScriptRoot 'zgui.cjs'), $Exe, $Proj, $Out, $Cli, $Sessions, $Minutes, $Label, (Join-Path $Out 'zgui.log'), $(if ($PwDebug) { ' --debug' } else { '' })
+$line = '"{0}" "{1}" --exe "{2}" --proj "{3}" --out "{4}" --cli "{5}" --saipen "{11}" --sessions {6} --minutes {7} --label {8}{10} > "{9}" 2>&1' -f $ZNode, (Join-Path $PSScriptRoot 'zgui.cjs'), $Exe, $Proj, $Out, $Cli, $Sessions, $Minutes, $Label, (Join-Path $Out 'zgui.log'), $(if ($PwDebug) { ' --debug' } else { '' }), $Saipen
 [IO.File]::WriteAllText($cmd, "@echo off`r`n$line`r`necho %ERRORLEVEL% > `"$done`"`r`n")
 Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
 $principal = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$env:USERNAME" -LogonType Interactive -RunLevel Limited

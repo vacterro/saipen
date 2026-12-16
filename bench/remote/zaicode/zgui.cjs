@@ -6,8 +6,8 @@
 // (packages/desktop/scripts/verify-*.cjs), with a disposable profile so nothing
 // of a real ZAICODE profile is touched.
 //
-//   node zgui.cjs --exe <ZAICODE.exe> --proj <project> --out <dir> --cli <zcode.cjs>
-//     [--root C:\saipen-test\zlive] [--node <node.exe>] [--saipen <saipen.exe>]
+//   node zgui.cjs --exe <ZAICODE.exe> --proj <project> --out <dir> --cli <zcode.cjs> --saipen <saipen.exe>
+//     [--root C:\saipen-test\zlive] [--node <node.exe>]
 //     [--sessions cc,cc] [--minutes 40] [--label g] [--playwright <dir>] [--debug]
 //
 // Before the app starts, the profile gets the relay of <root>\provider_config.json
@@ -37,7 +37,12 @@ const out = option("--out");
 const cli = option("--cli");
 const root = option("--root", "C:\\saipen-test\\zlive");
 const node = option("--node", "C:\\saipen-test\\node\\node-v24.14.0-win-x64\\node.exe");
-const saipen = option("--saipen", "C:\\saipen-test\\zaicode-installer\\saipen-pin-91fb79c8.exe");
+// the binary under test, the one the project's hooks run: a default would read the store with another one
+const saipen = option("--saipen");
+if (!saipen) {
+  console.error("zgui: --saipen <saipen.exe> is required");
+  process.exit(2);
+}
 const sessions = option("--sessions", "cc").split(",");
 const minutes = Number(option("--minutes", "40"));
 const label = option("--label", "g");

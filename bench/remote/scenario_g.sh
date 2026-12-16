@@ -86,7 +86,7 @@ scp -q "${K[@]}" "$S"/zaicode/*.ps1 "$S"/zaicode/*.py "$S"/zaicode/*.cjs "$H:$RB
 
 rps zsetup.ps1 -Label "$T" -Hooks project -Tasks 5 -Exe "$ZEXE" | tail -1
 P="$ROOT\\proj-$T"; GO="$ROOT\\$T-gui"
-echo "G: $(rps zgui.ps1 -Exe "$GR\\ZAICODE.exe" -Proj "$P" -Out "$GO" -Cli "$CLI" -Sessions cc,cc -Minutes 40 -Label "$T" | tr -d "\r" | grep -v "^$")"
+echo "G: $(rps zgui.ps1 -Exe "$GR\\ZAICODE.exe" -Proj "$P" -Out "$GO" -Cli "$CLI" -Saipen "$ZEXE" -Sessions cc,cc -Minutes 40 -Label "$T" | tr -d "\r" | grep -v "^$")"
 scp -q -r "${K[@]}" "$H:C:/saipen-test/zlive/$T-gui/." "$OUT/" 2>&1 | quiet
 rps zstate.ps1 -Proj "$P" -Exe "$ZEXE" > "$OUT/state-G.txt"
 
