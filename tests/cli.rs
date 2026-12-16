@@ -2132,6 +2132,20 @@ fn migrate_refuses_competing_or_live_data_and_resumes_after_a_crash() {
     assert_ne!(code(&o), 0);
     assert!(out(&o).contains("8.x") && p.root.join(".saipen0").is_dir(), "{}", out(&o));
 
+    // Hooks that run a saipen older than the canonical store would lose the
+    // brief after the move: refused until the binary is replaced.
+    let p = Proj::new(false);
+    p.ok(&["init"]);
+    let hooks = |exe: &str| format!("{{\"hooks\":{{\"SessionStart\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"\\\"{}\\\" hook claude\"}}]}}]}}}}", exe);
+    p.write("old/saipen.exe", "MZ a saipen from before the canonical store");
+    p.write(".claude/settings.local.json", &hooks(&p.root.join("old/saipen.exe").display().to_string().replace('\\', "/")));
+    let o = migrate(&p, &["--apply"]);
+    assert_ne!(code(&o), 0, "{}", out(&o));
+    assert!(out(&o).contains("old/saipen.exe") && p.root.join(".saipen0").is_dir(), "{}", out(&o));
+    p.write(".claude/settings.local.json", &hooks(&env!("CARGO_BIN_EXE_saipen").replace('\\', "/")));
+    let o = migrate(&p, &["--apply"]);
+    assert_eq!(code(&o), 0, "a current saipen in the hooks: {}", out(&o));
+
     // Killed after the legacy store moved in, before the rename: resumes.
     let p = Proj::new(false);
     p.ok(&["init"]);

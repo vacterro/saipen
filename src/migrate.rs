@@ -110,6 +110,16 @@ pub fn run(root: &Path, apply: bool) -> Result<Outcome, String> {
                 ),
             ));
         }
+        let stale = stale_hooks(root);
+        if !stale.is_empty() {
+            return Ok(refused(
+                o,
+                &format!(
+                    "the Claude hooks run {}, a saipen that does not read .saipen/ and would find no store after the move. Install this saipen over it first, then run again. Nothing was changed",
+                    stale.join(", ")
+                ),
+            ));
+        }
     }
     if let Some(src) = &legacy_src {
         if let Some(age) = newest_write(src).and_then(|t| SystemTime::now().duration_since(t).ok()) {
@@ -256,8 +266,8 @@ fn ignore_legacy(st: &Store) -> Result<(), String> {
     Ok(())
 }
 
-/// Host configurations that still wire an 8.x guard for this project or this account.
-fn legacy_guards(root: &Path) -> Vec<PathBuf> {
+/// Host configurations (hooks) for this project or this account.
+fn host_configs(root: &Path) -> Vec<PathBuf> {
     let mut cands: Vec<PathBuf> = Vec::new();
     for rel in [".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json", ".codex/config.toml", ".zcode/cli/config.json"] {
         cands.push(root.join(rel));
@@ -279,9 +289,14 @@ fn legacy_guards(root: &Path) -> Vec<PathBuf> {
         cands.push(h.join(".zcode/cli/config.json"));
     }
     let mut seen = HashSet::new();
+    cands.retain(|p| seen.insert(p.clone()));
     cands
+}
+
+/// Host configurations that still wire an 8.x guard for this project or this account.
+fn legacy_guards(root: &Path) -> Vec<PathBuf> {
+    host_configs(root)
         .into_iter()
-        .filter(|p| seen.insert(p.clone()))
         .filter(|p| {
             store::read_text(p).is_some_and(|t| {
                 let t = t.to_lowercase().replace("\\\\", "/").replace('\\', "/");
@@ -289,6 +304,31 @@ fn legacy_guards(root: &Path) -> Vec<PathBuf> {
             })
         })
         .collect()
+}
+
+/// Saipen binaries named by Claude hooks that predate the canonical store.
+/// Nothing is run: a binary that reads `.saipen/` holds the format string.
+fn stale_hooks(root: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for cfg in host_configs(root) {
+        let Some(t) = store::read_text(&cfg) else { continue };
+        let t = t.replace("\\\\", "/").replace("\\\"", "\"");
+        for (i, _) in t.match_indices(" hook claude") {
+            let before = t[..i].trim_end_matches('"');
+            let exe = before[before.rfind(['"', '\'']).map_or(0, |k| k + 1)..].trim();
+            let p = Path::new(exe);
+            if !p.is_absolute() || !seen.insert(exe.to_string()) {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(p) {
+                if !bytes.windows(store::FORMAT.len()).any(|w| w == store::FORMAT.as_bytes()) {
+                    out.push(exe.to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Moves into `canon` every file of the stray `.saipen0/` it lacks and drops
