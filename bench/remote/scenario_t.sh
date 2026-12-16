@@ -45,7 +45,7 @@ if [ -n "$MIGRATE" ]; then
 "killed after parking: $((Get-ChildItem -Directory -Force -Filter .saipen*).Name -join " ")"
 & SAIPEN migrate --apply; "exit $LASTEXITCODE"
 & SAIPEN migrate --apply | Select-Object -Last 1
-(& SAIPEN json) -match "\"layout\":\"canonical\"" | ForEach-Object { if ($_) { "json layout canonical" } else { "json layout NOT canonical" } }'
+$j = & SAIPEN json | ConvertFrom-Json; "json layout " + $j.layout + ", store " + $j.store'
 fi
 run --label "$T-s2" --model "$B" --kill-after $k2 --prompt "cc"
 echo "after s2: $(python tasks.py "$P")"
