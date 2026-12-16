@@ -268,6 +268,21 @@ ZAICODE's own SAIPEN tests also run against this build: on the development
 machine, its live test (2) and its reader, mission and hook tests (22) all
 PASS. That is ZAICODE's code reading SAIPEN, not a ZAICODE agent session.
 
+ZAICODE's own installer module (`install/ZaicodeSaipen0.ps1`, ZAICODE
+5863365d) ran on this machine under a profile folder made for the test. It
+installed its pinned binary (sha256 60ac2be4...) to
+`%USERPROFILE%\.saipen0\bin\saipen.exe`. Then:
+
+| | pinned binary (before XXVIII) | this build (c7ff9a34c) |
+|---|---|---|
+| `json` in a plain project below the profile | `present:true`, root = the profile folder | `present:false` |
+| `brief` there | exit 0, the profile's "store" | exit 1, no store |
+| `init` in the profile folder | exit 0, "already exists" | exit 3, refused: the user's SAIPEN home |
+
+So with its current pin, ZAICODE's own install makes every project below
+the user's profile a SAIPEN project. The re-pin is point A of its XXVIII
+handoff.
+
 Session identity, by source:
 - Claude Code: `CLAUDE_CODE_SESSION_ID` equals the hook's `session_id`
   (development machine, live).
