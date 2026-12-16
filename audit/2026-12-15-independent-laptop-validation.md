@@ -510,16 +510,67 @@ What this is and is not:
   the protocol child the desktop runs, with the desktop's v4 commands
   (`zapp.py`), so a bare `cc` reaches SAIPEN through the same admission the
   desktop uses.
-- **Actual GUI validation: not run.** No packaged desktop build of 63cec8abc
-  exists (ZAICODE's owner, XXIX Result); the desktop windows were not driven.
-- **Installed-release validation: not run.** No installer or release of
-  63cec8abc exists; the installed ZAICODE on the development machine is a
-  working-tree build, not this commit.
+- **Actual GUI validation**: not run here, see scenario G below (its package
+  of 63cec8abc could not start; ZAICODE's fix 9f58769e2 is the one validated).
+- **Installed-build validation**: see scenario G below.
 - Every session started empty with only `cc` (or the ordinary message): the
   work came from SAIPEN's registered tasks, as after a `/clear`.
 
 The earlier runs (Z1, B1, P1) are superseded: P1's 10 of 10 was a patched copy
 under the old verifier.
+
+ZAICODE's owner later rewrote 63cec8abc as 3d0cc676a (two test files only, a
+host path removed; product code identical) and published it on
+`origin/zaicode` inside the merge 311e73c95.
+
+### Scenario G: the packaged desktop, its window and its installer
+
+`scenario_g.sh` drives the packaged ZAICODE desktop itself: the unpacked app
+of one commit, packaged on the development machine from `git archive` alone
+(`pnpm install --frozen-lockfile`, `node scripts/bundle-zaicode.mjs`), sent to
+the test laptop with its ZAICODE.exe sha256 checked, and run in the signed-in
+user's desktop session (a one-shot interactive scheduled task) by
+`zaicode/zgui.cjs`, Playwright's Electron driver. A disposable profile gets
+the relay as its only provider and the project's 3 hooks trusted; then, like
+an operator: G1, bare `cc` typed into the first session's composer with the
+five registered tasks; G2, the sidebar's "New task" and bare `cc` again with
+nothing left. The desktop keeps no hook rows, so the hooks are read from what
+its runtime did: each hook's additional context in the model's input (a Stop
+that blocks adds one) and `turn.completed` in its log (the Stop that let the
+turn end). `zverify.py --gui` judges it with Z's task, ownership, reference
+and test checks, plus: the app is the packaged one, it ran as built and
+started on its first launch, G2 is another session that changed nothing.
+With `ZAICODE_GUI_INSTALLER` the app is installed by the package's own NSIS
+installer (silent, current user, in the desktop session), the installed
+ZAICODE.exe is run, then uninstalled. 29 controls (`test_zverify.py`).
+
+What it found and what passed:
+
+| run | what ran | result |
+|---|---|---|
+| G1 | package of 63cec8abc, as built | **cannot start**: "A JavaScript error occurred in the main process: ERR_MODULE_NOT_FOUND zod". The bundles import zod, croner and smol-toml, which are not desktop dependencies, so app.asar lacks them; ZAICODE's boot gate passed only because inside the build tree Node walks up from app.asar into the workspace node_modules. Reported; ZAICODE's owner fixed it in 9f58769e2 (closure roots, and a bundle gate that fails any bare import app.asar lacks). |
+| G1x-G3x | the same package with only those 3 packages added beside it (experiment) | found 3 harness defects, fixed: no provider in a fresh profile (the desktop reads `.zaicode/v2/config.json`), a click the composer ignored counted as sent, Ctrl+N opens the command palette, not a session. G3x: 11 of 12, the one failure the experiment itself ("ran as built") |
+| U2 | package of 9f58769e2, as built (`win-unpacked`, ZAICODE.exe 2169431f..., app.asar bdc5bc1f...) | **13 of 13 PASS**: SessionStart and UserPromptSubmit ran; Stop blocked 4 times, then let the turn end (367 s); T1-T5 done with evidence, owned by the GUI session; reference 5 of 5; 5 tests, all five wrong implementations caught; no goal; G2 in a new session ran its hooks, was not pushed, changed nothing, and answered that nothing authorized remains. (G1 on the same package under the harness before its last change: 12 of 12.) |
+| I1 | the same package installed by its installer | the first launch of the fresh install failed: "Startup preparation failed", the host's storage preparation sent no status within its 30 s limit (69 s). A reinstall probe: first launch ready in 24.4 s, second 9.1 s; the unpacked app 7.3 s. Reported to ZAICODE |
+| I2 | installed again by its installer (installer 10620e3f...), run, uninstalled (clean) | **13 of 14**: started on the first launch; every check of U2 passes on the installed app, whose app.asar is the packaged one. The one failure: the installed ZAICODE.exe (81ad9ef4..., ProductVersion 0.0.4.0) is not the boot-gated win-unpacked one (2169431f..., 0.0.4): bundle-zaicode patches the exe's icon and metadata after electron-builder has built the installer. Reported to ZAICODE |
+
+So, separately:
+
+- **App-server validation: done** (Z2 above, 63cec8abc, the same product code
+  as the published 3d0cc676a).
+- **Actual GUI validation: done** on the packaged desktop of 9f58769e2 (U2,
+  13 of 13): a bare `cc` typed into the real window carries the registered
+  work to the end through SAIPEN's hooks, and a new session's bare `cc` with
+  nothing left does nothing.
+- **Installed-build validation: done, with one packaging defect** (I2, 13 of
+  14): the app its own installer installs runs bare `cc` the same way; its
+  exe is not byte-identical to the one ZAICODE's boot gate checked, and a
+  cold first start once exceeded the host's 30 s limit (I1). This is an
+  installer of a test build (`ZAICODE-0.0.4-win-x64_TEST.exe`), not a
+  published release: none exists.
+- 9f58769e2 is published on `origin/zaicode`; its owner's 1b236fab5 on top
+  changes only the boot gate (it now always boots a copy outside the source
+  tree), not the product validated here.
 
 ## Limits of this validation
 
@@ -538,10 +589,12 @@ under the old verifier.
   design (tested in the CLI suite, documented); host-account switching
   within one OS account keeps it.
 - **ZAICODE**: one model (DeepSeek V4.1 Flash). Z2 on commit 63cec8abc
-  validates the headless CLI and the app-server (the desktop's protocol
-  child, driven by `zapp.py`), not the desktop GUI and not an installed
-  release: neither exists for that commit yet. 63cec8abc is a local commit;
-  ZAICODE's remote branch has diverged and does not carry it.
+  validates the headless CLI and the app-server; scenario G on 9f58769e2 the
+  packaged desktop's window and the app its own installer installs (a test
+  build's installer, not a published release; none exists). The GUI driver
+  types into the composer and clicks as an operator does, but it is a
+  driver: no human used the window. Both commits are published on ZAICODE's
+  `origin/zaicode` (63cec8abc as 3d0cc676a).
 - Not tested: Windows Sandbox or virtual machines, Windows 10, ARM64, Linux,
   macOS, a real network drive or USB stick (a local SMB share and a FAT32 VHD
   stood in), loss of the SSH link mid-command, days-long operation.
