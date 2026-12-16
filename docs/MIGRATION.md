@@ -254,9 +254,18 @@ passed. Results:
   - 55 nested copies and fixtures inside other projects: 8.x test homes,
     vendored trees and the like. They stay as read-only history.
 
-## Main cutover (prepared 2026-12-16, not run)
+## Main cutover (prepared 2026-12-16; remote steps run 2026-12-16)
 
-Remote refs checked 2026-12-16 (`git ls-remote`):
+Run 2026-12-16 21:40Z with the operator's approval (SAIHANDOFF XXXVI), after
+the final verification: `cargo test` 14 + 69 PASS, `saipen check` PASS, a
+secrets scan of the 7 new commits found nothing, and T6 is closed. Steps 2
+and 3 ran as plain fast-forward pushes: github-backup `rebirth/0.0.1`
+d7bf84ac9 → 4e7df3744 and `main` ceb8eb21 → 4e7df3744 (`ls-remote` checked
+before and after). No force, no tag, no private archive ref. GitLab `origin`
+was not touched. Step 4, which moves local `main`, waits on T21: `main` is
+still checked out in the `_SAIPEN` checkout that serves the live 8.x stores.
+
+Remote refs checked before the push, 2026-12-16 (`git ls-remote`):
 
 | remote | ref | commit | note |
 |---|---|---|---|
