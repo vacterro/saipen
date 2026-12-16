@@ -387,7 +387,9 @@ there is one writable store at every moment:
    What is kept is meant to fit 100 MB; more is reported as an exception
    and kept, never deleted;
 4. live 8.x work and knowledge come in as import candidates, as with
-   `saipen import-legacy`; finished 8.x work is not reopened.
+   `saipen import-legacy`, once (`RETENTION.md` records it, so candidates
+   the model reviewed and deleted never come back); finished 8.x work is
+   not reopened.
 
 `legacy-8x/` is listed in the store's `.gitignore`: private, never published.
 In git the 8.x files then show as deleted (their history keeps them);
@@ -402,8 +404,11 @@ too) while
   find no store after the move: install the new binary first);
 - the 8.x `.saipen/` was written in the last 15 minutes (a live 8.x session);
 - a `legacy-8x/` already exists, or a stray `.saipen0/` beside `.saipen/`
-  holds a different version of a file (files the store lacks move in;
-  identical ones go).
+  holds a different version of a file, or one that cannot be read (files
+  the store lacks move in; identical ones go; `.gitignore` and `said.jsonl`
+  gain the lines they lack). The guard and hook checks above apply to a
+  stray `.saipen0/` too: it is what an older binary writes. A merge that
+  cannot remove the stray folder exits `3`: two stores remain, run again.
 
 `saipen init` keeps creating `.saipen0/` until the hosts that read SAIPEN
 stores have confirmed `.saipen/`; in a migrated project it uses `.saipen/`.
