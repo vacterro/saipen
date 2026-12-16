@@ -10,6 +10,9 @@ It drives a Windows test machine over OpenSSH from a controller machine.
   sessions: SessionStart, UserPromptSubmit, Stop. `--kill-after N` ends a
   session after N commands with no Stop hook, like a killed process. No
   conversation is ever carried over: each session starts empty.
+  `--host local` runs the same session on this machine, without SSH
+  (`bench/profiles/run.py` uses it). The `done` line of its log holds the
+  provider's token counts.
 - `scenario_a.sh`: `cc <objective>`, then empty sessions with bare `cc`, killed
   at random points, a handoff arriving while a session works.
 - `scenario_r.sh`: the same with a reboot of the test machine between sessions.

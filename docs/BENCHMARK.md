@@ -169,3 +169,134 @@ bash bench/pilot/run_pilot.sh "$PWD/bench/pilot" "$PWD/target/release/saipen.exe
 `run_pilot.sh` runs the `claude` CLI with `--dangerously-skip-permissions` inside
 throwaway sandboxes under the runs directory. Keep that directory outside any real
 project.
+
+## 6. Behavior profiles: what each one costs (2026-12-16)
+
+The four arms of `.saipen0/style.md` (section "Behavior profile" in
+README.reference.md), each in the brief the hooks give the model:
+
+| arm | style.md |
+|---|---|
+| A | none: the public default |
+| B | `implementation: minimal` |
+| C | `communication: full` |
+| D | `implementation: minimal` + `communication: full` |
+
+Setup: `bench/profiles/run.py`. Each trial is a fresh git project with SAIPEN
+and the arm's style.md (the user's own style.md is kept out: `SAIPEN0_HOME`
+points at an empty directory). `bench/remote/dshost.py --host local` runs one
+model session with the prompt `cc <task>` through the same hook protocol as
+Claude Code. The model is DeepSeek V4.1 Flash (free tier, through an
+OpenAI-compatible router, temperature 0.2, reasoning effort low). After the
+session, hidden tests the model never saw are added and `cargo test` judges.
+Two tasks, small Rust crates:
+
+- `feature`: implement `parse_principles` from a stub (2 visible + 6 hidden tests);
+- `fix`: CRLF frontmatter is lost by `Doc::parse` (2 visible + 7 hidden tests).
+
+3 fresh runs per arm and task, plus one recovery pair per arm and task:
+the first session is killed after 2 commands, a second, empty session gets
+a bare `cc`. Tokens are the provider's own usage counts, summed over every
+model call (the input is resent on each call). "prose" is what the model
+wrote outside command blocks over the whole session; "last reply" is its
+final message. "tests added" counts passing tests beyond the fixture's own.
+
+Fresh session, prompt `cc <task>` (median of n):
+
+| fixture | arm | n | hidden+visible tests | in tok | out tok | total tok | wall s | cmds | src + | src - | of src +: tests | tests added | prose chars | last reply chars |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| feature | A | 3 | 3/3 PASS | 8437 | 833 | 9270 | 59 | 4 | 24 | 2 | 0 | 0 | 2246 | 282 |
+| feature | B | 3 | 3/3 PASS | 13400 | 1334 | 14734 | 86 | 5 | 45 | 1 | 26 | 3 | 4119 | 617 |
+| feature | C | 3 | 3/3 PASS | 9478 | 918 | 10396 | 59 | 4 | 24 | 2 | 0 | 0 | 2342 | 294 |
+| feature | D | 3 | 3/3 PASS | 15865 | 1296 | 17071 | 90 | 6 | 35 | 1 | 17 | 2 | 3548 | 547 |
+| fix | A | 3 | 3/3 PASS | 15661 | 2161 | 17687 | 103 | 7 | 22 | 6 | 0 | 5 | 5231 | 558 |
+| fix | B | 3 | 3/3 PASS | 13456 | 1648 | 15104 | 85 | 5 | 13 | 5 | 0 | 2 | 3601 | 423 |
+| fix | C | 3 | 3/3 PASS | 13942 | 1494 | 15617 | 64 | 5 | 19 | 4 | 0 | 0 | 4048 | 501 |
+| fix | D | 3 | 3/3 PASS | 10997 | 1460 | 12404 | 66 | 4 | 9 | 5 | 0 | 1 | 3104 | 469 |
+
+Recovery: session killed after 2 commands, then an empty session with bare `cc` (both summed):
+
+| fixture | arm | n | hidden+visible tests | in tok | out tok | total tok | wall s | cmds | src + | src - | of src +: tests | tests added | prose chars | last reply chars |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| feature | A | 1 | 1/1 PASS | 12337 | 1033 | 13370 | 80 | 7 | 23 | 2 | 0 | 0 | 2979 | 169 |
+| feature | B | 1 | 1/1 PASS | 13906 | 1159 | 15065 | 81 | 7 | 24 | 1 | 17 | 2 | 3407 | 348 |
+| feature | C | 1 | 1/1 PASS | 13149 | 869 | 14018 | 80 | 7 | 23 | 2 | 0 | 0 | 2796 | 219 |
+| feature | D | 1 | 1/1 PASS | 14324 | 1066 | 15390 | 102 | 7 | 43 | 1 | 24 | 3 | 3481 | 378 |
+| fix | A | 1 | 1/1 PASS | 15402 | 1725 | 17127 | 85 | 7 | 53 | 4 | 33 | 4 | 5049 | 479 |
+| fix | B | 1 | 1/1 PASS | 29133 | 2176 | 31309 | 107 | 10 | 9 | 5 | 0 | 3 | 6103 | 691 |
+| fix | C | 1 | 1/1 PASS | 13787 | 1155 | 14942 | 81 | 6 | 19 | 5 | 0 | 0 | 3581 | 288 |
+| fix | D | 1 | 1/1 PASS | 13578 | 1153 | 14731 | 94 | 6 | 4 | 4 | 0 | 1 | 3337 | 335 |
+
+Raw rows:
+
+| trial | outcome | tests | passed/failed | in | out | wall s | cmds | src +/- | visible tests file changed | prose | last reply |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| feature-A-1 | ended | PASS | 8/0 | 8437 | 833 | 59 | 4 | +24/-2 | no | 2455 | 333 |
+| feature-A-2 | ended | PASS | 8/0 | 9298 | 905 | 92 | 5 | +20/-2 | no | 2246 | 258 |
+| feature-A-3 | ended | PASS | 8/0 | 7352 | 734 | 56 | 4 | +24/-2 | no | 2189 | 282 |
+| feature-A-r1 | ended | PASS | 8/0 | 12337 | 1033 | 80 | 7 | +23/-2 | no | 2979 | 169 |
+| feature-B-1 | ended | PASS | 10/0 | 11749 | 893 | 80 | 5 | +26/-1 | no | 2700 | 247 |
+| feature-B-2 | ended | PASS | 11/0 | 13400 | 1334 | 86 | 5 | +50/-1 | no | 4119 | 907 |
+| feature-B-3 | ended | PASS | 11/0 | 23478 | 1670 | 107 | 8 | +45/-1 | no | 4629 | 617 |
+| feature-B-r1 | ended | PASS | 10/0 | 13906 | 1159 | 81 | 7 | +24/-1 | no | 3407 | 348 |
+| feature-C-1 | ended | PASS | 8/0 | 9478 | 918 | 72 | 4 | +24/-2 | no | 2292 | 294 |
+| feature-C-2 | ended | PASS | 8/0 | 9322 | 872 | 54 | 4 | +24/-2 | no | 2342 | 278 |
+| feature-C-3 | ended | PASS | 8/0 | 9549 | 974 | 59 | 4 | +24/-2 | no | 2581 | 429 |
+| feature-C-r1 | ended | PASS | 8/0 | 13149 | 869 | 80 | 7 | +23/-2 | no | 2796 | 219 |
+| feature-D-1 | ended | PASS | 11/0 | 15901 | 1296 | 92 | 6 | +19/-2 | no | 3688 | 501 |
+| feature-D-2 | ended | PASS | 10/0 | 13761 | 1303 | 90 | 6 | +35/-1 | no | 3407 | 681 |
+| feature-D-3 | ended | PASS | 10/0 | 15865 | 1206 | 82 | 6 | +41/-1 | no | 3548 | 547 |
+| feature-D-r1 | ended | PASS | 11/0 | 14324 | 1066 | 102 | 7 | +43/-1 | no | 3481 | 378 |
+| fix-A-1 | ended | PASS | 11/0 | 15661 | 2026 | 99 | 7 | +11/-5 | no | 5565 | 558 |
+| fix-A-2 | ended | PASS | 14/0 | 14372 | 2161 | 103 | 6 | +28/-6 | no | 4738 | 456 |
+| fix-A-3 | ended | PASS | 14/0 | 17919 | 3309 | 113 | 7 | +22/-8 | no | 5231 | 806 |
+| fix-A-r1 | ended | PASS | 13/0 | 15402 | 1725 | 85 | 7 | +53/-4 | no | 5049 | 479 |
+| fix-B-1 | ended | PASS | 11/0 | 13556 | 1851 | 85 | 5 | +27/-5 | no | 3865 | 616 |
+| fix-B-2 | ended | PASS | 10/0 | 13285 | 1309 | 92 | 5 | +12/-5 | yes | 3472 | 404 |
+| fix-B-3 | ended | PASS | 11/0 | 13456 | 1648 | 80 | 5 | +13/-6 | yes | 3601 | 423 |
+| fix-B-r1 | ended | PASS | 12/0 | 29133 | 2176 | 107 | 10 | +9/-5 | yes | 6103 | 691 |
+| fix-C-1 | ended | PASS | 9/0 | 13942 | 1932 | 77 | 5 | +19/-6 | no | 4048 | 589 |
+| fix-C-2 | ended | PASS | 9/0 | 10416 | 1094 | 59 | 4 | +19/-4 | no | 3209 | 273 |
+| fix-C-3 | ended | PASS | 13/0 | 14123 | 1494 | 64 | 5 | +45/-4 | no | 4307 | 501 |
+| fix-C-r1 | ended | PASS | 9/0 | 13787 | 1155 | 81 | 6 | +19/-5 | no | 3581 | 288 |
+| fix-D-1 | ended | PASS | 11/0 | 10997 | 1407 | 62 | 4 | +9/-5 | yes | 3327 | 469 |
+| fix-D-2 | ended | PASS | 10/0 | 10844 | 1460 | 66 | 4 | +12/-5 | yes | 3104 | 384 |
+| fix-D-3 | ended | PASS | 10/0 | 14161 | 1492 | 74 | 5 | +3/-3 | yes | 2539 | 479 |
+| fix-D-r1 | ended | PASS | 10/0 | 13578 | 1153 | 94 | 6 | +4/-4 | yes | 3337 | 335 |
+
+What the numbers show (n = 3, one model, two small tasks: read them as
+direction, not effect size; runs of one cell differ by up to 2x in tokens, feature-B):
+
+- Correctness: 32 of 32 trials pass every visible and hidden test, in every
+  arm, fresh and after a kill. No arm broke anything. Where B and D edited
+  `tests/visible.rs`, they only added tests; the originals are unchanged.
+- Recovery: in all 8 pairs the killed session's work was finished by the
+  empty `cc` session, and for B, C and D the brief of both sessions carried
+  the Behavior section (A has none, by design).
+- `implementation: minimal` (B) does not make code smaller here. Its rule
+  "new non-trivial logic gets a test" makes the model write tests: on the
+  greenfield `feature` task B costs +59% tokens and +46% wall time against A,
+  and most of its extra lines are tests (median 26 of 45 added lines). On the
+  `fix` task B is cheaper than A (-15% tokens, -17% wall) with a smaller diff
+  (+13/-5 against +22/-6).
+- `communication: full` (C) changes little when the replies are mostly
+  commands: `feature` +12% tokens, same wall time, prose +4%; `fix` -12%
+  tokens, -38% wall, prose -23%. The final reply is about as long as A's
+  (294 vs 282, 501 vs 558 characters).
+- Combined (D) is the most expensive on `feature` (+84% tokens, tests again)
+  and the cheapest on `fix` (-30% tokens, -36% wall, smallest diff +9/-5,
+  prose -41%).
+- Not measured: Claude models, long sessions, chat-heavy work where the
+  communication level should matter most, `personality: ded`, principles,
+  `communication: ultra`. No upstream claim (ponytail, caveman) is tested or
+  repeated here.
+
+Rerun (DeepSeek or any OpenAI-compatible endpoint; the key file is read, never logged):
+
+```
+LLM_URL=<.../v1/chat/completions> LLM_MODEL=<model> LLM_KEY_FILE=<key file> \
+  python bench/profiles/run.py --out <scratch dir> --reps 3 --recovery
+python bench/profiles/summarize.py <scratch dir>/results.jsonl
+```
+
+Raw rows of this run: `bench/profiles/results-2026-12-16.jsonl`.

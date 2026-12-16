@@ -37,22 +37,23 @@ EXE = os.environ.get("SAIPEN_TEST_EXE") or '"$env:USERPROFILE\\.cargo\\bin\\saip
 
 
 def read_stream(reply):
-    """Joins a server-sent stream; returns (text, finish_reason)."""
-    text, finish = [], None
+    """Joins a server-sent stream; returns (text, finish_reason, usage)."""
+    text, finish, usage = [], None, {}
     for raw in reply:
         line = raw.decode("utf-8", "replace").strip()
         if not line.startswith("data:"):
             continue
         line = line[5:].strip()
         if line == "[DONE]":
-            return "".join(text), finish or "stop"
+            return "".join(text), finish or "stop", usage
         data = json.loads(line)
         if data.get("error"):
             raise ValueError(str(data["error"])[:300])
+        usage = data.get("usage") or usage
         for choice in data.get("choices") or []:
             text.append((choice.get("delta") or {}).get("content") or "")
             finish = choice.get("finish_reason") or finish
-    return "".join(text), finish
+    return "".join(text), finish, usage
 # A new terminal's PATH: the SSH service keeps the one from its own start, so
 # tools installed since then would be missing (not what a user's shell sees).
 PRE = ("[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);"
@@ -61,7 +62,8 @@ PRE = ("[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);"
 
 
 def remote(host, script, timeout=600):
-    """Runs a PowerShell script on the test machine; returns (exit code, output).
+    """Runs a PowerShell script on the test machine (host `local`: this machine,
+    no SSH); returns (exit code, output).
 
     Windows PowerShell 5.1 writes redirected output in the OEM code page, so
     the output travels back as base64 of UTF-8 and survives any locale."""
@@ -73,9 +75,9 @@ def remote(host, script, timeout=600):
             "[Console]::Out.Write('B64:'+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$o))+':'+$e)")
     cmd = "powershell -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(boot.encode("utf-16-le")).decode()
     key = ["-i", SSH_KEY] if SSH_KEY else []
+    argv = cmd.split() if host == "local" else ["ssh", *key, "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", host, cmd]
     try:
-        r = subprocess.run(["ssh", *key, "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", host, cmd],
-                           input=data.encode(), capture_output=True, timeout=timeout)
+        r = subprocess.run(argv, input=data.encode(), capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 124, f"(timed out after {timeout} s)"
     raw = r.stdout.decode("ascii", "replace")
@@ -106,9 +108,9 @@ def chat(messages):
         try:
             req = urllib.request.Request(LLM_URL, data=body, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=240) as reply:
-                answer, finish = read_stream(reply)
+                answer, finish, usage = read_stream(reply)
             if finish and answer.strip():
-                return answer, {}
+                return answer, usage
             reason = f"empty or broken answer (finish {finish})"
         except urllib.error.HTTPError as e:
             reason = f"HTTP {e.code}"
@@ -182,6 +184,8 @@ def main():
         print(f"{o.label}: killed before the first model call")
         return
     steps = calls = stops = since = 0
+    tok_in = tok_out = prose = 0
+    last = ""
     outcome = "max-steps"
     while steps < o.max_steps:
         if o.fail_provider_after and calls >= o.fail_provider_after:
@@ -195,6 +199,11 @@ def main():
             note("killed", why=str(e), steps=steps)
             break
         calls += 1
+        tok_in += usage.get("prompt_tokens") or 0
+        tok_out += usage.get("completion_tokens") or 0
+        last = answer
+        # What the user would read: the reply without its command blocks.
+        prose += len(re.sub(r"```.*?```", "", answer, flags=re.S).strip())
         messages.append({"role": "assistant", "content": answer})
         # A fenced block, or the model's own tool-call markup (DeepSeek writes
         # `<｜DSML｜ parameter name="command" ...>...</｜DSML｜ parameter>`).
@@ -228,7 +237,8 @@ def main():
             continue
         outcome = "ended" + (f" ({decision['systemMessage'][:120]})" if decision.get("systemMessage") else "")
         break
-    note("done", outcome=outcome, steps=steps, calls=calls, stops=stops, secs=round(time.time() - t0))
+    note("done", outcome=outcome, steps=steps, calls=calls, stops=stops, secs=round(time.time() - t0),
+         tokens_in=tok_in, tokens_out=tok_out, prose_chars=prose, last_reply=last[-1500:])
     print(f"{o.label}: {outcome}; {steps} commands, {calls} model calls, {stops} stop rounds, {round(time.time() - t0)} s")
 
 
