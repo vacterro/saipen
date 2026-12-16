@@ -211,7 +211,8 @@ characters or not `[A-Za-z0-9._-]` counts as none. Without session ids the
 registry cannot tell two agents apart: every writer is the same writer, so
 two such agents could both start or close one task; the dependency, blocker,
 done-once, id and lock rules still hold, and a sessionless writer is still
-refused on a task a named session has active.
+refused on a task a named session has active. A task started or taken over
+by a sessionless writer has no owner, so any writer may change it.
 
 Bare `cc` brings the list back with or without a goal, and from then on the
 Stop hook carries the session through the actionable tasks (see Hosts).

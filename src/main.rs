@@ -223,6 +223,10 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
             if !memory::valid_id(id) {
                 return Err(Fail::Usage(format!("'{}' is not a memory id", id)));
             }
+            // `--note` repeats for `checkpoint`; here it holds one value.
+            if cli.all("--note").len() > 1 {
+                return Err(Fail::Usage("--note given twice: give it once".into()));
+            }
             let _lock = st.lock()?;
             memory::set_status(&st, id, "stale", cli.opt("--note"))?;
             println!("memory `{}` marked stale", id);

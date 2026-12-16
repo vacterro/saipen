@@ -395,6 +395,11 @@ fn usage_errors_exit_2() {
     assert_eq!(code(&p.run(&["recall"])), 2);
     assert_eq!(code(&p.run(&["goal", "block"])), 2);
     assert_eq!(code(&p.run(&["remember", "x", "--kind"])), 2);
+    // an option that holds one value here is never silently cut to one
+    let added = p.ok(&["remember", "a fact", "--body", "b"]);
+    let id = added.split('`').nth(1).unwrap().to_string();
+    assert_eq!(code(&p.run(&["stale", &id, "--note", "one", "--note", "two"])), 2);
+    assert_eq!(code(&p.run(&["goal", "set", "x", "--manual", "--evidence", "a", "--evidence", "b"])), 2);
 }
 
 /// The JSON string literal saipen writes for `s` (same escaping rules).
