@@ -364,6 +364,45 @@ as `events` like the trust review does, other Claude keys ignored. A new
 source with the 3 events, equal to the trust review's. It went to ZAICODE's
 inbox as addendum 4b, a proposal for its owner.
 
+### The desktop path (app-server)
+
+`bench/remote/zaicode/zapp.py` drives `zcode app-server --stdio`, the
+protocol child the desktop runs and the only ZAICODE mode that runs project
+hooks, the way the desktop does: v4 `createSession` and `sendText` commands,
+`session/subscribe` for the events, the project's hooks trusted first with
+`zcode hooks trust grant --all-current` (the legacy `session/send` fails input
+promotion in this build). Scenario Z ends with this stage, A: production
+layout, hooks trusted, bare `cc`, five tasks. Single runs before it, ZAICODE
+aba280353 with addendum 3's two files:
+
+| run | result |
+|---|---|
+| production layout, trusted, an ordinary prompt | the model answers; no hook runs; the log has `config.file.invalid` for `.claude/settings.local.json` (addendum 4, now shown by a run) |
+| hooks in `.zcode/config.json`, trusted, bare `cc` | refused at the `sendText` ack: `guard.recognizedContinueWithoutGoal`, "this session has no goal to continue"; no turn |
+| the same, `cc all` | SessionStart and UserPromptSubmit success; Stop blocked 4 times, then let go; T1-T5 done by the desktop session; tests pass; no goal |
+
+The refusal is ZAICODE's own `cc` admission (continue-command.ts). Since
+5e6c7aabf a `.saipen0/` project is no longer a SAIPEN project for the retired
+8.x route, so a bare `cc` there has no owner and is refused before it reaches
+the model or SAIPEN's UserPromptSubmit. `zcode --prompt` skips that admission,
+which is why the headless C run carried it. `cc all` is the same `cc` for
+SAIPEN and plain text for ZAICODE: the operator's workaround in the desktop
+until it is fixed. It went to ZAICODE's inbox as addendum 5, with a proposed
+fix: in a `.saipen0/` project with no live session goal, the operator's bare
+`cc` goes to the model as an ordinary turn. Its 6-case test passes 4 of 6
+unpatched and 6 of 6 patched. ZAICODE's own continue tests are unchanged:
+T295 38/38, T284 15/15, T327 7/7, T0Saipen0Wins 2/2; R01-R18 16/17, with R15
+failing the same way unpatched. Bootstrap `tsc` exit 0.
+
+| scenario Z run | ZAICODE | result |
+|---|---|---|
+| B1 | aba280353 + addendum 3's files, as committed | 7 of 10: the loader probe FAILs; both desktop checks FAIL, the `sendText` ack refused the bare `cc` (`guard.recognizedContinueWithoutGoal`), no hook ran, T1-T5 stayed todo; headless N, C and E PASS |
+| P1 | the same + the proposed fixes 4b and 5 (laptop copy only) | 10 of 10 PASS; desktop stage: Stop blocked 4 times, then let go; T1-T5 done, all owned by the desktop session (`sess_11a2fcce...`); tests pass; no goal |
+
+So the desktop carries a bare `cc` to the end once ZAICODE reads the hooks
+and lets the `cc` through. Z2, the rerun on ZAICODE's own commit, waits for
+its owner.
+
 ## Limits of this validation
 
 - **Claude Code sessions on this machine are not part of the validation**:
@@ -380,11 +419,12 @@ inbox as addendum 4b, a proposal for its owner.
   Switching OS accounts or SAIPEN homes starts a new operator journal by
   design (tested in the CLI suite, documented); host-account switching
   within one OS account keeps it.
-- **ZAICODE**: headless sessions only (`zcode --prompt`), one model, with
-  the SAIPEN hooks as user-level hooks. The desktop's app-server path was not
-  driven, and the production hook layout runs nothing until ZAICODE's loader
-  reads `.claude/settings.local.json` (addendum 4). Its committed tree builds
-  only with two uncommitted files (addendum 3).
+- **ZAICODE**: one model; the desktop's app-server driven by a minimal
+  host (`zapp.py`), not by the desktop app itself. As committed, the
+  production hook layout runs nothing until ZAICODE's loader reads
+  `.claude/settings.local.json` (addendum 4), and the desktop refuses a bare
+  `cc` in a `.saipen0/` project (addendum 5). Its committed tree builds only
+  with two uncommitted files (addendum 3).
 - Not tested: Windows Sandbox or virtual machines, Windows 10, ARM64, Linux,
   macOS, a real network drive or USB stick (a local SMB share and a FAT32 VHD
   stood in), loss of the SSH link mid-command, days-long operation.

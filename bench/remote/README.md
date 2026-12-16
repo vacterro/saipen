@@ -43,9 +43,14 @@ It drives a Windows test machine over OpenSSH from a controller machine.
   `saipen init --claude` writes; an ordinary message is never pushed; bare
   `cc` with five tasks, each asking the model to end its turn, is carried past
   ZAICODE's fixed continuation cap until all are done, by the ZAICODE session
-  that owns them; a later `cc` with nothing left changes nothing. The remote
-  side is `zaicode/*.ps1` (sandbox home, provider config, project, run,
-  state, loader probe); `zaicode/zstream.py` reads the event stream.
+  that owns them; a later `cc` with nothing left changes nothing; and the
+  same five-task `cc` through ZAICODE's app-server (the desktop's protocol
+  child, the only mode that runs project hooks) in the production layout,
+  its hooks trusted, reaches the SAIPEN hooks and is carried to the end. The
+  remote side is `zaicode/*.ps1` (sandbox home, provider config, project, run,
+  state, loader probe), `zaicode/zapp.py` (a minimal desktop host: v4
+  createSession/sendText, session events) and `zaicode/zstream.py` (reads the
+  event stream).
   Prerequisite on the test machine: Node 24, a ZAICODE tree from
   `git archive`, `pnpm install --frozen-lockfile --ignore-scripts`, then
   `pnpm --filter "@zcode/cli..." run build`.

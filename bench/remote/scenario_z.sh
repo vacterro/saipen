@@ -10,6 +10,9 @@
 #           Stop must carry the session past ZAICODE's fixed continuation cap
 #           until every task is done, then let it go
 #   E       bare `cc` with nothing left: Stop never pushes it, nothing changes
+#   A       the desktop path: ZAICODE's app-server (zapp.py speaks its
+#           protocol), the production layout, its hooks trusted; bare `cc`
+#           with five tasks must reach the SAIPEN hooks and be carried to the end
 # N, C and E run with the SAIPEN hooks as user-level ZAICODE hooks, because
 # `zcode --prompt` never runs project (workspace) hooks.
 # usage: scenario_z.sh <label>
@@ -36,7 +39,7 @@ trap 'kill $RELAY $TUN 2> /dev/null' EXIT
 sleep 3
 
 ssh "${K[@]}" "$H" "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force $RB | Out-Null\"" 2>&1 | quiet
-scp -q "${K[@]}" "$S"/zaicode/*.ps1 "$H:$RBF/" 2>&1 | quiet
+scp -q "${K[@]}" "$S"/zaicode/*.ps1 "$S"/zaicode/*.py "$H:$RBF/" 2>&1 | quiet
 printf 'What is in this folder? Just look; do not change anything.' > "$OUT/prompt-N.txt"; printf 'cc' > "$OUT/prompt-cc.txt"
 scp -q "${K[@]}" "$OUT/prompt-N.txt" "$OUT/prompt-cc.txt" "$H:$RBF/" 2>&1 | quiet
 
@@ -50,6 +53,11 @@ for s in N C E; do
   scp -q "${K[@]}" "$H:C:/saipen-test/zlive/$T-$s.jsonl" "$OUT/" 2>&1 | quiet
   rps zstate.ps1 -Proj "$P" -Exe "$ZEXE" > "$OUT/state-$s.txt"
 done
+rps zsetup.ps1 -Label "$T-A" -Hooks project -Tasks 5 -Exe "$ZEXE" | tail -1
+ssh "${K[@]}" "$H" "python $RB\\zapp.py --proj $ROOT\\proj-$T-A --out $ROOT\\$T-A.jsonl --prompt cc --trust --cjs $CJS" 2>&1 | quiet > "$OUT/app-A.json"
+echo "A: $(grep -o '"error": "[^"]*' "$OUT/app-A.json" || echo ok) $(grep -o '"seconds": [0-9]*' "$OUT/app-A.json")"
+scp -q "${K[@]}" "$H:C:/saipen-test/zlive/$T-A.jsonl" "$OUT/" 2>&1 | quiet
+rps zstate.ps1 -Proj "$ROOT\\proj-$T-A" -Exe "$ZEXE" > "$OUT/state-A.txt"
 
 python - "$OUT" "$T" <<'PY'
 import json, sys
@@ -84,6 +92,19 @@ je, _ = state("E")
 checks.append(("E: `cc` with nothing left is not pushed and changes nothing",
                ran(e) and e["stops"] and "blocked" not in e["stops"] and je["tree"]["fingerprint"] == jc["tree"]["fingerprint"],
                f"Stop {e['stops']}, tree {jc['tree']['fingerprint']} -> {je['tree']['fingerprint']}"))
+try:
+    txt = open(f"{out}/app-A.json", encoding="utf-8").read()
+    app = json.loads(txt[txt.index("{"):])
+except Exception as x:
+    app = {"error": f"no driver summary ({x})"}
+a = zstream.read(f"{out}/{t}-A.jsonl")
+ja, tests_a = state("A")
+checks.append(("A: desktop path, bare `cc` reaches the SAIPEN hooks (app-server, .claude/settings.local.json, trusted)",
+               not app.get("error") and ran(a), f"{app.get('error') or ''} hooks {a['hooks']}"))
+tasks_a = {x["id"]: x["status"] for x in ja.get("tasks", [])}
+checks.append(("A: desktop path, Stop carries `cc` until every task is done",
+               a["stops"].count("blocked") >= 4 and a["stops"][-1:] == ["success"] and tasks_a and all(v == "done" for v in tasks_a.values()) and tests_a,
+               f"Stop {a['stops']}, {tasks_a}, tests {'pass' if tests_a else 'fail'}"))
 for name, ok, why in checks:
     print(f"  {'PASS' if ok else 'FAIL'}  {name}: {why}")
 ok = all(x[1] for x in checks)
