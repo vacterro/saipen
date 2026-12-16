@@ -1870,3 +1870,24 @@ fn the_user_saipen_home_is_never_a_project_store() {
     let o = run(&proj, &["json"], "account");
     assert!(out(&o).contains("\"present\":true"), "{}", out(&o));
 }
+
+#[test]
+fn the_stop_guard_is_never_broken_and_never_spins() {
+    let p = Proj::new(true);
+    p.ok(&["init"]);
+    p.ok(&["goal", "set", "ship the parser"]);
+    // first contact from a session whose id holds the guard's own separators
+    let o = p.hook_as("Stop", "a\tb,c", "");
+    assert!(o.contains("\"decision\":\"block\""), "{o}");
+    let g = p.read(".saipen0/.stop-guard");
+    assert_eq!(g.trim_end_matches('\n').split('\t').count(), 8, "{g:?}");
+    assert!(!g.contains("a\tb") && !g.contains("b,c"), "{g:?}");
+    // a guard that cannot be written ends the run instead of judging every
+    // turn against the same old state forever
+    fs::remove_file(p.root.join(".saipen0/.stop-guard")).unwrap();
+    fs::create_dir(p.root.join(".saipen0/.stop-guard")).unwrap();
+    for i in 0..3 {
+        p.write("x.txt", &format!("work {i}"));
+        assert_eq!(p.hook_as("Stop", "s", ""), "", "round {i}");
+    }
+}

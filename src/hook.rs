@@ -149,7 +149,7 @@ pub fn prompt_shortcut(st: &Store, prompt: &str, session: &str) -> Option<String
                 // work: this session carries what is actionable to the end.
                 let mut guard = Guard::load(st, &key);
                 guard.restart();
-                guard.save(st);
+                let _ = guard.save(st);
                 authorize(st, &key, session);
                 let mut parts = Vec::new();
                 if !said.is_empty() || dropped > 0 {
@@ -209,7 +209,7 @@ otherwise say that nothing authorized remains.",
             // that know the goal stay, this one joins them.
             let mut guard = Guard::load(st, &gid);
             guard.restart();
-            guard.save(st);
+            let _ = guard.save(st);
             know(st, &gid, session);
             authorize(st, &gid, session);
             let mut text = goal::bind(&shortcuts::resume(&gid), &gid);
@@ -348,7 +348,7 @@ pub fn authorize(st: &Store, gid: &str, session: &str) {
             g.cc.remove(0);
         }
     }
-    g.save(st);
+    let _ = g.save(st);
 }
 
 /// `goal pause`: no session carries work on its own until the next `cc`.
@@ -358,7 +358,7 @@ pub fn withdraw(st: &Store) {
     let mut g = Guard::load(st, &gid);
     if !g.cc.is_empty() {
         g.cc.clear();
-        g.save(st);
+        let _ = g.save(st);
     }
 }
 
@@ -374,7 +374,7 @@ pub fn know(st: &Store, gid: &str, session: &str) {
         if g.sessions.len() > SESSIONS {
             g.sessions.remove(0);
         }
-        g.save(st);
+        let _ = g.save(st);
     }
 }
 
@@ -409,8 +409,11 @@ impl Guard {
         self.nudges = 0;
         self.seen.clear();
     }
-    fn save(&self, st: &Store) {
-        let _ = st.write(
+    /// Whether the guard reached the disk. Stop continues a session only
+    /// when it did: a guard that cannot be written would judge every turn
+    /// against the same old state and never end the run.
+    fn save(&self, st: &Store) -> bool {
+        st.write(
             GUARD,
             &format!(
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -423,7 +426,8 @@ impl Guard {
                 self.sessions.join(","),
                 self.cc.join(",")
             ),
-        );
+        )
+        .is_ok()
     }
 }
 
@@ -489,7 +493,7 @@ pub fn stop_decision(st: &Store, session: &str) -> Stop {
     } else {
         guard.work = work;
         guard.talk = talk;
-        guard.save(st);
+        let _ = guard.save(st);
         return Stop::Allow;
     }
     guard.work = work;
@@ -498,10 +502,12 @@ pub fn stop_decision(st: &Store, session: &str) -> Stop {
     // First contact with a goal no session knew (set from a terminal): the
     // session carried on here knows it from now on, so a session that joins
     // later does not make this one look replaced.
-    if goal_open && !session.is_empty() && guard.sessions.is_empty() {
+    if goal_open && session_ok(session) && guard.sessions.is_empty() {
         guard.sessions.push(session.to_string());
     }
-    guard.save(st);
+    if !guard.save(st) {
+        return Stop::Allow;
+    }
     let mut parts = Vec::new();
     if let Some(g) = g.as_ref().filter(|_| goal_open) {
         let next = goal::next(&state);
